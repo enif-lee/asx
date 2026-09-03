@@ -15,6 +15,18 @@ import { linkSharedState, describeShare, resolveShareSelection, SHARE_CATEGORIES
 import { agentScratchHome, crossSessionAgentHome, removeCrossSessionAgentHome } from './storage/agent-home.js';
 import { parseExecArgs } from './exec-args.js';
 import { dlog } from './utils/log.js';
+import {
+  isDockerAvailable,
+  getVaultStatus,
+  ensureVaultRunning,
+  stopVault,
+  execInVault,
+  ensureVaultUser,
+  listVaultUsers,
+  deleteVaultUser,
+  readVaultCredential,
+  writeVaultCredential,
+} from './docker/index.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -510,11 +522,81 @@ async function runLoginFlow(p: string, adapter: any, name?: string, opts: { long
   }
 }
 
+async function runVaultLoginFlow(
+  provider: string,
+  name?: string,
+  vaultUserSpecified?: string | boolean
+): Promise<string | null> {
+  const dockerOk = await isDockerAvailable();
+  if (!dockerOk) {
+    console.error(chalk.red('Docker daemon is not reachable. Please start Docker first.'));
+    return null;
+  }
+
+  await ensureVaultRunning();
+
+  const targetName = name || deriveAccountName(undefined, provider);
+  const vaultUser = typeof vaultUserSpecified === 'string' && vaultUserSpecified.length > 0
+    ? vaultUserSpecified
+    : targetName.split('.')[0].replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  console.log(chalk.cyan(`[asx vault] Setting up isolated Linux user: ${vaultUser}`));
+  await ensureVaultUser(vaultUser);
+
+  // Determine login command per provider inside container
+  let loginCmd: string[];
+  const p = provider.toLowerCase();
+  if (p === 'claude' || p === 'claude-code') {
+    loginCmd = ['claude', 'auth', 'login'];
+  } else if (p === 'codex') {
+    loginCmd = ['codex', 'login'];
+  } else if (p === 'agy' || p === 'gemini') {
+    loginCmd = ['agy', 'auth', 'login'];
+  } else if (p === 'grok') {
+    loginCmd = ['grok', 'auth', 'login'];
+  } else {
+    loginCmd = [p, 'login'];
+  }
+
+  console.log(chalk.cyan(`[asx vault] Launching login shell for ${vaultUser} in container...`));
+  console.log(chalk.gray(`Command: docker exec -it -u ${vaultUser} asx-vault ${loginCmd.join(' ')}`));
+
+  const res = await execInVault(loginCmd, { user: vaultUser, interactive: true });
+  if (res.code !== 0) {
+    console.log(chalk.yellow(`[asx vault] Login process exited with code ${res.code}.`));
+  }
+
+  // Inspect generated credential
+  const cred = await readVaultCredential(vaultUser, provider);
+  if (!cred) {
+    console.log(chalk.yellow(`[asx vault] No credential file detected yet for ${provider} under ${vaultUser}. You can complete login later via: asx vault shell ${vaultUser}`));
+  } else {
+    console.log(chalk.green(`[asx vault] Successfully captured ${provider} credential for ${vaultUser}!`));
+    const { setSecret } = await import('./storage/secure-store.js');
+    await setSecret(provider, targetName, cred);
+  }
+
+  const { addAccount } = await import('./storage/account-store.js');
+  addAccount({
+    provider,
+    name: targetName,
+    label: `vault:${vaultUser}`,
+    profileType: 'vault',
+    vaultUser,
+    addedAt: new Date().toISOString(),
+  });
+  setProfileType(provider, targetName, 'vault', vaultUser);
+
+  console.log(chalk.green(`Registered vault profile: ${provider}/${targetName} (Linux user: ${vaultUser})`));
+  return targetName;
+}
+
 withShareFlags(program
   .command('login [provider] [name]')
   .description('Login and store a new account. Claude defaults to native access/refresh tokens in an isolated CLAUDE_CONFIG_DIR; use --long-lived for setup-token.\nProvider is optional when a profile name identifies it: asx login jn.claude')
-  .option('--long-lived', 'For Claude only: run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens'))
-  .action(async (a?: string, b?: string, opts: { longLived?: boolean } & ShareOpts = {}) => {
+  .option('--long-lived', 'For Claude only: run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens')
+  .option('--vault [username]', 'Store credentials inside the Docker Vault container under an isolated Linux user'))
+  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vault?: boolean | string } & ShareOpts = {}) => {
     const { provider, name } = resolveProviderName(a, b);
     if (!provider) { console.error(chalk.red('Specify a provider or a profile name. e.g. asx login claude | asx login jn.claude')); process.exit(1); }
     let adapter: any;
@@ -525,6 +607,12 @@ withShareFlags(program
       return;
     }
     const storedProvider = adapter.name || provider;
+
+    if (opts.vault) {
+      await runVaultLoginFlow(storedProvider, name, opts.vault);
+      return;
+    }
+
     let share: { provided: boolean; value?: string[] };
     try { share = resolveShareFlags(opts, storedProvider); }
     catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
@@ -618,6 +706,113 @@ program
     } catch (e: any) {
       console.error(chalk.red(e.message || e));
     }
+  });
+
+const vaultCmd = program
+  .command('vault')
+  .description('Manage the Docker Credential Vault container and isolated Linux user accounts');
+
+vaultCmd
+  .command('status')
+  .description('Show vault container status and registered Linux users with credentials')
+  .action(async () => {
+    const dockerOk = await isDockerAvailable();
+    if (!dockerOk) {
+      console.log(chalk.red('Docker daemon is not reachable. Make sure Docker is running.'));
+      return;
+    }
+    const status = await getVaultStatus();
+    const statusColor = status === 'running' ? chalk.green : status === 'stopped' ? chalk.yellow : chalk.gray;
+    console.log(`Vault Container: ${statusColor(status.toUpperCase())} (asx-vault)`);
+
+    if (status === 'running') {
+      const users = await listVaultUsers();
+      if (users.length === 0) {
+        console.log(chalk.gray('  No custom Linux vault users created yet. Use `asx login <prov> --vault` or `asx vault user add <name>`.'));
+      } else {
+        console.log(chalk.bold('\nLinux Users & Stored Credentials:'));
+        for (const u of users) {
+          const creds = Object.entries(u.credentials)
+            .filter(([_, v]) => v)
+            .map(([k]) => chalk.cyan(k))
+            .join(', ') || chalk.gray('none');
+          console.log(`  * ${chalk.bold(u.username)} (UID ${u.uid ?? '?'}) -> [${creds}]`);
+        }
+      }
+    }
+  });
+
+vaultCmd
+  .command('start')
+  .description('Start the asx-vault Docker container')
+  .action(async () => {
+    try {
+      console.log(chalk.cyan('Starting asx-vault container...'));
+      await ensureVaultRunning();
+      console.log(chalk.green('asx-vault is now running.'));
+    } catch (e: any) {
+      console.error(chalk.red(`Failed to start vault: ${e.message || e}`));
+    }
+  });
+
+vaultCmd
+  .command('stop')
+  .description('Stop the asx-vault Docker container')
+  .action(async () => {
+    try {
+      await stopVault();
+      console.log(chalk.yellow('asx-vault stopped.'));
+    } catch (e: any) {
+      console.error(chalk.red(`Failed to stop vault: ${e.message || e}`));
+    }
+  });
+
+vaultCmd
+  .command('shell [username]')
+  .description('Open an interactive bash shell in the vault container under a specific user')
+  .action(async (username?: string) => {
+    try {
+      await ensureVaultRunning();
+      const user = username || 'root';
+      console.log(chalk.cyan(`Entering asx-vault shell as ${user}...`));
+      await execInVault(['bash'], { user, interactive: true });
+    } catch (e: any) {
+      console.error(chalk.red(e.message || e));
+    }
+  });
+
+const vaultUserCmd = vaultCmd
+  .command('user')
+  .description('Manage Linux users inside the vault container');
+
+vaultUserCmd
+  .command('list')
+  .description('List all vault Linux users')
+  .action(async () => {
+    await ensureVaultRunning();
+    const users = await listVaultUsers();
+    for (const u of users) {
+      console.log(`${u.username} (UID ${u.uid ?? '?'}, ${u.homeDir})`);
+    }
+  });
+
+vaultUserCmd
+  .command('add <username>')
+  .description('Create a new isolated Linux user in the vault container')
+  .action(async (username: string) => {
+    await ensureVaultRunning();
+    const user = await ensureVaultUser(username);
+    console.log(chalk.green(`Created vault user: ${user.username} (UID ${user.uid})`));
+  });
+
+vaultUserCmd
+  .command('rm <username>')
+  .description('Delete a Linux user and their home directory from the vault')
+  .action(async (username: string) => {
+    await ensureVaultRunning();
+    const ok = await deleteVaultUser(username, true);
+    if (ok) console.log(chalk.green(`Removed vault user: ${username}`));
+    else console.error(chalk.red(`Failed to remove vault user: ${username}`));
   });
 
 withShareFlags(program
@@ -749,9 +944,10 @@ program
   .description('Run the native CLI (claude/codex/grok/...) under a profile.\nOptional <target> after name routes via ASX Proxy when providers differ (e.g. asx e ed.codex claude).\nCross-provider context flags: -s/--shared, -i/--isolated, --share <categories>, --isolate <categories>, --keep-context. Use -- before raw agent flags.\nUse -b/--bypass to auto-inject full permission flags per provider.\nExamples:\n  asx e ed.codex\n  asx e personal.zai codex --share sessions,skills "hello"\n  asx e personal.zai codex -- -s raw-agent-flag\n  asx e ed.codex -b "do something dangerous"')
   .option('-b, --bypass', 'Automatically inject full-access permission bypass flags for the target provider')
   .option('-d, --debug', 'Show ASX proxy/exec debug logs (to stderr). Off by default.')
+  .option('--in-vault', 'Run directly inside the Docker vault container under the isolated Linux user')
   .allowUnknownOption(true)
   .allowExcessArguments(true)
-  .action(async (name: string, options: { bypass?: boolean; debug?: boolean }) => {
+  .action(async (name: string, options: { bypass?: boolean; debug?: boolean; inVault?: boolean }) => {
     const { getAccountByName } = await import('./storage/account-store.js');
     const acct = getAccountByName(name);
     if (!acct) {
@@ -835,9 +1031,28 @@ program
       if (!isCross && normalizeProvider(agentProvider) === 'claude' && claudeLongLivedToken) {
         env.CLAUDE_CODE_OAUTH_TOKEN = claudeLongLivedToken;
       }
+      const isVaultProfile = acct.profileType === 'vault';
+      const vaultUser = acct.vaultUser || accountName.split('.')[0];
+
+      if (isVaultProfile && options?.inVault) {
+        await ensureVaultRunning();
+        let forwardArgs = execArgs.forwardArgs;
+        if (options?.bypass || execArgs.bypass) {
+          forwardArgs = [...getBypassFlags(agentProvider), ...forwardArgs];
+        }
+        console.log(chalk.cyan(`[asx vault] Running ${nativeBin} directly inside container as user '${vaultUser}'...`));
+        const res = await execInVault([nativeBin, ...forwardArgs], {
+          user: vaultUser,
+          interactive: true,
+        });
+        process.exit(res.code);
+      }
+
+      const needsProxy = isCross || isVaultProfile;
+
       const profileAdapter = getAdapter(profileProvider);
       const systemProfile = acct.profileType === 'system' || await isCurrentSystemProfile(profileProvider, accountName, profileAdapter);
-      if (!isCross) {
+      if (!needsProxy) {
         if (systemProfile) {
           // System profiles intentionally use the provider's normal user-level
           // home (~/.codex, ~/.claude, ~/.grok). No env override, no symlink setup.
@@ -870,7 +1085,7 @@ program
         }
         }
       } else {
-        // Cross: the agent binary runs under a fresh context home with a dummy
+        // Cross / Vault proxy: the agent binary runs under a fresh context home with a dummy
         // stub so it skips its own login; the real backend auth is the proxy's.
         const home = crossSessionAgentHome(agentProvider, accountName);
         crossContextHome = home;
@@ -903,16 +1118,22 @@ program
         forwardArgs = [...bypassFlags, ...forwardArgs];
       }
 
-      // --- ASX Proxy cross-provider handling ---
-      // agent (binary) = specified provider
-      // backend (actual calls + cred) = profile
-      if (isCross) {
-        dlog(chalk.blue(`[asx exec] cross profile=${profileProvider} agent=${agentProvider} (using proxy) (profile=${accountName})`));
+      // --- ASX Proxy handling ---
+      if (needsProxy) {
+        dlog(chalk.blue(`[asx exec] proxy enabled: profile=${profileProvider} agent=${agentProvider} vault=${isVaultProfile} (profile=${accountName})`));
         const proxyMod = await import('./proxy/index.js');
         const { injectProxyEndpoint } = await import('./proxy/inject.js');
 
-        // Profile provides the backend credential
-        const backendCred = await readProfileSecret();
+        // Profile provides the backend credential (read from vault if it's a vault profile)
+        let backendCred: string | null = null;
+        if (isVaultProfile) {
+          try {
+            backendCred = await readVaultCredential(vaultUser, profileProvider);
+          } catch {}
+        }
+        if (!backendCred) {
+          backendCred = await readProfileSecret();
+        }
         if (!backendCred) {
           console.error(chalk.red(`No stored credential for profile ${profileProvider}/${accountName}`));
           process.exit(1);
@@ -927,10 +1148,6 @@ program
         });
 
         if (proxyHandle?.url) {
-          // The agent's home (already set as env[spec.homeEnv]) is where codex/grok
-          // proxy config.toml is written; injectClaudeProxy uses env vars only.
-          // Pass backendCred so inject can refresh the live model list (Grok /v1/models)
-          // into the agent picker instead of the hardcoded grok-build default.
           await injectProxyEndpoint(agentProvider, env, proxyHandle.url, env[spec.homeEnv], profileProvider, backendCred);
         }
       }

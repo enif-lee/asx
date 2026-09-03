@@ -98,6 +98,16 @@ asx load agy work
 asx e work.agy -p "hello from isolated agy home"
 asx e personal.zai agy -p "run agy UI on the ZAI backend"
 asx e work.agy codex "run Codex UI on the Antigravity backend"
+
+# Docker Credential Vault (Isolated Linux Users)
+# Solves OS Keychain collisions by storing credentials inside a single container under separate Linux users
+asx vault status                        # check vault status & Linux users
+asx vault start                         # start the asx-vault container
+asx login agy work --vault alice        # login in container shell under user 'alice'
+asx login claude personal --vault bob   # login in container shell under user 'bob'
+asx vault shell alice                   # open interactive shell as 'alice'
+asx e work.agy "run via proxy with vault credentials"
+asx e work.agy --in-vault "run directly inside container as alice"
 ```
 
 ## 📋 Commands
