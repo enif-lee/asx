@@ -94,7 +94,7 @@ The CLI does orchestration only. Provider-specific credential rules live in prov
 ASX keeps secrets and metadata separate.
 
 - `src/storage/profile-home.ts` maps isolated `(provider, name)` profiles to a stable profile home and native auth filename.
-- `src/storage/secure-store.ts` stores credentials as `0600` files, except Claude on macOS where the profile-specific Keychain service is the source of truth.
+- `src/storage/secure-store.ts` stores credentials as `0600` files, except Claude on macOS where the profile-specific Keychain service is the source of truth. Credential lookup, ownership checks, and generation safety are documented in [Claude Credential Security](./docs/CLAUDE_CREDENTIAL_SECURITY.md).
 - `src/storage/account-store.ts` stores account metadata, labels, email, profile type, and active markers.
 - `src/storage/shared-state.ts` symlinks selected history/settings state from the provider's system home into an isolated profile or scratch home.
 

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { setSecret, getSecret } from '../storage/secure-store.js';
 import { addAccount } from '../storage/account-store.js';
 import { getClaudeConfigDir, getClaudeCredentialsPath, getPlatform, ensureDirFor } from '../utils/platform.js';
@@ -66,13 +67,30 @@ function readCurrentCredentials(): string | null {
   const filePath = getClaudeCredentialsPath();
   const plat = getPlatform();
   if (plat === 'darwin') {
-    if (process.env.CLAUDE_CONFIG_DIR) {
-      // Claude Code keys macOS credentials by SHA-256(CLAUDE_CONFIG_DIR)[:8].
-      // Do not fall back to the global Keychain when scoped.
-      const scoped = readClaudeKeychainCredential(getClaudeKeychainService(getClaudeConfigDir()));
+    const scopedDir = process.env.CLAUDE_CONFIG_DIR ? getClaudeConfigDir() : null;
+    const secureDir = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+    const secureStorageIsSet = Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_SECURESTORAGE_CONFIG_DIR');
+    // Claude 2.1.220+ resolves secure storage from this variable when defined;
+    // defined-but-empty selects the default (unsuffixed) store.
+    const storageDir = secureStorageIsSet
+      ? (secureDir || null)
+      : scopedDir;
+    if (storageDir) {
+      // Hash the exported string exactly as Claude does. Unlike ordinary path use,
+      // a symlink or trailing slash here changes the Keychain service identity.
+      const scoped = readClaudeKeychainCredential(getClaudeKeychainService(storageDir));
       if (scoped) return scoped;
+      // An explicit config dir naming the default profile is still the default
+      // profile. Such users may only have Claude's legacy unsuffixed item.
+      if (!secureStorageIsSet && isSameDirectory(storageDir, getClaudeConfigDir()) && isDefaultClaudeConfigDir(storageDir)) {
+        const legacy = readClaudeKeychainCredential(getClaudeKeychainService());
+        if (legacy) return legacy;
+      }
       if (fs.existsSync(filePath)) {
-        try { return fs.readFileSync(filePath, 'utf8'); } catch { return null; }
+        try {
+          const raw = fs.readFileSync(filePath, 'utf8');
+          if (raw) return raw;
+        } catch {}
       }
       return null;
     }
@@ -83,12 +101,14 @@ function readCurrentCredentials(): string | null {
       const out = readClaudeKeychainCredential(svc);
       if (out) return out;
     }
-    // Fallback: newer Claude Code builds (and sandboxed/keychain-less setups) keep the
-    // credentials in ~/.claude/.credentials.json instead of the Keychain. Without this,
-    // `asx load claude` fails with "No active Claude Code credentials found" even though
-    // the user is logged in.
+    // A true Keychain miss may legitimately fall back to Claude's plaintext
+    // store. An unavailable Keychain already propagated above, so this is not
+    // the stale-fallback-after-lock case.
     if (fs.existsSync(filePath)) {
-      try { return fs.readFileSync(filePath, 'utf8'); } catch { return null; }
+      try {
+        const raw = fs.readFileSync(filePath, 'utf8');
+        if (raw) return raw;
+      } catch {}
     }
     return null;
   }
@@ -98,6 +118,129 @@ function readCurrentCredentials(): string | null {
     try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
   }
   return null;
+}
+
+function isSameDirectory(a: string, b: string): boolean {
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; }
+}
+
+function isDefaultClaudeConfigDir(dir: string): boolean {
+  if (!process.env.HOME) return false;
+  try { return isSameDirectory(dir, path.join(process.env.HOME, '.claude')); } catch { return false; }
+}
+
+export type ClaudeCredentialFingerprint = string | null;
+
+type ClaudeIdentitySnapshot = {
+  email?: string;
+  organizationUuid?: string;
+  accountUuid?: string;
+  credential?: string | null;
+};
+
+function parseClaudeOAuth(raw: string): any | null {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed?.claudeAiOauth ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function claudeCredentialFingerprint(raw: string | null | undefined): ClaudeCredentialFingerprint {
+  if (!raw) return null;
+  const oauth = parseClaudeOAuth(raw);
+  const refreshToken = oauth?.refreshToken;
+  if (typeof refreshToken !== 'string' || !refreshToken) return null;
+  return crypto.createHash('sha256').update(refreshToken).digest('hex');
+}
+
+export function claudeCredentialGeneration(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const oauth = parseClaudeOAuth(raw);
+  const expiresAt = Number(oauth?.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : null;
+}
+
+export function newerClaudeCredential(candidate: string | null | undefined, baseline: string | null | undefined): boolean {
+  const a = claudeCredentialGeneration(candidate);
+  const b = claudeCredentialGeneration(baseline);
+  if (a == null || b == null) return false;
+  return a > b;
+}
+
+function readCurrentIdentitySnapshot(): ClaudeIdentitySnapshot | null {
+  const configDir = getClaudeConfigDir();
+  const configPath = path.join(configDir, '.claude.json');
+  try {
+    const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const oauth = data?.oauthAccount || {};
+    if (!oauth.emailAddress && !oauth.accountUuid) return null;
+    return {
+      email: oauth.emailAddress || undefined,
+      organizationUuid: oauth.organizationUuid || undefined,
+      accountUuid: oauth.accountUuid || undefined,
+      credential: readCurrentCredentials(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function identityDriftedSince(identity: ClaudeIdentitySnapshot): boolean {
+  const now = readCurrentIdentitySnapshot();
+  if (!identity || !now) return false;
+  return identity.email !== now.email
+    || identity.organizationUuid !== now.organizationUuid
+    || identity.accountUuid !== now.accountUuid;
+}
+
+function credentialDriftedSince(raw: string, baseline: string | null | undefined): boolean {
+  const before = claudeCredentialFingerprint(baseline);
+  const now = claudeCredentialFingerprint(readCurrentCredentials());
+  return Boolean(before && now && before !== now);
+}
+
+async function fetchOAuthProfile(token: string): Promise<any | null> {
+  try {
+    const { status, data } = await fetchAnthropicJson('/api/oauth/profile', token);
+    return status >= 200 && status < 300 ? data ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify that a credential belongs to the local Claude identity. Resolved
+ * disagreement refuses the capture; an unresolved network/schema answer is
+ * advisory so existing setups remain usable. UUID wins when both sides have it.
+ */
+async function verifyCredentialOwner(raw: string, identity: ClaudeIdentitySnapshot | null): Promise<string | undefined> {
+  const token = getClaudeCodeOAuthToken(raw);
+  if (!token || !identity) return undefined;
+  const oauth = parseClaudeOAuth(raw);
+  if (oauth?.expiresAt && Number(oauth.expiresAt) < Date.now()) return undefined;
+
+  const profile = await fetchOAuthProfile(token);
+  if (!profile) return undefined;
+  const resolvedEmail = profile.email_address || profile.email || profile.account?.email_address || profile.account?.email || undefined;
+  const resolvedUuid = profile.uuid || profile.account?.uuid || undefined;
+  const resolvedOrg = profile.organizationUuid ?? profile.organization?.organization_uuid ?? undefined;
+
+  if (identity.accountUuid && resolvedUuid) {
+    if (resolvedUuid !== identity.accountUuid) {
+      throw new Error(`Claude credential owner mismatch: token belongs to account ${resolvedUuid}, but local metadata says ${identity.accountUuid}.`);
+    }
+  } else if (identity.email && resolvedEmail) {
+    if (resolvedEmail.toLowerCase() !== identity.email.toLowerCase()) {
+      throw new Error(`Claude credential owner mismatch: token belongs to ${resolvedEmail}, but local metadata says ${identity.email}.`);
+    }
+  }
+
+  if (resolvedOrg != null && identity.organizationUuid !== undefined && resolvedOrg !== identity.organizationUuid) {
+    throw new Error(`Claude credential owner mismatch: token belongs to organization ${resolvedOrg}, but local metadata says ${identity.organizationUuid}.`);
+  }
+  return resolvedEmail;
 }
 
 function readScopedAccountEmail(): string | undefined {
@@ -188,11 +331,22 @@ export const claudeCodeAdapter: ProviderAdapter = {
     if (!current) {
       throw new Error('No active Claude Code credentials found. Login with `claude` (or `claude auth login`) first, then run `asx load claude <name>`.');
     }
-    const email = await extractClaudeEmail(current);
+    const identity = readCurrentIdentitySnapshot();
+    const email = (await verifyCredentialOwner(current, identity)) ?? (await extractClaudeEmail(current));
+    if (identity && email && identity.email && email.toLowerCase() !== identity.email.toLowerCase()) {
+      throw new Error(`Claude login mismatch: local account metadata says ${identity.email}, but credential token belongs to ${email}. Refusing to save credentials.`);
+    }
     const scopedEmail = readScopedAccountEmail();
     if (email && scopedEmail && email.toLowerCase() !== scopedEmail.toLowerCase()) {
       throw new Error(`Claude scoped login mismatch: profile home says ${scopedEmail}, but credential token belongs to ${email}. Refusing to save stale credentials.`);
     }
+    if (identity && credentialDriftedSince(current, identity.credential)) {
+      throw new Error('Claude credential rotated while it was being verified. Re-run `asx load claude` before another login or refresh completes.');
+    }
+    if (identity && identityDriftedSince(identity)) {
+      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx load claude` with no other login in flight.');
+    }
+
     await setSecret(PROVIDER, accountName, current);
 
     addAccount({
@@ -282,14 +436,36 @@ export const claudeCodeAdapter: ProviderAdapter = {
     const j: any = await res.json();
     const updated = { claudeAiOauth: { ...o, accessToken: j.access_token, refreshToken: j.refresh_token || o.refreshToken, expiresAt: Date.now() + (j.expires_in || 0) * 1000 } };
     const newRaw = JSON.stringify(updated);
+    const nativeBeforeRefresh = readCurrentCredentials();
+    if (newerClaudeCredential(nativeBeforeRefresh, raw)) {
+      return {
+        ok: false,
+        message: 'native Claude credential is newer than the stored asx credential; refresh or load the newer native credential first',
+      };
+    }
     await setSecret(PROVIDER, accountName || '', newRaw);
+
     // If this account is the one currently live in the system, push the refreshed token to
     // the native store too (keychain / ~/.claude) so the native `claude` binary and any
     // non-isolated exec use the fresh token instead of the stale one.
     let syncedNative = false;
     try {
-      if (readCurrentCredentials() === raw) { writeActiveCredentials(newRaw); syncedNative = true; }
-    } catch {}
+      const live = readCurrentCredentials();
+      const sameGeneration = nativeBeforeRefresh === raw
+        || claudeCredentialFingerprint(nativeBeforeRefresh) === claudeCredentialFingerprint(raw);
+
+      if (sameGeneration) {
+        writeActiveCredentials(newRaw);
+        syncedNative = true;
+      } else if (newerClaudeCredential(nativeBeforeRefresh, newRaw) || newerClaudeCredential(live, newRaw)) {
+        return {
+          ok: false,
+          message: 'native Claude credential is newer than the refreshed asx credential; re-run refresh or load after the newer credential stabilizes',
+        };
+      }
+    } catch (e: any) {
+      return { ok: false, message: `refreshed asx credential but could not sync native store: ${e?.message || e}` };
+    }
     return { ok: true, message: `refreshed (expires ${new Date(updated.claudeAiOauth.expiresAt).toISOString()})${syncedNative ? ' [native synced]' : ''}` };
   },
 

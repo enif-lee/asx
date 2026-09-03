@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { getAsxProfilesDir, getPlatform } from '../utils/platform.js';
-import { deleteClaudeKeychainCredential, getClaudeKeychainService, readClaudeKeychainCredential, writeClaudeKeychainCredential } from '../utils/claude-keychain.js';
+import { ClaudeKeychainError, deleteClaudeKeychainCredential, getClaudeKeychainService, readClaudeKeychainCredential, writeClaudeKeychainCredential } from '../utils/claude-keychain.js';
 import { getProfileHome, getProfileCredentialPath } from './profile-home.js';
 
 // Storage policy: each profile owns a persistent 0700 home directory under
@@ -49,7 +49,17 @@ export async function getSecret(provider: string, name: string): Promise<string 
 }
 
 export async function deleteSecret(provider: string, name: string): Promise<void> {
-  if (isMacClaude(provider)) deleteClaudeKeychainCredential(claudeProfileService(provider, name));
+  if (isMacClaude(provider)) {
+    try {
+      deleteClaudeKeychainCredential(claudeProfileService(provider, name));
+    } catch (e) {
+      // The home can still be removed, but silently losing a credential item
+      // would leave an inaccessible secret behind. Surface cleanup failures.
+      const message = e instanceof ClaudeKeychainError ? e.message : String(e);
+      try { fs.rmSync(getProfileHome(provider, name), { recursive: true, force: true }); } catch {}
+      throw new Error(`Removed profile files but could not delete Claude Keychain item: ${message}`);
+    }
+  }
   // Drop the whole profile home so no native state (auth file, cached config)
   // lingers after an account is removed.
   try { fs.rmSync(getProfileHome(provider, name), { recursive: true, force: true }); } catch {}
@@ -62,19 +72,28 @@ export async function renameSecret(provider: string, oldName: string, newName: s
 
   const from = getProfileHome(provider, oldName);
   const to = getProfileHome(provider, newName);
-  const raw = isMacClaude(provider) ? readClaudeKeychainCredential(claudeProfileService(provider, oldName)) : null;
+  const isClaude = isMacClaude(provider);
+  const oldService = isClaude ? claudeProfileService(provider, oldName) : null;
+  const newService = isClaude ? claudeProfileService(provider, newName) : null;
+  const raw = isClaude && oldService ? readClaudeKeychainCredential(oldService) : null;
 
   if (!fs.existsSync(from) && !raw) {
     throw new Error(`No secret found for ${provider}/${oldName}`);
   }
 
-  if (raw) {
-    writeClaudeKeychainCredential(claudeProfileService(provider, newName), raw);
-    deleteClaudeKeychainCredential(claudeProfileService(provider, oldName));
+  if (isClaude && oldService && newService) {
+    if (raw) {
+      // Write-verify-delete prevents a partial rename from leaving the only
+      // credential under the new profile's unrecoverable hashed service.
+      writeClaudeKeychainCredential(newService, raw);
+      if (readClaudeKeychainCredential(newService) !== raw) {
+        throw new Error('Claude Keychain rename verification failed; old credential was preserved.');
+      }
+      deleteClaudeKeychainCredential(oldService);
+    }
   }
 
   // Same provider -> same native filename, so moving the directory is enough.
-  // Overwrite any existing target home (rename allows clobber, matching prior behavior).
   fs.mkdirSync(getAsxProfilesDir(), { recursive: true });
   fs.rmSync(to, { recursive: true, force: true });
   if (fs.existsSync(from)) fs.renameSync(from, to);
