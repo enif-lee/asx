@@ -45,8 +45,15 @@ const AGENT_SPEC: Record<string, AgentSpec> = {
   // Pi (https://pi.dev): config under PI_CODING_AGENT_DIR (default ~/.pi/agent).
   // Cross-provider auth is via models.json apiKey + empty auth.json stub (proxy holds real backend cred).
   pi: { bin: 'pi', homeEnv: 'PI_CODING_AGENT_DIR', file: 'auth.json', bypass: [], stub: () => '{}' },
+  agy: { bin: 'agy', homeEnv: 'HOME', file: 'oauth_creds.json', bypass: ['--dangerously-skip-permissions'], stub: () => '{}' },
+  gemini: { bin: 'agy', homeEnv: 'HOME', file: 'oauth_creds.json', bypass: ['--dangerously-skip-permissions'], stub: () => '{}' },
 };
-const agentSpec = (provider: string): AgentSpec | undefined => AGENT_SPEC[provider.includes('claude') ? 'claude' : provider];
+const agentSpec = (provider: string): AgentSpec | undefined => {
+  const k = provider.toLowerCase();
+  if (k.includes('claude')) return AGENT_SPEC.claude;
+  if (k === 'gemini' || k === 'agy') return AGENT_SPEC.agy;
+  return AGENT_SPEC[k];
+};
 const isAgentProvider = (provider: string): boolean => !!agentSpec(provider);
 
 function spawnNative(cmd: string, args: string[], opts: SpawnOptions) {
@@ -684,8 +691,8 @@ program
     if (!acct) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
     const backendProvider = acct.provider;
     const frontendProvider = (provIndex.normalizeProvider(frontend) || frontend.toLowerCase());
-    if (!['claude', 'codex', 'grok', 'pi'].includes(frontendProvider)) {
-      console.error(chalk.red(`Unsupported frontend '${frontend}'. Use claude, codex, grok, or pi.`)); process.exit(1);
+    if (!['claude', 'codex', 'grok', 'pi', 'agy'].includes(frontendProvider)) {
+      console.error(chalk.red(`Unsupported frontend '${frontend}'. Use claude, codex, grok, pi, or agy.`)); process.exit(1);
     }
 
     // Refresh the backend credential if expired, then load it.
@@ -720,6 +727,7 @@ program
     else if (frontendProvider === 'grok') console.log(chalk.gray(`  then run: grok    (uses the injected GROK_HOME config)`));
     else if (frontendProvider === 'claude') console.log(chalk.gray(`  then run: claude  (uses ANTHROPIC_BASE_URL)`));
     else if (frontendProvider === 'pi') console.log(chalk.gray(`  then run: pi      (uses the injected PI_CODING_AGENT_DIR models.json)`));
+    else if (frontendProvider === 'agy') console.log(chalk.gray(`  then run: agy     (uses the injected GOOGLE_GEMINI_BASE_URL)`));
     console.log(chalk.gray(`\n  or call directly, e.g.:  curl ${url}/v1/... `));
     console.log(chalk.yellow(`\nPress Ctrl+C to stop.`));
 

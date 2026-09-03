@@ -92,6 +92,12 @@ asx e personal.zai codex --share sessions,skills "share only these"
 asx load pi personal
 asx e personal.pi -p "hello from isolated pi home"
 asx e personal.zai pi -i -- -p "hello via ZAI backend"
+
+# Antigravity (agy): load OAuth or API key, run same- or cross-provider
+asx load agy work
+asx e work.agy -p "hello from isolated agy home"
+asx e personal.zai agy -p "run agy UI on the ZAI backend"
+asx e work.agy codex "run Codex UI on the Antigravity backend"
 ```
 
 ## 📋 Commands

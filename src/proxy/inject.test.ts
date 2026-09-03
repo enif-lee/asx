@@ -116,4 +116,23 @@ describe('injectProxyEndpoint', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('writes agy settings.json and environment pointing at ASX proxy', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-agy-'));
+    const env: NodeJS.ProcessEnv = {};
+    try {
+      await injectProxyEndpoint('agy', env, 'http://127.0.0.1:4242', tmp, 'zai');
+      expect(env.HOME).toBe(tmp);
+      expect(env.GOOGLE_GEMINI_BASE_URL).toBe('http://127.0.0.1:4242');
+      expect(env.GEMINI_API_KEY).toBe('asx-proxy-dummy');
+
+      const settingsPath = path.join(tmp, '.gemini', 'antigravity-cli', 'settings.json');
+      expect(fs.existsSync(settingsPath)).toBe(true);
+      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      expect(settings.modelProvider).toBe('gemini');
+      expect(settings.model).toBe('glm-5.2');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

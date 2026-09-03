@@ -4,6 +4,7 @@ import { grokAgent, grokBackend } from './grok.js';
 import { codexBackend, codexAgent } from './codex.js';
 import { claudeAgent, claudeBackend } from './claude.js';
 import { zaiBackend } from './zai.js';
+import { agyAgent, agyBackend } from './agy.js';
 
 const AGENTS: Record<string, AgentAdapter> = {
   grok: grokAgent,
@@ -12,6 +13,8 @@ const AGENTS: Record<string, AgentAdapter> = {
   pi: grokAgent,
   codex: codexAgent,
   claude: claudeAgent,
+  agy: agyAgent,
+  gemini: agyAgent,
 };
 
 const BACKENDS: Record<string, BackendAdapter> = {
@@ -19,9 +22,16 @@ const BACKENDS: Record<string, BackendAdapter> = {
   grok: grokBackend,
   claude: claudeBackend,
   zai: zaiBackend,
+  agy: agyBackend,
+  gemini: agyBackend,
 };
 
-const norm = (p: string) => (p.includes('claude') ? 'claude' : p.toLowerCase());
+const norm = (p: string) => {
+  const k = p.toLowerCase();
+  if (k.includes('claude')) return 'claude';
+  if (k === 'gemini') return 'agy';
+  return k;
+};
 
 export function pickAgent(provider: string): AgentAdapter | undefined { return AGENTS[norm(provider)]; }
 export function pickBackend(provider: string): BackendAdapter | undefined { return BACKENDS[norm(provider)]; }

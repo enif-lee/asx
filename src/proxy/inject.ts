@@ -44,6 +44,8 @@ export async function injectProxyEndpoint(
     await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'pi') {
     await injectPiProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+  } else if (prov === 'agy' || prov === 'gemini') {
+    await injectAgyProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   }
 }
 
@@ -257,3 +259,36 @@ async function injectPiProxy(
     dlog('[asx proxy] failed to inject pi models.json:', e?.message || e);
   }
 }
+
+async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
+  // Always prefer isolated tmpDir context when provided, never mutating user's real home.
+  const agyHome = tmpDir || fallbackAgentHome('agy');
+  env.HOME = agyHome;
+  const settingsDir = path.join(agyHome, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(settingsDir, { recursive: true });
+  try { fs.chmodSync(settingsDir, 0o700); } catch {}
+
+  const base = proxyBaseUrl.replace(/\/+$/, '');
+  env.GOOGLE_GEMINI_BASE_URL = base;
+  env.GEMINI_API_KEY = env.GEMINI_API_KEY || 'asx-proxy-dummy';
+
+  const defaultModel = models[0] || 'gemini-2.5-pro';
+  const settingsDoc = {
+    modelProvider: 'gemini',
+    model: defaultModel,
+  };
+
+  try {
+    const settingsPath = path.join(settingsDir, 'settings.json');
+    let existing: any = {};
+    if (fs.existsSync(settingsPath)) {
+      try { existing = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch {}
+    }
+    fs.writeFileSync(settingsPath, JSON.stringify({ ...existing, ...settingsDoc }, null, 2), { mode: 0o600 });
+    dlog(`[asx-proxy] Injected agy settings.json at ${settingsPath}`);
+    dlog(`[asx-proxy] GOOGLE_GEMINI_BASE_URL=${base} model=${defaultModel}`);
+  } catch (e: any) {
+    dlog('[asx proxy] failed to inject agy settings.json:', e?.message || e);
+  }
+}
+

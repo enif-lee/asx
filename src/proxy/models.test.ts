@@ -10,6 +10,8 @@ import {
   grokModelsToChoices,
   detectAgentTier,
   pickTierChoice,
+  rankZaiModelId,
+  sortZaiChoices,
 } from './models.js';
 
 const ENV = ['ASX_CODEX_MODELS', 'ASX_GROK_MODELS', 'ASX_ZAI_MODELS', 'ASX_MODELS_CONFIG'];
@@ -124,6 +126,56 @@ describe('grokModelsToChoices', () => {
     ]);
     expect(choices[0]).toEqual({ id: 'grok-4.5-high', model: 'grok-4.5', effort: 'high' });
     expect(choices[3]).toEqual({ id: 'grok-composer-2.5-fast', model: 'grok-composer-2.5-fast' });
+  });
+});
+
+describe('Z.AI model ranking (flagship first)', () => {
+  it('ranks newer GLM ids above older ones', () => {
+    expect(rankZaiModelId('glm-5.2')).toBeGreaterThan(rankZaiModelId('glm-5.1'));
+    expect(rankZaiModelId('glm-5.1')).toBeGreaterThan(rankZaiModelId('glm-5'));
+    expect(rankZaiModelId('glm-5')).toBeGreaterThan(rankZaiModelId('glm-5-turbo'));
+    expect(rankZaiModelId('glm-5-turbo')).toBeGreaterThan(rankZaiModelId('glm-4.7'));
+    expect(rankZaiModelId('glm-4.5')).toBeGreaterThan(rankZaiModelId('glm-4.5-air'));
+    expect(rankZaiModelId('glm-5.2')).toBeGreaterThan(rankZaiModelId('glm-5.2[1m]'));
+  });
+
+  it('sorts API oldest-first order into flagship-first for Claude slots', () => {
+    // Live Z.AI /models order (oldest first) — first 4 would hide 5.1/5.2 without sort.
+    const apiOrder = [
+      'glm-4.5', 'glm-4.5-air', 'glm-4.6', 'glm-4.7',
+      'glm-5', 'glm-5-turbo', 'glm-5.1', 'glm-5.2',
+    ].map((id) => ({ id, model: id }));
+    const sorted = sortZaiChoices(apiOrder).map((c) => c.id);
+    expect(sorted.slice(0, 4)).toEqual(['glm-5.2', 'glm-5.1', 'glm-5', 'glm-5-turbo']);
+    expect(sorted[sorted.length - 1]).toBe('glm-4.5-air');
+  });
+});
+
+describe('refreshBackendChoices — remote Z.AI API', () => {
+  it('loads models and sorts flagship first (not API order)', async () => {
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 'glm-4.5' },
+          { id: 'glm-4.5-air' },
+          { id: 'glm-4.6' },
+          { id: 'glm-4.7' },
+          { id: 'glm-5' },
+          { id: 'glm-5-turbo' },
+          { id: 'glm-5.1' },
+          { id: 'glm-5.2' },
+        ],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    ) as any;
+
+    const c = await refreshBackendChoices('zai', { credential: 'sk-test', fetchImpl });
+    expect(c.map((x) => x.id).slice(0, 4)).toEqual([
+      'glm-5.2', 'glm-5.1', 'glm-5', 'glm-5-turbo',
+    ]);
+    // glm-5.x thinking models get effort: high (except air-like names)
+    expect(c[0]).toEqual({ id: 'glm-5.2', model: 'glm-5.2', effort: 'high' });
+    expect(backendChoices('zai').map((x) => x.id)[0]).toBe('glm-5.2');
   });
 });
 

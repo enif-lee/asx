@@ -84,6 +84,24 @@ export function getPiAuthPath(): string {
   return path.join(getPiAgentDir(), 'auth.json');
 }
 
+// === Antigravity (agy) ===
+export function getAgyHome(): string {
+  return getHomeDotDir('gemini');
+}
+
+export function getAgyAuthPath(): string {
+  return path.join(getAgyHome(), 'oauth_creds.json');
+}
+
+export function getAgyAccountsPath(): string {
+  return path.join(getAgyHome(), 'google_accounts.json');
+}
+
+// Backward-compat aliases
+export const getGeminiHome = getAgyHome;
+export const getGeminiAuthPath = getAgyAuthPath;
+export const getGeminiAccountsPath = getAgyAccountsPath;
+
 
 // Generic helper to ensure parent dir
 export function ensureDirFor(filePath: string): void {

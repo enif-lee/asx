@@ -11,12 +11,14 @@ const NATIVE_CRED_FILE: Record<string, string> = {
   codex: 'auth.json',
   grok: 'auth.json',
   pi: 'auth.json',
+  agy: 'oauth_creds.json',
 };
 
 function normalizeProviderKey(provider: string): string {
   const k = provider.toLowerCase();
   if (k.includes('claude')) return 'claude';
   if (k === 'xai') return 'grok';
+  if (k === 'gemini' || k === 'google' || k === 'google-gemini') return 'agy';
   return k;
 }
 

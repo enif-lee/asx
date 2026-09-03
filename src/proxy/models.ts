@@ -76,6 +76,14 @@ function defaults(provider: string): BackendChoice[] {
       { id: 'glm-4.5-air', model: 'glm-4.5-air' },
     ];
   }
+  if (p === 'agy' || p === 'gemini') {
+    return [
+      { id: 'gemini-2.5-pro', model: 'gemini-2.5-pro' },
+      { id: 'gemini-2.5-flash', model: 'gemini-2.5-flash' },
+      { id: 'gemini-2.0-flash', model: 'gemini-2.0-flash' },
+      { id: 'gemini-1.5-pro', model: 'gemini-1.5-pro' },
+    ];
+  }
   return [{ id: 'asx-proxy', model: 'asx-proxy' }];
 }
 
@@ -142,9 +150,10 @@ export function detectAgentTier(id?: string): AgentTier | undefined {
   const s = id.toLowerCase();
   // Order matters: check more specific / less ambiguous names first.
   if (/\bhaiku\b/.test(s)) return 'haiku';
+  if (/\b(flash|lite)\b/.test(s)) return 'haiku';
   if (/\bfable\b/.test(s)) return 'fable';
   if (/\bsonnet\b/.test(s)) return 'sonnet';
-  if (/\bopus\b/.test(s)) return 'opus';
+  if (/\b(opus|pro)\b/.test(s)) return 'opus';
   return undefined;
 }
 
@@ -256,6 +265,7 @@ async function fetchRemoteChoices(
 ): Promise<BackendChoice[] | undefined> {
   if (provider === 'grok' || provider === 'xai') return fetchGrokModels(opts);
   if (provider === 'zai') return fetchZaiModels(opts);
+  if (provider === 'agy' || provider === 'gemini') return fetchAgyModels(opts);
   return undefined;
 }
 
@@ -342,6 +352,40 @@ async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[]
 
 // --- Z.AI coding API ---------------------------------------------------------
 // GET https://api.z.ai/api/coding/paas/v4/models  Authorization: Bearer <key>
+//
+// The API returns models oldest-first (glm-4.5 … glm-5.2). Claude Code only has
+// 4 picker slots and takes the first N choices, so without reordering flagship
+// models (5.2 / 5.1) never appear. Rank newest/base first after fetch.
+
+/**
+ * Higher score = better / newer. Used so Claude's first 4 slots get flagship GLM
+ * models instead of the oldest ids the Z.AI API lists first.
+ */
+export function rankZaiModelId(id: string): number {
+  const s = id.toLowerCase();
+  // glm-5.2, glm-5.2[1m], glm-5-turbo, glm-4.5-air, glm-5.2-max, …
+  const m = s.match(/^glm-(\d+)(?:\.(\d+))?(?:\[([^\]]+)\])?(?:-(.+))?$/i);
+  if (!m) return 0;
+  const major = Number.parseInt(m[1], 10);
+  const minor = Number.parseInt(m[2] || '0', 10);
+  const bracket = m[3] || '';
+  const suffix = (m[4] || '').toLowerCase();
+  let score = major * 10_000 + minor * 100;
+  // Same version: prefer the plain base model over turbo/air/effort tags.
+  if (suffix.includes('turbo')) score -= 5;
+  else if (/air|fast|mini|flash/.test(suffix)) score -= 10;
+  else if (suffix) score -= 3; // max / other tags
+  if (bracket) score -= 1; // e.g. [1m] just under plain base
+  return score;
+}
+
+/** Newest / flagship first. Stable tie-break by id. */
+export function sortZaiChoices(choices: BackendChoice[]): BackendChoice[] {
+  return [...choices].sort((a, b) => {
+    const d = rankZaiModelId(b.id) - rankZaiModelId(a.id);
+    return d !== 0 ? d : a.id.localeCompare(b.id);
+  });
+}
 
 async function fetchZaiModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
   const key = opts.credential?.trim();
@@ -368,5 +412,56 @@ async function fetchZaiModels(opts: RefreshModelsOpts): Promise<BackendChoice[] 
       out.push({ id, model: id });
     }
   }
+  if (!out.length) return undefined;
+  // Flagship first so Claude's 4 slots (and agent defaults) land on 5.2/5.1/…
+  return sortZaiChoices(out);
+}
+
+// --- Antigravity (agy) / Google Gemini API -----------------------------------
+// GET https://generativelanguage.googleapis.com/v1beta/models?key=<key>
+// or Authorization: Bearer <token>
+async function fetchAgyModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
+  const cred = opts.credential?.trim();
+  if (!cred) return undefined;
+
+  let url = 'https://generativelanguage.googleapis.com/v1beta/models';
+  const headers: Record<string, string> = {};
+
+  try {
+    const json = JSON.parse(cred);
+    if (json.access_token) {
+      headers.Authorization = `Bearer ${json.access_token}`;
+    } else if (json.key) {
+      url += `?key=${encodeURIComponent(json.key)}`;
+    } else {
+      url += `?key=${encodeURIComponent(cred)}`;
+    }
+  } catch {
+    url += `?key=${encodeURIComponent(cred)}`;
+  }
+
+  const fetchImpl = opts.fetchImpl || fetch;
+  const res = await fetchImpl(url, { headers });
+  if (!res.ok) {
+    dlog(`[asx-models] gemini: /models -> ${res.status}`);
+    return undefined;
+  }
+  const body: any = await res.json().catch(() => null);
+  const list = Array.isArray(body?.models) ? body.models : null;
+  if (!list?.length) return undefined;
+
+  const out: BackendChoice[] = [];
+  for (const m of list) {
+    let name = m?.name;
+    if (typeof name !== 'string' || !name) continue;
+    if (name.startsWith('models/')) name = name.slice('models/'.length);
+    // Only include generative models
+    const methods = m?.supportedGenerationMethods;
+    if (Array.isArray(methods) && !methods.includes('generateContent')) continue;
+    out.push({ id: name, model: name });
+  }
   return out.length ? out : undefined;
 }
+
+export { fetchAgyModels, fetchAgyModels as fetchGeminiModels };
+

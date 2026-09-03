@@ -60,6 +60,17 @@ const SHARED: Record<string, Entry[]> = {
     { name: 'AGENTS.md', type: 'file', cat: 'settings' },
     { name: 'settings.json', type: 'file', cat: 'settings' },
   ],
+  agy: [
+    { name: 'antigravity-cli/brain', type: 'dir', cat: 'sessions' },
+    { name: 'antigravity-cli/conversations', type: 'dir', cat: 'sessions' },
+    { name: 'antigravity-cli/history.jsonl', type: 'file', cat: 'sessions' },
+    { name: 'antigravity-cli/builtin/skills', type: 'dir', cat: 'skills' },
+    { name: 'config/skills', type: 'dir', cat: 'skills' },
+    { name: 'config/plugins', type: 'dir', cat: 'settings' },
+    { name: 'config/hooks.json', type: 'file', cat: 'hooks' },
+    { name: 'antigravity-cli/settings.json', type: 'file', cat: 'settings' },
+    { name: 'settings.json', type: 'file', cat: 'settings' },
+  ],
 };
 
 // Files ASX rewrites for cross-provider runs (proxy injection). Never symlink these
@@ -70,6 +81,7 @@ function providerKey(provider: string): string {
   const k = provider.toLowerCase();
   if (k.includes('claude')) return 'claude';
   if (k === 'xai') return 'grok';
+  if (k === 'gemini' || k === 'google' || k === 'google-gemini') return 'agy';
   return k;
 }
 
@@ -80,6 +92,7 @@ function defaultHomeFor(provider: string): string | null {
     case 'grok': return getHomeDotDir('grok');
     // Pi uses ~/.pi/agent (not ~/.pi) as the agent config home.
     case 'pi': return path.join(getHomeDotDir('pi'), 'agent');
+    case 'agy': return getHomeDotDir('gemini');
     default: return null;
   }
 }
