@@ -6,16 +6,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const keychain = vi.hoisted(() => new Map<string, string>());
 
 vi.mock('node:child_process', () => ({
-  execFileSync: vi.fn((cmd: string, args: string[]) => {
-    if (cmd !== 'security') return '';
+  execFileSync: vi.fn((cmd: string, args: string[], options?: any) => {
+    if (cmd !== '/usr/bin/security') return '';
     const service = args[args.indexOf('-s') + 1];
     if (args[0] === 'find-generic-password') {
-      const value = keychain.get(service);
-      if (!value) throw new Error('not found');
-      return value;
+      if (args.includes('-w')) {
+        const value = keychain.get(service);
+        if (!value) throw Object.assign(new Error('not found'), { status: 44 });
+        return value;
+      }
+      if (keychain.has(service)) return '';
+      throw Object.assign(new Error('not found'), { status: 44 });
+    }
+    if (args[0] === '-i') {
+      const line = String(options?.input || '').trim();
+      const svc = line.match(/-s "([^"]+)"/)?.[1];
+      const hex = line.match(/-X ([0-9a-f]+)/)?.[1];
+      if (svc && hex) keychain.set(svc, Buffer.from(hex, 'hex').toString('utf8'));
+      return '';
     }
     if (args[0] === 'add-generic-password') {
-      keychain.set(service, args[args.indexOf('-w') + 1]);
+      const hex = args[args.indexOf('-X') + 1];
+      keychain.set(service, Buffer.from(hex, 'hex').toString('utf8'));
       return '';
     }
     if (args[0] === 'delete-generic-password') {

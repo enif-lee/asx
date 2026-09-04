@@ -7,6 +7,7 @@ import path from 'node:path';
 import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
 import { getClaudeCodeOAuthToken, isClaudeCodeLongLivedToken } from './providers/claude-code.js';
+import { deleteClaudeKeychainCredential, getClaudeKeychainService } from './utils/claude-keychain.js';
 import { listAccounts, getActive, getAccountByName, getAccount, setShare, setProfileType, type AccountRecord } from './storage/account-store.js';
 import { getSecret } from './storage/secure-store.js';
 import { getProfileHome } from './storage/profile-home.js';
@@ -395,6 +396,9 @@ async function runLoginFlow(p: string, adapter: any, name?: string, opts: { long
     const dir = getProfileHome('claude', targetName);
     ensureHome700(dir);
     seedAgentHome('claude', dir);
+    // Claude reads the profile-hashed Keychain before a plaintext seed. Clear a
+    // stale item from an earlier profile generation; unavailable Keychains fail.
+    deleteClaudeKeychainCredential(getClaudeKeychainService(dir));
     try { fs.unlinkSync(path.join(dir, spec.file)); } catch {}
 
     const [cmd, ...args] = loginCmd;
