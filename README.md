@@ -99,16 +99,26 @@ asx e work.agy -p "hello from isolated agy home"
 asx e personal.zai agy -p "run agy UI on the ZAI backend"
 asx e work.agy codex "run Codex UI on the Antigravity backend"
 
-# Docker Credential Vault (Isolated Linux Users)
-# Solves OS Keychain collisions by storing credentials inside a single container under separate Linux users
-asx vault status                        # check vault status & Linux users
-asx vault start                         # start the asx-vault container
-asx login agy work --vault alice        # login in container shell under user 'alice'
-asx login claude personal --vault bob   # login in container shell under user 'bob'
-asx vault shell alice                   # open interactive shell as 'alice'
-asx e work.agy "run via proxy with vault credentials"
-asx e work.agy --in-vault "run directly inside container as alice"
+# Central Proxy Gateway & Linux Vault (Single-Flight Token Management)
+asx gateway start                       # Start central gateway daemon at http://127.0.0.1:8080
+asx gateway status                      # Check gateway health and active port
+asx gateway dashboard                   # Open OpenRouter-style web dashboard
+asx desktop                             # Launch native macOS menubar tray manager (⚡ ASX)
+
+# Simplified Proxy Execution
+# Frontends (claude, codex, agy) automatically point to the central gateway with virtual model routing
+asx codex claude -p "Hello"             # Run Claude Code with Codex backend
+asx e work.codex claude                 # Run Claude Code with work.codex profile
+asx e personal.claude codex             # Run Codex CLI with personal.claude backend
 ```
+
+## 🖥️ Menubar Desktop Manager & OpenRouter Dashboard
+
+ASX includes a native macOS menubar application (`desktop/asx-menubar`) and embedded web dashboard (`http://127.0.0.1:8080/dashboard`):
+- **Gateway Control**: One-click Start/Stop toggle and health status.
+- **Account & Vault Matrix**: Live view of Linux vault users (`/home/<user>`) and token readiness.
+- **Cached Usage Stats**: Tracks prompt/completion tokens and total request counts per account.
+- **Virtual Models (`GET /v1/models`)**: Exposes composite models (`<account>--<model>`) for Cursor, VS Code, and other OpenAI-compatible tools.
 
 ## 📋 Commands
 

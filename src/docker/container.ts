@@ -68,12 +68,13 @@ export async function ensureVaultRunning(
     await execFileAsync('docker', ['volume', 'create', volumeName], { timeout: 5000 });
   } catch {}
 
-  // Run daemon container with volume mounted to /home
-  // Note: Only mount specific working directory or safe paths, avoid recursive host home mount
+  // Run daemon container with volume mounted to /home and gateway port exposed
+  const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
   await execFileAsync('docker', [
     'run', '-d',
     '--name', containerName,
     '--restart', 'unless-stopped',
+    '-p', `127.0.0.1:${port}:${port}`,
     '-v', `${volumeName}:/home`,
     imageName,
   ], { timeout: 15_000 });

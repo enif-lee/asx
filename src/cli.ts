@@ -27,6 +27,8 @@ import {
   readVaultCredential,
   writeVaultCredential,
 } from './docker/index.js';
+import { launchWithGateway } from './gateway/launch.js';
+import { isGatewayRunning, ensureGatewayRunning, startGatewayServer } from './gateway/server.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -815,6 +817,96 @@ vaultUserCmd
     else console.error(chalk.red(`Failed to remove vault user: ${username}`));
   });
 
+const gatewayCmd = program
+  .command('gateway')
+  .description('Manage the central ASX Proxy Gateway daemon and OpenRouter-style web dashboard');
+
+gatewayCmd
+  .command('status')
+  .description('Check if the central gateway is running')
+  .action(async () => {
+    const running = await isGatewayRunning();
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    if (running) {
+      console.log(chalk.green(`Central Gateway is RUNNING at http://127.0.0.1:${port}`));
+      console.log(chalk.cyan(`Dashboard available at: http://127.0.0.1:${port}/dashboard`));
+    } else {
+      console.log(chalk.yellow(`Central Gateway is STOPPED (Port ${port})`));
+      console.log(chalk.gray('Start it with: asx gateway start'));
+    }
+  });
+
+gatewayCmd
+  .command('start')
+  .description('Start the central gateway daemon in background')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { startGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan(`Starting Central Gateway on port ${port}...`));
+    const ok = await startGatewayDaemon(port);
+    if (ok) {
+      console.log(chalk.green(`✓ Central Gateway is running at http://127.0.0.1:${port}`));
+      console.log(chalk.cyan(`Dashboard available at: http://127.0.0.1:${port}/dashboard`));
+    } else {
+      console.error(chalk.red('Failed to start gateway daemon.'));
+    }
+  });
+
+gatewayCmd
+  .command('stop')
+  .description('Stop the central gateway daemon')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { stopGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan(`Stopping Central Gateway on port ${port}...`));
+    const stopped = await stopGatewayDaemon(port);
+    if (stopped) {
+      console.log(chalk.yellow('✓ Central Gateway stopped.'));
+    } else {
+      console.log(chalk.gray('Gateway was not running.'));
+    }
+  });
+
+gatewayCmd
+  .command('dashboard')
+  .description('Open the OpenRouter-style gateway dashboard in default browser')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { startGatewayDaemon } = await import('./gateway/daemon.js');
+    await startGatewayDaemon(port);
+    const url = `http://127.0.0.1:${port}/dashboard`;
+    console.log(chalk.cyan(`Opening dashboard at ${url}...`));
+    const { exec } = await import('node:child_process');
+    exec(process.platform === 'darwin' ? `open ${url}` : `xdg-open ${url}`);
+  });
+
+program
+  .command('desktop')
+  .description('Launch the native macOS menubar desktop manager for ASX')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { startGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan('Ensuring Central Gateway is running...'));
+    await startGatewayDaemon(port);
+
+    const menubarBin = path.resolve(__dirname, '../desktop/asx-menubar');
+    if (fs.existsSync(menubarBin)) {
+      console.log(chalk.green('✓ Launching native macOS menubar tray app (⚡ ASX)...'));
+      const { spawn } = await import('node:child_process');
+      const child = spawn(menubarBin, [], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, ASX_GATEWAY_PORT: String(port) },
+      });
+      child.unref();
+      console.log(chalk.cyan('Click ⚡ ASX in the top menu bar to open the dashboard.'));
+    } else {
+      console.log(chalk.yellow('Menubar app not built yet. Opening web dashboard...'));
+      const { exec } = await import('node:child_process');
+      exec(`open http://127.0.0.1:${port}/dashboard`);
+    }
+  });
+
 withShareFlags(program
   .command('sharing <name>')
   .description(`Show or change what a profile shares from the provider's default home.\nCategories vary by provider. With no flags, prints the current setting.\nExamples:\n  asx sharing ed.claude --isolated\n  asx sharing ed.claude --share sessions,skills\n  asx sharing ed.claude --isolate settings`))
@@ -987,201 +1079,22 @@ program
     }
     const nativeBin = spec.bin;
 
-    let env = { ...process.env };
-    let proxyHandle: { url?: string; stop: () => void } | null = null;
-    let crossContextHome: string | null = null;
-    let keepContext = false;
-    let profileSecret: string | null | undefined;
-    const readProfileSecret = async () => {
-      if (profileSecret === undefined) profileSecret = await getSecret(profileProvider, accountName);
-      return profileSecret;
-    };
-
-    // Same-provider exec uses the profile home as the store. Cross-provider exec
-    // creates a short-lived context home and a proxy; cleanup handles both.
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (proxyHandle) {
-        try { proxyHandle.stop(); } catch {}
-      }
-      if (crossContextHome && !keepContext) {
-        try { removeCrossSessionAgentHome(crossContextHome); }
-        catch (e: any) { dlog('[asx exec] failed to remove cross context:', e?.message || e); }
-      }
-    };
+    const rawForwardArgs = argv.slice(forwardStart).filter((a): a is string => typeof a === 'string');
+    // If first argument is target frontend provider, consume it
+    let frontendProvider = agentProvider;
+    let forwardArgs = rawForwardArgs;
+    if (specifiedProvider && rawForwardArgs[0] === specifiedProvider) {
+      forwardArgs = rawForwardArgs.slice(1);
+    }
 
     try {
-      const execArgs = parseExecArgs(rawAfter, { isCross, agentProvider });
-      keepContext = execArgs.keepContext || process.env.ASX_KEEP_CONTEXT === '1';
-
-      // Auto-refresh the profile credential if expired, before any cred is read/seeded.
-      const wantDebug = options?.debug || execArgs.debug;
-      const fresh = await ensureFresh(profileProvider, accountName, wantDebug);
-      if (!fresh) {
-        console.error(chalk.red(`[asx] ${profileProvider}/${accountName} credential is expired and could not be refreshed. Re-login: asx login ${profileProvider}`));
-        process.exit(1);
-      }
-      let claudeLongLivedToken: string | null = null;
-      if (normalizeProvider(profileProvider) === 'claude') {
-        const raw = await readProfileSecret();
-        if (raw && isClaudeCodeLongLivedToken(raw)) claudeLongLivedToken = getClaudeCodeOAuthToken(raw);
-      }
-      if (!isCross && normalizeProvider(agentProvider) === 'claude' && claudeLongLivedToken) {
-        env.CLAUDE_CODE_OAUTH_TOKEN = claudeLongLivedToken;
-      }
-      const isVaultProfile = acct.profileType === 'vault';
-      const vaultUser = acct.vaultUser || accountName.split('.')[0];
-
-      if (isVaultProfile && options?.inVault) {
-        await ensureVaultRunning();
-        let forwardArgs = execArgs.forwardArgs;
-        if (options?.bypass || execArgs.bypass) {
-          forwardArgs = [...getBypassFlags(agentProvider), ...forwardArgs];
-        }
-        console.log(chalk.cyan(`[asx vault] Running ${nativeBin} directly inside container as user '${vaultUser}'...`));
-        const res = await execInVault([nativeBin, ...forwardArgs], {
-          user: vaultUser,
-          interactive: true,
-        });
-        process.exit(res.code);
-      }
-
-      const needsProxy = isCross || isVaultProfile;
-
-      const profileAdapter = getAdapter(profileProvider);
-      const systemProfile = acct.profileType === 'system' || await isCurrentSystemProfile(profileProvider, accountName, profileAdapter);
-      if (!needsProxy) {
-        if (systemProfile) {
-          // System profiles intentionally use the provider's normal user-level
-          // home (~/.codex, ~/.claude, ~/.grok). No env override, no symlink setup.
-          const live = await (profileAdapter.getCurrentCredential?.() ?? Promise.resolve(null));
-          const stored = await readProfileSecret();
-          if (stored && live && stored !== live) {
-            console.error(chalk.red(`${profileProvider}/${accountName} is a system profile but is not current in system. Run: asx switch ${accountName}`));
-            process.exit(1);
-          }
-        } else {
-        // Same provider: the profile home already holds the credential at the
-        // native filename (SSOT). Point the binary at it directly — no copy.
-        const home = getProfileHome(profileProvider, accountName);
-        ensureHome700(home);
-        env[spec.homeEnv] = home;
-        seedAgentHome(agentProvider, home);
-        // Share the categories this profile opted into (default: all) from the
-        // provider's default home so the isolated profile isn't a blank slate.
-        linkSharedState(profileProvider, home, { isCross: false, categories: acct.share });
-
-        // A long-lived token is injected via env instead of a credential file.
-        if (!(normalizeProvider(agentProvider) === 'claude' && claudeLongLivedToken)) {
-          const cred = await readProfileSecret();
-          if (!cred) {
-            console.error(chalk.red(`No stored credential for ${profileProvider}/${accountName}`));
-            process.exit(1);
-          }
-          // cred already lives at getProfileCredentialPath(profileProvider, accountName),
-          // which equals <home>/<native file>. Nothing to materialize.
-        }
-        }
-      } else {
-        // Cross / Vault proxy: the agent binary runs under a fresh context home with a dummy
-        // stub so it skips its own login; the real backend auth is the proxy's.
-        const home = crossSessionAgentHome(agentProvider, accountName);
-        crossContextHome = home;
-        env[spec.homeEnv] = home;
-        seedAgentHome(agentProvider, home);
-        // Share the agent's own session history/settings (but not config.toml —
-        // the proxy injection rewrites that below), honoring this run's choice.
-        linkSharedState(agentProvider, home, { isCross: true, categories: execArgs.share.provided ? execArgs.share.value : undefined });
-        if (spec.stub) {
-          // grok has stub=null — its injected config.toml handles auth instead.
-          try { fs.writeFileSync(path.join(home, spec.file), spec.stub(), { mode: 0o600 }); } catch {}
-        }
-        if (keepContext) console.error(chalk.gray(`[asx] keeping cross context: ${home}`));
-      }
-
-      // forwardArgs already prepared above (target consumed if present)
-      let forwardArgs = execArgs.forwardArgs;
-
-      // Handle --debug / -d (ASX-level): enable proxy/exec logs, strip from forwarded args.
-      const debug = options?.debug || execArgs.debug;
-      if (debug) {
-        process.env.ASX_DEBUG = '1';
-      }
-
-      // Handle --bypass / -b from either options or raw args
-      const bypass = options?.bypass || execArgs.bypass;
-
-      if (bypass) {
-        const bypassFlags = getBypassFlags(agentProvider);
-        forwardArgs = [...bypassFlags, ...forwardArgs];
-      }
-
-      // --- ASX Proxy handling ---
-      if (needsProxy) {
-        dlog(chalk.blue(`[asx exec] proxy enabled: profile=${profileProvider} agent=${agentProvider} vault=${isVaultProfile} (profile=${accountName})`));
-        const proxyMod = await import('./proxy/index.js');
-        const { injectProxyEndpoint } = await import('./proxy/inject.js');
-
-        // Profile provides the backend credential (read from vault if it's a vault profile)
-        let backendCred: string | null = null;
-        if (isVaultProfile) {
-          try {
-            backendCred = await readVaultCredential(vaultUser, profileProvider);
-          } catch {}
-        }
-        if (!backendCred) {
-          backendCred = await readProfileSecret();
-        }
-        if (!backendCred) {
-          console.error(chalk.red(`No stored credential for profile ${profileProvider}/${accountName}`));
-          process.exit(1);
-        }
-
-        proxyHandle = await proxyMod.startProxyForExec({
-          // What the launched agent will speak (incoming to proxy)
-          sourceProvider: agentProvider,
-          // What the backend actually is (profile's provider)
-          targetProvider: profileProvider,
-          targetCredential: { apiKey: backendCred, raw: backendCred, type: profileProvider === 'claude' ? 'anthropic' : 'openai' } as any,
-        });
-
-        if (proxyHandle?.url) {
-          await injectProxyEndpoint(agentProvider, env, proxyHandle.url, env[spec.homeEnv], profileProvider, backendCred);
-        }
-      }
-
-      dlog(chalk.blue(`[asx exec] agent=${agentProvider} profile=${profileProvider}/${accountName} isolated=${!!env[spec.homeEnv]}${bypass ? ' +bypass' : ''}${isCross ? ' +proxy' : ''}`));
-      const child = spawnNative(nativeBin, forwardArgs, { env, stdio: 'inherit' });
-      const handleSignal = (signal: NodeJS.Signals) => {
-        cleanup();
-        try { child.kill(signal); } catch {}
-        process.exit(signal === 'SIGINT' ? 130 : 143);
-      };
-      process.once('SIGINT', handleSignal);
-      process.once('SIGTERM', handleSignal);
-      const removeSignalHandlers = () => {
-        process.off('SIGINT', handleSignal);
-        process.off('SIGTERM', handleSignal);
-      };
-
-      child.on('exit', (code) => {
-        removeSignalHandlers();
-        cleanup();
-        process.exit(code ?? 0);
+      const exitCode = await launchWithGateway(accountName, frontendProvider, forwardArgs, {
+        bypass: options?.bypass,
+        debug: options?.debug,
       });
-
-      child.on('error', (err) => {
-        removeSignalHandlers();
-        cleanup();
-        console.error(chalk.red(err.message || err));
-        process.exit(1);
-      });
-
+      process.exit(exitCode);
     } catch (e: any) {
-      cleanup();
-      console.error(chalk.red(e.message || e));
+      console.error(chalk.red(`Failed to execute via central gateway: ${e?.message || e}`));
       process.exit(1);
     }
   });

@@ -9,3 +9,4 @@ release/
 coverage/
 tsconfig.tsbuildinfo
 *.tsbuildinfo
+desktop/asx-menubar

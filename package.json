@@ -19,6 +19,7 @@
   "scripts": {
     "test": "vitest run",
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc --build --force && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "build:desktop": "swiftc -O -framework Cocoa -framework WebKit desktop/main.swift -o desktop/asx-menubar",
     "dev": "tsx src/cli.ts",
     "prepare": "npm run build",
     "start": "node dist/cli.js"

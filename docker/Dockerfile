@@ -20,4 +20,6 @@ RUN echo "%sudo ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 # Set up working directory
 WORKDIR /workspace
 
+EXPOSE 8080
+
 CMD ["tail", "-f", "/dev/null"]
