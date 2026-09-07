@@ -66,9 +66,9 @@ export function generateDashboardHtml(port: number): string {
   <style>
     * { box-sizing: border-box; }
     html, body {
-      width: 420px;
-      height: 520px;
-      max-height: 520px;
+      width: 440px;
+      height: 540px;
+      max-height: 540px;
       margin: 0;
       padding: 0;
       overflow: hidden;
@@ -81,7 +81,7 @@ export function generateDashboardHtml(port: number): string {
     ::-webkit-scrollbar-thumb:hover { background: #2d334a; }
   </style>
 </head>
-<body class="bg-dark-950 text-slate-100 flex flex-col justify-between antialiased text-[11px]">
+<body class="bg-dark-950 text-slate-100 flex flex-col justify-between antialiased text-[12px]">
   <!-- Top Bar -->
   <header class="px-3.5 py-2.5 bg-dark-900 border-b border-dark-700 flex items-center justify-between shrink-0">
     <div class="flex items-center space-x-2">
@@ -89,19 +89,19 @@ export function generateDashboardHtml(port: number): string {
         ⚡
       </div>
       <div>
-        <h1 class="text-xs font-semibold tracking-wide text-white flex items-center gap-1.5">
+        <h1 class="text-sm font-semibold tracking-wide text-white flex items-center gap-1.5">
           ASX Gateway
-          <span class="text-[9px] font-mono text-slate-400">:${port}</span>
+          <span class="text-[10px] font-mono text-slate-400">:${port}</span>
         </h1>
       </div>
     </div>
     <div class="flex items-center space-x-2">
-      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
         <span class="h-1.5 w-1.5 rounded-full bg-emerald-400 mr-1 animate-pulse"></span>
         Online
       </span>
       <button onclick="refreshData()" title="Reload data" class="p-1 text-slate-400 hover:text-white rounded hover:bg-dark-700 transition">
-        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
       </button>
     </div>
   </header>
@@ -109,32 +109,32 @@ export function generateDashboardHtml(port: number): string {
   <!-- Metrics Strip (Compact 1-row) -->
   <div class="px-3 py-1.5 bg-dark-900/60 border-b border-dark-700/80 grid grid-cols-4 gap-2 text-center shrink-0">
     <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
-      <span class="text-[9px] text-slate-400 block">REQS</span>
-      <span id="stat-requests" class="font-bold text-white text-xs">0</span>
+      <span class="text-[10px] text-slate-400 block">REQS</span>
+      <span id="stat-requests" class="font-bold text-white text-sm">0</span>
     </div>
     <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
-      <span class="text-[9px] text-slate-400 block">TOKENS</span>
-      <span id="stat-tokens" class="font-bold text-indigo-400 text-xs">0</span>
+      <span class="text-[10px] text-slate-400 block">TOKENS</span>
+      <span id="stat-tokens" class="font-bold text-indigo-400 text-sm">0</span>
     </div>
     <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
-      <span class="text-[9px] text-slate-400 block">ACCOUNTS</span>
-      <span id="stat-accounts" class="font-bold text-emerald-400 text-xs">0</span>
+      <span class="text-[10px] text-slate-400 block">ACCOUNTS</span>
+      <span id="stat-accounts" class="font-bold text-emerald-400 text-sm">0</span>
     </div>
     <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
-      <span class="text-[9px] text-slate-400 block">MODELS</span>
-      <span id="stat-models" class="font-bold text-purple-400 text-xs">0</span>
+      <span class="text-[10px] text-slate-400 block">MODELS</span>
+      <span id="stat-models" class="font-bold text-purple-400 text-sm">0</span>
     </div>
   </div>
 
   <!-- Tab Switcher -->
   <div class="px-3 pt-2 bg-dark-950 flex space-x-1 border-b border-dark-700 shrink-0">
-    <button id="tab-btn-accounts" onclick="switchTab('accounts')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-brand-500 text-white transition">
+    <button id="tab-btn-accounts" onclick="switchTab('accounts')" class="px-3 py-1 font-medium text-xs border-b-2 border-brand-500 text-white transition">
       Accounts &amp; Vault
     </button>
-    <button id="tab-btn-models" onclick="switchTab('models')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
+    <button id="tab-btn-models" onclick="switchTab('models')" class="px-3 py-1 font-medium text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
       Virtual Models
     </button>
-    <button id="tab-btn-usage" onclick="switchTab('usage')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
+    <button id="tab-btn-usage" onclick="switchTab('usage')" class="px-3 py-1 font-medium text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
       Usage
     </button>
   </div>
@@ -144,30 +144,30 @@ export function generateDashboardHtml(port: number): string {
     <!-- Accounts View -->
     <div id="tab-accounts" class="space-y-1.5">
       <div id="accounts-list" class="space-y-1.5">
-        <div class="p-4 text-center text-slate-500">Loading accounts...</div>
+        <div class="p-4 text-center text-slate-500 text-xs">Loading accounts...</div>
       </div>
     </div>
 
     <!-- Models View -->
     <div id="tab-models" class="hidden space-y-1.5">
       <div class="mb-1.5">
-        <input id="model-search" oninput="filterModels()" type="text" placeholder="Search models (e.g. gpt, claude)..." class="w-full bg-dark-800 border border-dark-700 rounded px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-brand-500">
+        <input id="model-search" oninput="filterModels()" type="text" placeholder="Search models (e.g. gpt, claude)..." class="w-full bg-dark-800 border border-dark-700 rounded px-2.5 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-brand-500">
       </div>
       <div id="models-list" class="space-y-1">
-        <div class="p-4 text-center text-slate-500">Loading virtual models...</div>
+        <div class="p-4 text-center text-slate-500 text-xs">Loading virtual models...</div>
       </div>
     </div>
 
     <!-- Usage View -->
     <div id="tab-usage" class="hidden space-y-1.5">
       <div id="usage-list" class="space-y-1.5">
-        <div class="p-4 text-center text-slate-500">No usage recorded yet.</div>
+        <div class="p-4 text-center text-slate-500 text-xs">No usage recorded yet.</div>
       </div>
     </div>
   </div>
 
   <!-- Bottom Bar -->
-  <footer class="px-3 py-1.5 bg-dark-900 border-t border-dark-700 flex items-center justify-between text-[10px] text-slate-500 shrink-0">
+  <footer class="px-3.5 py-2 bg-dark-900 border-t border-dark-700 flex items-center justify-between text-[11px] text-slate-500 shrink-0">
     <span class="truncate font-mono">asx &lt;backend&gt; &lt;frontend&gt;</span>
     <span class="text-indigo-400 font-medium">Single-Flight Guard</span>
   </footer>
@@ -178,10 +178,10 @@ export function generateDashboardHtml(port: number): string {
     function switchTab(tab) {
       ['accounts', 'models', 'usage'].forEach(t => {
         document.getElementById('tab-' + t).classList.add('hidden');
-        document.getElementById('tab-btn-' + t).className = 'px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition';
+        document.getElementById('tab-btn-' + t).className = 'px-3 py-1 font-medium text-xs border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition';
       });
       document.getElementById('tab-' + tab).classList.remove('hidden');
-      document.getElementById('tab-btn-' + tab).className = 'px-3 py-1 font-medium text-[11px] border-b-2 border-brand-500 text-white transition';
+      document.getElementById('tab-btn-' + tab).className = 'px-3 py-1 font-medium text-xs border-b-2 border-brand-500 text-white transition';
     }
 
     async function refreshData() {
@@ -207,24 +207,24 @@ export function generateDashboardHtml(port: number): string {
         const accList = document.getElementById('accounts-list');
         accList.innerHTML = '';
         if (accRes.length === 0) {
-          accList.innerHTML = '<div class="p-4 text-center text-slate-500">No accounts configured. Run asx login &lt;prov&gt; --vault</div>';
+          accList.innerHTML = '<div class="p-4 text-center text-slate-500 text-xs">No accounts configured. Run asx login &lt;prov&gt; --vault</div>';
         } else {
           accRes.forEach(a => {
             const div = document.createElement('div');
             div.className = 'p-2 rounded-md bg-dark-800 border border-dark-700/70 flex items-center justify-between hover:border-dark-600 transition';
             div.innerHTML = \`
               <div class="flex items-center space-x-2 truncate">
-                <span class="px-1.5 py-0.5 rounded bg-dark-700 text-slate-300 font-mono text-[10px] uppercase font-semibold shrink-0">\${a.provider}</span>
+                <span class="px-1.5 py-0.5 rounded bg-dark-700 text-slate-300 font-mono text-[11px] uppercase font-semibold shrink-0">\${a.provider}</span>
                 <div class="truncate">
-                  <span class="font-medium text-white text-[11px] block truncate">\${a.accountName}</span>
-                  <span class="text-[9px] text-slate-500 font-mono block">vault: \${a.vaultUser}</span>
+                  <span class="font-medium text-white text-xs block truncate">\${a.accountName}</span>
+                  <span class="text-[10px] text-slate-500 font-mono block">vault: \${a.vaultUser}</span>
                 </div>
               </div>
               <div class="flex items-center space-x-1.5 shrink-0">
-                <span class="inline-block px-1.5 py-0.5 rounded text-[9px] font-medium \${a.hasToken ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}">
+                <span class="inline-block px-1.5 py-0.5 rounded text-[10px] font-medium \${a.hasToken ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}">
                   \${a.hasToken ? 'Ready' : 'No Token'}
                 </span>
-                <button onclick="triggerRefresh('\${a.accountName}')" title="Refresh OAuth token" class="px-1.5 py-0.5 rounded bg-dark-700 text-indigo-400 hover:text-indigo-300 text-[10px] font-medium hover:bg-dark-600 transition">
+                <button onclick="triggerRefresh('\${a.accountName}')" title="Refresh OAuth token" class="px-2 py-0.5 rounded bg-dark-700 text-indigo-400 hover:text-indigo-300 text-[11px] font-medium hover:bg-dark-600 transition">
                   Sync
                 </button>
               </div>
@@ -241,17 +241,17 @@ export function generateDashboardHtml(port: number): string {
         const usageList = document.getElementById('usage-list');
         usageList.innerHTML = '';
         if (statRes.length === 0) {
-          usageList.innerHTML = '<div class="p-4 text-center text-slate-500">No requests processed yet.</div>';
+          usageList.innerHTML = '<div class="p-4 text-center text-slate-500 text-xs">No requests processed yet.</div>';
         } else {
           statRes.forEach(s => {
             const div = document.createElement('div');
-            div.className = 'p-2 rounded-md bg-dark-800 border border-dark-700/70 text-[11px] space-y-1';
+            div.className = 'p-2 rounded-md bg-dark-800 border border-dark-700/70 text-xs space-y-1';
             div.innerHTML = \`
               <div class="flex justify-between items-center">
                 <span class="font-medium text-white">\${s.accountName}</span>
-                <span class="text-slate-400 font-mono text-[10px]">\${s.requestCount} reqs</span>
+                <span class="text-slate-400 font-mono text-[11px]">\${s.requestCount} reqs</span>
               </div>
-              <div class="flex justify-between text-[10px] text-slate-400 font-mono">
+              <div class="flex justify-between text-[11px] text-slate-400 font-mono">
                 <span>Prompt: \${s.promptTokens}</span>
                 <span>Completion: \${s.completionTokens}</span>
                 <span class="text-indigo-400 font-semibold">Total: \${s.totalTokens}</span>
@@ -269,15 +269,15 @@ export function generateDashboardHtml(port: number): string {
       const mlist = document.getElementById('models-list');
       mlist.innerHTML = '';
       if (models.length === 0) {
-        mlist.innerHTML = '<div class="p-3 text-center text-slate-500">No matching models found.</div>';
+        mlist.innerHTML = '<div class="p-3 text-center text-slate-500 text-xs">No matching models found.</div>';
         return;
       }
       models.forEach(m => {
         const div = document.createElement('div');
-        div.className = 'px-2 py-1.5 rounded bg-dark-800/80 border border-dark-700/60 flex items-center justify-between text-[10px] hover:border-brand-500/40 transition';
+        div.className = 'px-2.5 py-1.5 rounded bg-dark-800/80 border border-dark-700/60 flex items-center justify-between text-xs hover:border-brand-500/40 transition';
         div.innerHTML = \`
-          <span class="font-mono text-indigo-300 truncate mr-1.5" title="\${m.id}">\${m.id}</span>
-          <button onclick="copyModel('\${m.id}', this)" class="text-[9px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-1.5 py-0.5 rounded transition shrink-0">Copy</button>
+          <span class="font-mono text-indigo-300 truncate mr-1.5 text-xs" title="\${m.id}">\${m.id}</span>
+          <button onclick="copyModel('\${m.id}', this)" class="text-[10px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-2 py-0.5 rounded transition shrink-0">Copy</button>
         \`;
         mlist.appendChild(div);
       });
@@ -293,10 +293,10 @@ export function generateDashboardHtml(port: number): string {
       navigator.clipboard.writeText(id);
       const prev = btn.innerText;
       btn.innerText = 'Copied!';
-      btn.className = 'text-[9px] bg-emerald-600 text-white px-1.5 py-0.5 rounded transition shrink-0';
+      btn.className = 'text-[10px] bg-emerald-600 text-white px-2 py-0.5 rounded transition shrink-0';
       setTimeout(() => {
         btn.innerText = prev;
-        btn.className = 'text-[9px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-1.5 py-0.5 rounded transition shrink-0';
+        btn.className = 'text-[10px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-2 py-0.5 rounded transition shrink-0';
       }, 1200);
     }
 
