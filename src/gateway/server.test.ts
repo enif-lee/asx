@@ -32,8 +32,8 @@ describe('Central Gateway Server', () => {
     const res = await fetch(`${gateway.url}/dashboard`);
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(html).toContain('ASX GATEWAY');
-    expect(html).toContain('Managed Accounts');
+    expect(html.toLowerCase()).toContain('asx gateway');
+    expect(html).toContain('Accounts &amp; Vault');
   });
 
   it('serves accounts and stats REST APIs', async () => {

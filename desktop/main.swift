@@ -13,7 +13,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             button.target = self
         }
 
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 440, height: 600))
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 420, height: 520))
         webView.setValue(false, forKey: "drawsBackground") // dark transparent background
         
         let port = ProcessInfo.processInfo.environment["ASX_GATEWAY_PORT"] ?? "8080"
@@ -23,7 +23,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let viewController = NSViewController()
         viewController.view = webView
-        popover.contentSize = NSSize(width: 440, height: 600)
+        popover.contentSize = NSSize(width: 420, height: 520)
         popover.contentViewController = viewController
         popover.behavior = .transient
     }

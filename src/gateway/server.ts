@@ -44,10 +44,10 @@ function detectSourceProvider(urlPath: string, req: http.IncomingMessage): strin
 
 export function generateDashboardHtml(port: number): string {
   return `<!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="dark h-full">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>ASX Central Gateway</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -57,104 +57,133 @@ export function generateDashboardHtml(port: number): string {
         extend: {
           colors: {
             brand: { 500: '#6366f1', 600: '#4f46e5' },
-            dark: { 900: '#090a0f', 800: '#12141c', 700: '#1d202d', 600: '#2a2e40' }
+            dark: { 950: '#08090d', 900: '#0d0f17', 800: '#151824', 700: '#202436', 600: '#2d334a' }
           }
         }
       }
     }
   </script>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-    .neon-border { box-shadow: 0 0 15px rgba(99, 102, 241, 0.2); }
+    * { box-sizing: border-box; }
+    html, body {
+      width: 420px;
+      height: 520px;
+      max-height: 520px;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, sans-serif;
+      user-select: none;
+    }
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #202436; border-radius: 2px; }
+    ::-webkit-scrollbar-thumb:hover { background: #2d334a; }
   </style>
 </head>
-<body class="bg-dark-900 text-slate-100 min-h-screen flex flex-col antialiased">
-  <!-- Top Navigation -->
-  <header class="border-b border-dark-700 bg-dark-800/80 backdrop-blur sticky top-0 z-50 px-6 py-3.5 flex items-center justify-between">
-    <div class="flex items-center space-x-3">
-      <div class="h-8 w-8 rounded-lg bg-gradient-to-tr from-brand-600 to-indigo-400 flex items-center justify-center font-bold text-white shadow-lg shadow-indigo-500/30">
-        A
+<body class="bg-dark-950 text-slate-100 flex flex-col justify-between antialiased text-[11px]">
+  <!-- Top Bar -->
+  <header class="px-3.5 py-2.5 bg-dark-900 border-b border-dark-700 flex items-center justify-between shrink-0">
+    <div class="flex items-center space-x-2">
+      <div class="h-6 w-6 rounded bg-gradient-to-tr from-brand-600 to-indigo-400 flex items-center justify-center font-bold text-white shadow-sm text-xs">
+        ⚡
       </div>
       <div>
-        <h1 class="text-sm font-semibold tracking-wide text-white">ASX GATEWAY</h1>
-        <p class="text-[10px] text-slate-400">Docker Vault &amp; Central Proxy</p>
+        <h1 class="text-xs font-semibold tracking-wide text-white flex items-center gap-1.5">
+          ASX Gateway
+          <span class="text-[9px] font-mono text-slate-400">:${port}</span>
+        </h1>
       </div>
     </div>
-    <div class="flex items-center space-x-3">
-      <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
-        Online :${port}
+    <div class="flex items-center space-x-2">
+      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400 mr-1 animate-pulse"></span>
+        Online
       </span>
-      <button onclick="refreshData()" class="text-xs bg-dark-700 hover:bg-dark-600 text-slate-300 px-3 py-1.5 rounded-md border border-dark-600 transition">
-        Refresh
+      <button onclick="refreshData()" title="Reload data" class="p-1 text-slate-400 hover:text-white rounded hover:bg-dark-700 transition">
+        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
       </button>
     </div>
   </header>
 
-  <!-- Main Content -->
-  <main class="flex-1 max-w-6xl w-full mx-auto p-6 space-y-6">
-    <!-- Stat Cards -->
-    <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-      <div class="bg-dark-800 border border-dark-700 rounded-xl p-4">
-        <p class="text-xs text-slate-400 uppercase tracking-wider font-medium">Total Requests</p>
-        <p id="stat-requests" class="text-2xl font-bold text-white mt-1">0</p>
-      </div>
-      <div class="bg-dark-800 border border-dark-700 rounded-xl p-4">
-        <p class="text-xs text-slate-400 uppercase tracking-wider font-medium">Tokens Processed</p>
-        <p id="stat-tokens" class="text-2xl font-bold text-indigo-400 mt-1">0</p>
-      </div>
-      <div class="bg-dark-800 border border-dark-700 rounded-xl p-4">
-        <p class="text-xs text-slate-400 uppercase tracking-wider font-medium">Active Accounts</p>
-        <p id="stat-accounts" class="text-2xl font-bold text-emerald-400 mt-1">0</p>
-      </div>
-      <div class="bg-dark-800 border border-dark-700 rounded-xl p-4">
-        <p class="text-xs text-slate-400 uppercase tracking-wider font-medium">Virtual Models</p>
-        <p id="stat-models" class="text-2xl font-bold text-purple-400 mt-1">0</p>
+  <!-- Metrics Strip (Compact 1-row) -->
+  <div class="px-3 py-1.5 bg-dark-900/60 border-b border-dark-700/80 grid grid-cols-4 gap-2 text-center shrink-0">
+    <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
+      <span class="text-[9px] text-slate-400 block">REQS</span>
+      <span id="stat-requests" class="font-bold text-white text-xs">0</span>
+    </div>
+    <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
+      <span class="text-[9px] text-slate-400 block">TOKENS</span>
+      <span id="stat-tokens" class="font-bold text-indigo-400 text-xs">0</span>
+    </div>
+    <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
+      <span class="text-[9px] text-slate-400 block">ACCOUNTS</span>
+      <span id="stat-accounts" class="font-bold text-emerald-400 text-xs">0</span>
+    </div>
+    <div class="bg-dark-800/80 rounded px-1.5 py-1 border border-dark-700/50">
+      <span class="text-[9px] text-slate-400 block">MODELS</span>
+      <span id="stat-models" class="font-bold text-purple-400 text-xs">0</span>
+    </div>
+  </div>
+
+  <!-- Tab Switcher -->
+  <div class="px-3 pt-2 bg-dark-950 flex space-x-1 border-b border-dark-700 shrink-0">
+    <button id="tab-btn-accounts" onclick="switchTab('accounts')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-brand-500 text-white transition">
+      Accounts &amp; Vault
+    </button>
+    <button id="tab-btn-models" onclick="switchTab('models')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
+      Virtual Models
+    </button>
+    <button id="tab-btn-usage" onclick="switchTab('usage')" class="px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
+      Usage
+    </button>
+  </div>
+
+  <!-- Tab Content (Fixed Height Scrollable Area) -->
+  <div class="flex-1 overflow-y-auto px-3 py-2 space-y-1.5">
+    <!-- Accounts View -->
+    <div id="tab-accounts" class="space-y-1.5">
+      <div id="accounts-list" class="space-y-1.5">
+        <div class="p-4 text-center text-slate-500">Loading accounts...</div>
       </div>
     </div>
 
-    <!-- Accounts and Usage Grid -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-      <!-- Managed Accounts -->
-      <div class="lg:col-span-2 bg-dark-800 border border-dark-700 rounded-xl overflow-hidden shadow-sm">
-        <div class="px-5 py-4 border-b border-dark-700 flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-white">Managed Accounts &amp; Linux Vault</h2>
-          <span class="text-xs text-slate-400">Posix Isolated</span>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs text-slate-300">
-            <thead class="bg-dark-900/50 text-slate-400 uppercase font-medium text-[10px] tracking-wider border-b border-dark-700">
-              <tr>
-                <th class="px-5 py-3">Account</th>
-                <th class="px-5 py-3">Provider</th>
-                <th class="px-5 py-3">Linux Vault User</th>
-                <th class="px-5 py-3">Status</th>
-                <th class="px-5 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody id="accounts-tbody" class="divide-y divide-dark-700">
-              <tr><td colspan="5" class="px-5 py-8 text-center text-slate-500">Loading accounts...</td></tr>
-            </tbody>
-          </table>
-        </div>
+    <!-- Models View -->
+    <div id="tab-models" class="hidden space-y-1.5">
+      <div class="mb-1.5">
+        <input id="model-search" oninput="filterModels()" type="text" placeholder="Search models (e.g. gpt, claude)..." class="w-full bg-dark-800 border border-dark-700 rounded px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-brand-500">
       </div>
-
-      <!-- Quick Launch & Virtual Models -->
-      <div class="bg-dark-800 border border-dark-700 rounded-xl p-5 flex flex-col">
-        <h2 class="text-sm font-semibold text-white mb-2">Available Virtual Models</h2>
-        <p class="text-xs text-slate-400 mb-4">Use these composite model IDs in Cursor, Codex, or Claude:</p>
-        <div id="models-list" class="space-y-2 flex-1 overflow-y-auto max-h-[320px] pr-1">
-          <p class="text-xs text-slate-500">Loading models...</p>
-        </div>
+      <div id="models-list" class="space-y-1">
+        <div class="p-4 text-center text-slate-500">Loading virtual models...</div>
       </div>
     </div>
-  </main>
 
-  <footer class="border-t border-dark-700 py-3 text-center text-xs text-slate-500">
-    ASX Central Gateway &bull; Single-Flight Token Rotation Guard &bull; Port ${port}
+    <!-- Usage View -->
+    <div id="tab-usage" class="hidden space-y-1.5">
+      <div id="usage-list" class="space-y-1.5">
+        <div class="p-4 text-center text-slate-500">No usage recorded yet.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Bar -->
+  <footer class="px-3 py-1.5 bg-dark-900 border-t border-dark-700 flex items-center justify-between text-[10px] text-slate-500 shrink-0">
+    <span class="truncate font-mono">asx &lt;backend&gt; &lt;frontend&gt;</span>
+    <span class="text-indigo-400 font-medium">Single-Flight Guard</span>
   </footer>
 
   <script>
+    let cachedModels = [];
+
+    function switchTab(tab) {
+      ['accounts', 'models', 'usage'].forEach(t => {
+        document.getElementById('tab-' + t).classList.add('hidden');
+        document.getElementById('tab-btn-' + t).className = 'px-3 py-1 font-medium text-[11px] border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition';
+      });
+      document.getElementById('tab-' + tab).classList.remove('hidden');
+      document.getElementById('tab-btn-' + tab).className = 'px-3 py-1 font-medium text-[11px] border-b-2 border-brand-500 text-white transition';
+    }
+
     async function refreshData() {
       try {
         const [accRes, statRes, modRes] = await Promise.all([
@@ -163,67 +192,119 @@ export function generateDashboardHtml(port: number): string {
           fetch('/v1/models').then(r => r.json())
         ]);
 
-        // Stats summary
+        // Stat counters
         let totalReqs = 0, totalTokens = 0;
         statRes.forEach(s => {
           totalReqs += (s.requestCount || 0);
           totalTokens += (s.totalTokens || 0);
         });
-        document.getElementById('stat-requests').innerText = totalReqs.toLocaleString();
-        document.getElementById('stat-tokens').innerText = totalTokens.toLocaleString();
+        document.getElementById('stat-requests').innerText = totalReqs;
+        document.getElementById('stat-tokens').innerText = totalTokens > 1000 ? (totalTokens/1000).toFixed(1) + 'k' : totalTokens;
         document.getElementById('stat-accounts').innerText = accRes.length;
         document.getElementById('stat-models').innerText = (modRes.data || []).length;
 
-        // Accounts Table
-        const tbody = document.getElementById('accounts-tbody');
-        tbody.innerHTML = '';
+        // Accounts
+        const accList = document.getElementById('accounts-list');
+        accList.innerHTML = '';
         if (accRes.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" class="px-5 py-6 text-center text-slate-500">No accounts configured yet. Run asx login &lt;prov&gt; --vault</td></tr>';
+          accList.innerHTML = '<div class="p-4 text-center text-slate-500">No accounts configured. Run asx login &lt;prov&gt; --vault</div>';
         } else {
           accRes.forEach(a => {
-            const tr = document.createElement('tr');
-            tr.className = 'hover:bg-dark-700/40 transition';
-            tr.innerHTML = \`
-              <td class="px-5 py-3.5 font-medium text-white">\${a.accountName}</td>
-              <td class="px-5 py-3.5"><span class="px-2 py-0.5 rounded bg-dark-700 text-slate-300 font-mono text-[11px]">\${a.provider}</span></td>
-              <td class="px-5 py-3.5 text-slate-400 font-mono text-[11px]">/home/\${a.vaultUser}</td>
-              <td class="px-5 py-3.5">
-                <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium \${a.hasToken ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}">
-                  \${a.hasToken ? 'Active' : 'No Token'}
+            const div = document.createElement('div');
+            div.className = 'p-2 rounded-md bg-dark-800 border border-dark-700/70 flex items-center justify-between hover:border-dark-600 transition';
+            div.innerHTML = \`
+              <div class="flex items-center space-x-2 truncate">
+                <span class="px-1.5 py-0.5 rounded bg-dark-700 text-slate-300 font-mono text-[10px] uppercase font-semibold shrink-0">\${a.provider}</span>
+                <div class="truncate">
+                  <span class="font-medium text-white text-[11px] block truncate">\${a.accountName}</span>
+                  <span class="text-[9px] text-slate-500 font-mono block">vault: \${a.vaultUser}</span>
+                </div>
+              </div>
+              <div class="flex items-center space-x-1.5 shrink-0">
+                <span class="inline-block px-1.5 py-0.5 rounded text-[9px] font-medium \${a.hasToken ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}">
+                  \${a.hasToken ? 'Ready' : 'No Token'}
                 </span>
-              </td>
-              <td class="px-5 py-3.5 text-right">
-                <button onclick="triggerRefresh('\${a.accountName}')" class="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium hover:underline">
-                  Refresh
+                <button onclick="triggerRefresh('\${a.accountName}')" title="Refresh OAuth token" class="px-1.5 py-0.5 rounded bg-dark-700 text-indigo-400 hover:text-indigo-300 text-[10px] font-medium hover:bg-dark-600 transition">
+                  Sync
                 </button>
-              </td>
+              </div>
             \`;
-            tbody.appendChild(tr);
+            accList.appendChild(div);
           });
         }
 
-        // Models List
-        const mlist = document.getElementById('models-list');
-        mlist.innerHTML = '';
-        (modRes.data || []).slice(0, 15).forEach(m => {
-          const div = document.createElement('div');
-          div.className = 'p-2 rounded bg-dark-900/60 border border-dark-700 flex items-center justify-between text-xs hover:border-indigo-500/50 transition';
-          div.innerHTML = \`
-            <span class="font-mono text-indigo-300 truncate mr-2" title="\${m.id}">\${m.id}</span>
-            <button onclick="navigator.clipboard.writeText('\${m.id}')" class="text-[10px] bg-dark-700 px-1.5 py-0.5 rounded text-slate-300 hover:bg-dark-600">Copy</button>
-          \`;
-          mlist.appendChild(div);
-        });
+        // Models
+        cachedModels = modRes.data || [];
+        renderModels(cachedModels);
+
+        // Usage
+        const usageList = document.getElementById('usage-list');
+        usageList.innerHTML = '';
+        if (statRes.length === 0) {
+          usageList.innerHTML = '<div class="p-4 text-center text-slate-500">No requests processed yet.</div>';
+        } else {
+          statRes.forEach(s => {
+            const div = document.createElement('div');
+            div.className = 'p-2 rounded-md bg-dark-800 border border-dark-700/70 text-[11px] space-y-1';
+            div.innerHTML = \`
+              <div class="flex justify-between items-center">
+                <span class="font-medium text-white">\${s.accountName}</span>
+                <span class="text-slate-400 font-mono text-[10px]">\${s.requestCount} reqs</span>
+              </div>
+              <div class="flex justify-between text-[10px] text-slate-400 font-mono">
+                <span>Prompt: \${s.promptTokens}</span>
+                <span>Completion: \${s.completionTokens}</span>
+                <span class="text-indigo-400 font-semibold">Total: \${s.totalTokens}</span>
+              </div>
+            \`;
+            usageList.appendChild(div);
+          });
+        }
       } catch (e) {
         console.error("Dashboard refresh error:", e);
       }
+    }
+
+    function renderModels(models) {
+      const mlist = document.getElementById('models-list');
+      mlist.innerHTML = '';
+      if (models.length === 0) {
+        mlist.innerHTML = '<div class="p-3 text-center text-slate-500">No matching models found.</div>';
+        return;
+      }
+      models.forEach(m => {
+        const div = document.createElement('div');
+        div.className = 'px-2 py-1.5 rounded bg-dark-800/80 border border-dark-700/60 flex items-center justify-between text-[10px] hover:border-brand-500/40 transition';
+        div.innerHTML = \`
+          <span class="font-mono text-indigo-300 truncate mr-1.5" title="\${m.id}">\${m.id}</span>
+          <button onclick="copyModel('\${m.id}', this)" class="text-[9px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-1.5 py-0.5 rounded transition shrink-0">Copy</button>
+        \`;
+        mlist.appendChild(div);
+      });
+    }
+
+    function filterModels() {
+      const q = (document.getElementById('model-search').value || '').toLowerCase();
+      const filtered = cachedModels.filter(m => m.id.toLowerCase().includes(q));
+      renderModels(filtered);
+    }
+
+    function copyModel(id, btn) {
+      navigator.clipboard.writeText(id);
+      const prev = btn.innerText;
+      btn.innerText = 'Copied!';
+      btn.className = 'text-[9px] bg-emerald-600 text-white px-1.5 py-0.5 rounded transition shrink-0';
+      setTimeout(() => {
+        btn.innerText = prev;
+        btn.className = 'text-[9px] bg-dark-700 hover:bg-dark-600 text-slate-300 px-1.5 py-0.5 rounded transition shrink-0';
+      }, 1200);
     }
 
     async function triggerRefresh(name) {
       try {
         const res = await fetch('/api/refresh/' + encodeURIComponent(name), { method: 'POST' });
         const j = await res.json();
-        alert(j.ok ? 'Token successfully refreshed!' : 'Refresh failed: ' + (j.error || 'unknown'));
+        alert(j.ok ? 'Token synced!' : 'Sync failed: ' + (j.error || 'unknown'));
         refreshData();
       } catch (e) {
         alert('Network error: ' + e.message);
@@ -231,7 +312,7 @@ export function generateDashboardHtml(port: number): string {
     }
 
     refreshData();
-    setInterval(refreshData, 10000);
+    setInterval(refreshData, 8000);
   </script>
 </body>
 </html>`;
@@ -257,14 +338,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     // 1. Healthcheck
-    if (req.method === 'GET' && (urlPath === '/healthz' || urlPath === '/health')) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok', service: 'asx-gateway', port }));
       return;
     }
 
     // 2. Web Dashboard UI
-    if (req.method === 'GET' && (urlPath === '/dashboard' || urlPath === '/')) {
+    if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/dashboard' || urlPath === '/')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(generateDashboardHtml(port));
       return;
