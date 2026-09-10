@@ -13,13 +13,11 @@ import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
 import { getClaudeCodeOAuthToken, isClaudeCodeLongLivedToken } from './providers/claude-code.js';
 import { deleteClaudeKeychainCredential, getClaudeKeychainService } from './utils/claude-keychain.js';
-import { listAccounts, getActive, getAccountByName, getAccount, setShare, setProfileType, type AccountRecord } from './storage/account-store.js';
+import { listAccounts, getActive, getAccountByName, setProfileType } from './storage/account-store.js';
 import { getSecret } from './storage/secure-store.js';
 import { getProfileHome } from './storage/profile-home.js';
-import { linkSharedState, describeShare, resolveShareSelection, SHARE_CATEGORIES, type ShareSelectionOpts } from './storage/shared-state.js';
-import { agentScratchHome, crossSessionAgentHome, removeCrossSessionAgentHome } from './storage/agent-home.js';
-import { parseExecArgs } from './exec-args.js';
 import { dlog } from './utils/log.js';
+import { HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
 import {
   isDockerAvailable,
   getVaultStatus,
@@ -32,8 +30,8 @@ import {
   readVaultCredential,
   writeVaultCredential,
 } from './docker/index.js';
-import { launchWithGateway } from './gateway/launch.js';
-import { isGatewayRunning, ensureGatewayRunning, startGatewayServer } from './gateway/server.js';
+import { launchHarness } from './gateway/launch.js';
+import { isGatewayRunning } from './gateway/server.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -110,10 +108,6 @@ async function isCurrentSystemProfile(provider: string, name: string, adapter: a
   }
 }
 
-function canShowSharing(account: AccountRecord): boolean {
-  return account.profileType !== 'system' && isAgentProvider(account.provider);
-}
-
 async function runCommand(cmd: string, args: string[], opts: SpawnOptions = {}): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const child = spawnNative(cmd, args, { stdio: 'inherit', ...opts });
@@ -156,28 +150,12 @@ function resolveProviderName(a?: string, b?: string): { provider?: string; name?
 function normalizeProviderSync(p: string): string | undefined { return provIndex.normalizeProvider(p); }
 function isKnownProviderSync(p: string): boolean { return provIndex.isKnownProvider(p); }
 
-// Attach shared/isolation flags to a command (login, load, sharing) uniformly.
-function withShareFlags(cmd: Command): Command {
-  return cmd
-    .option('--isolated', 'Fully isolate this profile (share nothing from the default provider home)')
-    .option('--shared', 'Share all provider-supported state (the default)')
-    .option('--share <categories>', `Share only these comma-separated categories (${SHARE_CATEGORIES.join(', ')})`)
-    .option('--isolate <categories>', 'Share everything except these comma-separated categories');
-}
-
-type ShareOpts = ShareSelectionOpts;
-// Resolve share flags into the value to persist. Returns { provided:false } when no
-// flag was passed (leave the profile's setting untouched). `value` follows the store
-// convention: undefined => share all, [] => isolated, [...] => that subset.
-function resolveShareFlags(o: ShareOpts, provider?: string): { provided: boolean; value?: string[] } {
-  return resolveShareSelection(o, provider);
-}
-
+export function createAsxProgram(): Command {
 const program = new Command();
 
 program
   .name('asx')
-  .description('Multi-account LLM provider switcher (claude, codex, zai, grok, cursor, pi). Credentials live in provider-native profile stores. (renamed from "as" to avoid conflict with LLVM as)')
+  .description('Multi-account switcher: asx [harness] talks to the Docker gateway. Credentials live in provider-native stores.')
   .version('0.3.0');
 
 program
@@ -258,9 +236,7 @@ program
           } catch {}
         }
 
-        const sharePart = canShowSharing(a) && !currentInSystem ? chalk.yellow(` [${describeShare(a.share, p)}]`) : '';
-
-        console.log(`${star} ${a.name}${emailPart}${labelPart}${systemMark}${sharePart}`);
+        console.log(`${star} ${a.name}${emailPart}${labelPart}${systemMark}`);
 
         if (opts.debug) {
           try {
@@ -290,18 +266,11 @@ program
     }
   });
 
-withShareFlags(program
+program
   .command('load [provider] [name]')
-  .description('Load (snapshot) currently active credential(s) from provider into asx. If no provider given, auto-detects main providers.'))
-  .action(async (provider?: string, name?: string, opts: ShareOpts = {}) => {
+  .description('Load (snapshot) currently active credential(s) from provider into asx. If no provider given, auto-detects main providers.')
+  .action(async (provider?: string, name?: string) => {
     const { getSecret } = await import('./storage/secure-store.js');
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
-    if (share.provided) {
-      console.error(chalk.red('System profiles created by `asx load` cannot use --shared/--isolated/--share/--isolate.'));
-      process.exit(1);
-    }
     // No provider: scan every known agent configured on this machine (not a fixed list).
     const targets: Array<{provider: string, explicitName?: string}> = provider
       ? [{ provider, explicitName: name }]
@@ -598,12 +567,12 @@ async function runVaultLoginFlow(
   return targetName;
 }
 
-withShareFlags(program
+program
   .command('login [provider] [name]')
   .description('Login and store a new account. Claude defaults to native access/refresh tokens in an isolated CLAUDE_CONFIG_DIR; use --long-lived for setup-token.\nProvider is optional when a profile name identifies it: asx login jn.claude')
   .option('--long-lived', 'For Claude only: run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens')
-  .option('--vault [username]', 'Store credentials inside the Docker Vault container under an isolated Linux user'))
-  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vault?: boolean | string } & ShareOpts = {}) => {
+  .option('--vault [username]', 'Store credentials inside the Docker Vault container under an isolated Linux user')
+  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vault?: boolean | string } = {}) => {
     const { provider, name } = resolveProviderName(a, b);
     if (!provider) { console.error(chalk.red('Specify a provider or a profile name. e.g. asx login claude | asx login jn.claude')); process.exit(1); }
     let adapter: any;
@@ -620,18 +589,10 @@ withShareFlags(program
       return;
     }
 
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts, storedProvider); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
     const systemHome = !!name && await isCurrentSystemProfile(storedProvider, name, adapter);
-    if (systemHome && share!.provided) {
-      console.error(chalk.red('Current system profiles cannot use --shared/--isolated/--share/--isolate.'));
-      process.exit(1);
-    }
     const finalName = await runLoginFlow(storedProvider, adapter, name, { ...opts, systemHome });
     if (finalName) {
       setProfileType(storedProvider, finalName, systemHome ? 'system' : 'isolated');
-      if (!systemHome && share!.provided) setShare(storedProvider, finalName, share!.value);
     }
   });
 
@@ -715,64 +676,60 @@ program
     }
   });
 
-const vaultCmd = program
-  .command('vault')
-  .description('Manage the Docker Credential Vault container and isolated Linux user accounts');
-
-vaultCmd
-  .command('status')
-  .description('Show vault container status and registered Linux users with credentials')
+program
+  .command('start')
+  .description('Start the Docker vault + ASX gateway stack')
   .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { startGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan(`Starting ASX gateway on port ${port}...`));
+    const ok = await startGatewayDaemon(port);
+    if (ok) {
+      console.log(chalk.green(`✓ Gateway running at http://127.0.0.1:${port}`));
+      console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
+    } else {
+      console.error(chalk.red('Failed to start gateway. Is Docker running?'));
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command('stop')
+  .description('Stop the Docker vault + ASX gateway stack')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { stopGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan('Stopping ASX gateway...'));
+    const stopped = await stopGatewayDaemon(port);
+    if (stopped) console.log(chalk.yellow('✓ Gateway stopped.'));
+    else console.log(chalk.gray('Gateway was not running.'));
+  });
+
+program
+  .command('status')
+  .description('Show whether the Docker vault gateway is running')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
     const dockerOk = await isDockerAvailable();
+    const vault = await getVaultStatus();
+    const gw = await isGatewayRunning(port);
     if (!dockerOk) {
-      console.log(chalk.red('Docker daemon is not reachable. Make sure Docker is running.'));
+      console.log(chalk.red('Docker daemon is not reachable.'));
       return;
     }
-    const status = await getVaultStatus();
-    const statusColor = status === 'running' ? chalk.green : status === 'stopped' ? chalk.yellow : chalk.gray;
-    console.log(`Vault Container: ${statusColor(status.toUpperCase())} (asx-vault)`);
-
-    if (status === 'running') {
-      const users = await listVaultUsers();
-      if (users.length === 0) {
-        console.log(chalk.gray('  No custom Linux vault users created yet. Use `asx login <prov> --vault` or `asx vault user add <name>`.'));
-      } else {
-        console.log(chalk.bold('\nLinux Users & Stored Credentials:'));
-        for (const u of users) {
-          const creds = Object.entries(u.credentials)
-            .filter(([_, v]) => v)
-            .map(([k]) => chalk.cyan(k))
-            .join(', ') || chalk.gray('none');
-          console.log(`  * ${chalk.bold(u.username)} (UID ${u.uid ?? '?'}) -> [${creds}]`);
-        }
-      }
+    const up = gw && vault === 'running';
+    if (up) {
+      console.log(chalk.green(`ASX gateway RUNNING at http://127.0.0.1:${port}`));
+      console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
+    } else {
+      console.log(chalk.yellow(`ASX gateway STOPPED (vault=${vault}, healthz=${gw ? 'ok' : 'down'})`));
+      console.log(chalk.gray('Start with: asx start'));
     }
   });
 
-vaultCmd
-  .command('start')
-  .description('Start the asx-vault Docker container')
-  .action(async () => {
-    try {
-      console.log(chalk.cyan('Starting asx-vault container...'));
-      await ensureVaultRunning();
-      console.log(chalk.green('asx-vault is now running.'));
-    } catch (e: any) {
-      console.error(chalk.red(`Failed to start vault: ${e.message || e}`));
-    }
-  });
-
-vaultCmd
-  .command('stop')
-  .description('Stop the asx-vault Docker container')
-  .action(async () => {
-    try {
-      await stopVault();
-      console.log(chalk.yellow('asx-vault stopped.'));
-    } catch (e: any) {
-      console.error(chalk.red(`Failed to stop vault: ${e.message || e}`));
-    }
-  });
+const vaultCmd = program
+  .command('vault')
+  .description('Manage Linux users inside the Docker credential vault');
 
 vaultCmd
   .command('shell [username]')
@@ -822,59 +779,9 @@ vaultUserCmd
     else console.error(chalk.red(`Failed to remove vault user: ${username}`));
   });
 
-const gatewayCmd = program
-  .command('gateway')
-  .description('Manage the central ASX Proxy Gateway daemon and OpenRouter-style web dashboard');
-
-gatewayCmd
-  .command('status')
-  .description('Check if the central gateway is running')
-  .action(async () => {
-    const running = await isGatewayRunning();
-    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
-    if (running) {
-      console.log(chalk.green(`Central Gateway is RUNNING at http://127.0.0.1:${port}`));
-      console.log(chalk.cyan(`Dashboard available at: http://127.0.0.1:${port}/dashboard`));
-    } else {
-      console.log(chalk.yellow(`Central Gateway is STOPPED (Port ${port})`));
-      console.log(chalk.gray('Start it with: asx gateway start'));
-    }
-  });
-
-gatewayCmd
-  .command('start')
-  .description('Start the central gateway daemon in background')
-  .action(async () => {
-    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
-    const { startGatewayDaemon } = await import('./gateway/daemon.js');
-    console.log(chalk.cyan(`Starting Central Gateway on port ${port}...`));
-    const ok = await startGatewayDaemon(port);
-    if (ok) {
-      console.log(chalk.green(`✓ Central Gateway is running at http://127.0.0.1:${port}`));
-      console.log(chalk.cyan(`Dashboard available at: http://127.0.0.1:${port}/dashboard`));
-    } else {
-      console.error(chalk.red('Failed to start gateway daemon.'));
-    }
-  });
-
-gatewayCmd
-  .command('stop')
-  .description('Stop the central gateway daemon')
-  .action(async () => {
-    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
-    const { stopGatewayDaemon } = await import('./gateway/daemon.js');
-    console.log(chalk.cyan(`Stopping Central Gateway on port ${port}...`));
-    const stopped = await stopGatewayDaemon(port);
-    if (stopped) {
-      console.log(chalk.yellow('✓ Central Gateway stopped.'));
-    } else {
-      console.log(chalk.gray('Gateway was not running.'));
-    }
-  });
-
-gatewayCmd
+program
   .command('dashboard')
-  .description('Open the OpenRouter-style gateway dashboard in default browser')
+  .description('Open the gateway dashboard in the default browser')
   .action(async () => {
     const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
     const { startGatewayDaemon } = await import('./gateway/daemon.js');
@@ -896,7 +803,7 @@ program
 
     const menubarBin = path.resolve(__dirname, '../desktop/asx-menubar');
     if (fs.existsSync(menubarBin)) {
-      console.log(chalk.green('✓ Launching native macOS menubar tray app (⚡ ASX)...'));
+      console.log(chalk.green('✓ Launching native macOS menubar tray app...'));
       const { spawn } = await import('node:child_process');
       const child = spawn(menubarBin, [], {
         detached: true,
@@ -904,7 +811,7 @@ program
         env: { ...process.env, ASX_GATEWAY_PORT: String(port) },
       });
       child.unref();
-      console.log(chalk.cyan('Click ⚡ ASX in the top menu bar to open the dashboard.'));
+      console.log(chalk.cyan('Click the [asx] icon in the top menu bar to open the dashboard.'));
     } else {
       console.log(chalk.yellow('Menubar app not built yet. Opening web dashboard...'));
       const { exec } = await import('node:child_process');
@@ -912,204 +819,43 @@ program
     }
   });
 
-withShareFlags(program
-  .command('sharing <name>')
-  .description(`Show or change what a profile shares from the provider's default home.\nCategories vary by provider. With no flags, prints the current setting.\nExamples:\n  asx sharing ed.claude --isolated\n  asx sharing ed.claude --share sessions,skills\n  asx sharing ed.claude --isolate settings`))
-  .action(async (name: string, opts: ShareOpts = {}) => {
-    const acc = getAccountByName(name);
-    if (!acc) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    if (!isAgentProvider(acc.provider)) {
-      console.error(chalk.red(`Sharing is only available for agent profiles (claude, codex, grok). ${acc.provider}/${acc.name} has no agent home to share.`));
-      process.exit(1);
-    }
-    const adapter = getAdapter(acc.provider);
-    if (acc.profileType === 'system' || await isCurrentSystemProfile(acc.provider, acc.name, adapter)) {
-      console.error(chalk.red(`Sharing is not available for system profile ${acc.provider}/${acc.name}.`));
-      process.exit(1);
-    }
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts, acc.provider); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
-    if (share!.provided) {
-      setShare(acc.provider, acc.name, share!.value);
-      console.log(chalk.green(`Updated sharing for ${acc.provider}/${acc.name}`));
-    }
-    const cur = getAccount(acc.provider, acc.name);
-    console.log(`${acc.provider}/${acc.name}: ${describeShare(cur?.share, acc.provider)}`);
-  });
-
-program
-  .command('status [provider]')
-  .description('Show current active account(s)')
-  .action(async (provider?: string) => {
-    const provs = provider ? [provider] : listKnownProviders();
-    for (const p of provs) {
-      const act = getActive(p);
-      console.log(`${p}: ${act ? chalk.green(act) : chalk.gray('(none)')}`);
-    }
-  });
-
-program
-  .command('refresh <nameOrProvider> [name]')
-  .description('Refresh (rotate) a stored credential using its refresh token.\nProvider is optional when the profile name identifies it: asx refresh jn.claude\nIf the refresh token is revoked/expired, falls back to the interactive re-login flow (use --no-login to disable).\nExamples:\n  asx refresh jn.claude\n  asx refresh claude jn.claude\n  asx refresh codex ed.codex')
-  .option('--no-login', 'Do not fall back to the interactive login flow when the refresh token is dead')
-  .action(async (a: string, b: string | undefined, opts: { login?: boolean }) => {
-    const { provider: prov, name } = resolveProviderName(a, b);
-    if (!prov || !name) { console.error(chalk.red('Specify a profile name. e.g. asx refresh jn.claude | asx refresh claude jn.claude')); process.exit(1); }
-    let adapter: any;
-    try { adapter = getAdapter(prov); } catch { console.error(chalk.red(`Unknown provider: ${prov}`)); process.exit(1); }
-    if (!adapter.refresh) { console.error(chalk.red(`Refresh not supported for '${prov}'.`)); process.exit(1); }
-    if (!getAccountByName(name)) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    const r = await adapter.refresh(name);
-    if (r.ok) { console.log(chalk.green(`✓ ${name}: ${r.message}`)); process.exit(0); }
-
-    console.log(chalk.red(`✗ ${name}: ${r.message}`));
-    // Token dead → offer the interactive re-login flow (explicit command only).
-    if (r.needsRelogin && opts.login !== false) {
-      console.log(chalk.yellow(`\nRefresh token can't be used. Starting re-login for ${prov}/${name}...`));
-      const acc = getAccount(prov, name);
-      const systemHome = acc?.profileType === 'system' || await isCurrentSystemProfile(prov, name, adapter);
-      const ok = await runLoginFlow(prov, adapter, name, { systemHome });
-      process.exit(ok ? 0 : 1);
-    }
-    process.exit(1);
-  });
-
-program
-  .command('proxy <name> <frontend>')
-  .description('Start a standalone ASX proxy: <name> profile is the backend, <frontend> is the agent wire it speaks.\nPrints the endpoint URL and how to point the frontend agent at it. Runs until Ctrl+C.\nExample:\n  asx proxy ed.claude codex   # claude backend, codex-wire frontend')
-  .action(async (name: string, frontend: string) => {
-    const acct = getAccountByName(name);
-    if (!acct) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    const backendProvider = acct.provider;
-    const frontendProvider = (provIndex.normalizeProvider(frontend) || frontend.toLowerCase());
-    if (!['claude', 'codex', 'grok', 'pi', 'agy'].includes(frontendProvider)) {
-      console.error(chalk.red(`Unsupported frontend '${frontend}'. Use claude, codex, grok, pi, or agy.`)); process.exit(1);
-    }
-
-    // Refresh the backend credential if expired, then load it.
-    await ensureFresh(backendProvider, name, true);
-    const backendCred = await getSecret(backendProvider, name);
-    if (!backendCred) { console.error(chalk.red(`No stored credential for ${backendProvider}/${name}`)); process.exit(1); }
-
-    const proxyMod = await import('./proxy/index.js');
-    const { injectProxyEndpoint } = await import('./proxy/inject.js');
-    const proxyHandle = await proxyMod.startProxyForExec({
-      sourceProvider: frontendProvider,      // the wire the proxy accepts
-      targetProvider: backendProvider,       // the real backend (profile)
-      targetCredential: { apiKey: backendCred, raw: backendCred, type: backendProvider === 'claude' ? 'anthropic' : 'openai' } as any,
+const harnessNames = [...HARNESS_IDS, 'gemini'] as const;
+for (const name of harnessNames) {
+  const harness = resolveHarnessId(name)!;
+  program
+    .command(name)
+    .description(`Launch host ${harness} with LLM endpoints pointed at the ASX gateway`)
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .helpOption(false)
+    .option('-b, --bypass', 'Inject full-access bypass flags for this harness')
+    .action(async (opts: { bypass?: boolean }) => {
+      const idx = process.argv.findIndex((a) => a === name || resolveHarnessId(a) === harness);
+      const rest = process.argv.slice(idx >= 0 ? idx + 1 : process.argv.length)
+        .filter((a) => a !== '-b' && a !== '--bypass');
+      try {
+        const code = await launchHarness(harness, rest, { bypass: opts.bypass });
+        process.exit(code);
+      } catch (e: any) {
+        console.error(chalk.red(e?.message || e));
+        process.exit(1);
+      }
     });
-    const url = proxyHandle.url!;
-
-    // Reuse the exec injection to produce the exact config/env the frontend needs, into a
-    // persistent per-frontend scratch home under the asx config dir, then tell the user
-    // which env vars to export to use it. The config is regenerated each run.
-    const dir = agentScratchHome(frontendProvider, name);
-    const injected: NodeJS.ProcessEnv = {};
-    await injectProxyEndpoint(frontendProvider, injected, url, dir, backendProvider, backendCred);
-
-    console.log(chalk.green(`\nASX proxy running: ${chalk.bold(url)}`));
-    console.log(chalk.gray(`  backend  = ${backendProvider}/${name}`));
-    console.log(chalk.gray(`  frontend = ${frontendProvider} (wire this endpoint speaks)`));
-    console.log(`\n${chalk.bold('Point your ' + frontendProvider + ' agent at it:')}`);
-    for (const [k, v] of Object.entries(injected)) {
-      console.log(`  ${formatEnvLine(k, v)}`);
-    }
-    if (frontendProvider === 'codex') console.log(chalk.gray(`  then run: codex   (uses the injected CODEX_HOME config)`));
-    else if (frontendProvider === 'grok') console.log(chalk.gray(`  then run: grok    (uses the injected GROK_HOME config)`));
-    else if (frontendProvider === 'claude') console.log(chalk.gray(`  then run: claude  (uses ANTHROPIC_BASE_URL)`));
-    else if (frontendProvider === 'pi') console.log(chalk.gray(`  then run: pi      (uses the injected PI_CODING_AGENT_DIR models.json)`));
-    else if (frontendProvider === 'agy') console.log(chalk.gray(`  then run: agy     (uses the injected GOOGLE_GEMINI_BASE_URL)`));
-    console.log(chalk.gray(`\n  or call directly, e.g.:  curl ${url}/v1/... `));
-    console.log(chalk.yellow(`\nPress Ctrl+C to stop.`));
-
-    const shutdown = () => {
-      try { proxyHandle.stop(); } catch {}
-      process.exit(0);
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  });
-
-function getBypassFlags(provider: string): string[] {
-  return agentSpec(provider)?.bypass ?? [];
 }
 
-program
-  .command('exec <name>')
-  .alias('e')
-  .description('Run the native CLI (claude/codex/grok/...) under a profile.\nOptional <target> after name routes via ASX Proxy when providers differ (e.g. asx e ed.codex claude).\nCross-provider context flags: -s/--shared, -i/--isolated, --share <categories>, --isolate <categories>, --keep-context. Use -- before raw agent flags.\nUse -b/--bypass to auto-inject full permission flags per provider.\nExamples:\n  asx e ed.codex\n  asx e personal.zai codex --share sessions,skills "hello"\n  asx e personal.zai codex -- -s raw-agent-flag\n  asx e ed.codex -b "do something dangerous"')
-  .option('-b, --bypass', 'Automatically inject full-access permission bypass flags for the target provider')
-  .option('-d, --debug', 'Show ASX proxy/exec debug logs (to stderr). Off by default.')
-  .option('--in-vault', 'Run directly inside the Docker vault container under the isolated Linux user')
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .action(async (name: string, options: { bypass?: boolean; debug?: boolean; inVault?: boolean }) => {
-    const { getAccountByName } = await import('./storage/account-store.js');
-    const acct = getAccountByName(name);
-    if (!acct) {
-      console.error(chalk.red(`No account found with name "${name}"`));
-      process.exit(1);
-    }
-
-    const profileProvider = acct.provider;
-    const accountName = acct.name;
-
-    // --- Determine agent vs backend according to spec ---
-    // When both profile and provider specified:
-    //   - agent (binary to launch) follows the specified provider
-    //   - backend follows the profile
-    // When provider omitted: both follow the profile's provider.
-    const { normalizeProvider, isKnownProvider } = await import('./providers/index.js');
-    const argv = process.argv;
-    const subIdx = argv.findIndex((v) => v === 'exec' || v === 'e');
-    const nameIdx = subIdx >= 0 ? argv.indexOf(name, subIdx + 1) : -1;
-    const forwardStart = nameIdx >= 0 ? nameIdx + 1 : argv.length;
-    let rawAfter = argv.slice(forwardStart).filter((a): a is string => typeof a === 'string');
-
-    let specifiedProvider: string | undefined;
-    const possible = rawAfter[0];
-    if (possible && !possible.startsWith('-') && isKnownProvider(possible)) {
-      specifiedProvider = normalizeProvider(possible);
-      rawAfter = rawAfter.slice(1);
-    }
-
-    const agentProvider = specifiedProvider || profileProvider;
-    const isCross = !!specifiedProvider && normalizeProvider(specifiedProvider) !== normalizeProvider(profileProvider);
-
-    const spec = agentSpec(agentProvider);
-    if (!spec) {
-      console.error(chalk.red(`Exec is not supported for provider '${agentProvider}'.`));
-      process.exit(1);
-    }
-    const nativeBin = spec.bin;
-
-    const rawForwardArgs = argv.slice(forwardStart).filter((a): a is string => typeof a === 'string');
-    // If first argument is target frontend provider, consume it
-    let frontendProvider = agentProvider;
-    let forwardArgs = rawForwardArgs;
-    if (specifiedProvider && rawForwardArgs[0] === specifiedProvider) {
-      forwardArgs = rawForwardArgs.slice(1);
-    }
-
-    try {
-      const exitCode = await launchWithGateway(accountName, frontendProvider, forwardArgs, {
-        bypass: options?.bypass,
-        debug: options?.debug,
-      });
-      process.exit(exitCode);
-    } catch (e: any) {
-      console.error(chalk.red(`Failed to execute via central gateway: ${e?.message || e}`));
-      process.exit(1);
-    }
-  });
-
-// Default command: `asx <account> [provider] [args]` -> `asx e <account> ...`
-// when the first token is a stored account name rather than a subcommand.
-const KNOWN_CMDS = new Set(['list', 'ls', 'load', 'login', 'switch', 'rename', 'remove', 'status', 'exec', 'e', 'sharing', 'help']);
-const first = process.argv[2];
-if (first && !first.startsWith('-') && !KNOWN_CMDS.has(first) && getAccountByName(first)) {
-  process.argv.splice(2, 0, 'e');
+return program;
 }
 
-program.parse(process.argv);
+function isCliEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return path.normalize(fs.realpathSync(entry)) === path.normalize(fileURLToPath(import.meta.url));
+  } catch {
+    return /cli\.(js|ts)$/.test(entry);
+  }
+}
+
+if (isCliEntry()) {
+  createAsxProgram().parse(process.argv);
+}

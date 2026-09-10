@@ -8,6 +8,8 @@
   },
   "files": [
     "dist",
+    "docker",
+    "desktop",
     "README.md",
     "ARCHITECTURE.md",
     "docs"

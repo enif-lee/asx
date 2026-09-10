@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { AccountUsageStats } from './types.js';
+import type { AccountUsageStats, QuotaWindow } from './types.js';
 
 export class GatewayStatsManager {
   private statsFile: string;
@@ -60,6 +60,22 @@ export class GatewayStatsManager {
 
   getForAccount(accountName: string): AccountUsageStats | undefined {
     return this.stats.get(accountName);
+  }
+
+  /** Attach a real quota window. Token counters from recordUsage are not a limit. */
+  setQuota(accountName: string, provider: string, quota: QuotaWindow): void {
+    const current = this.stats.get(accountName) || {
+      accountName,
+      provider,
+      requestCount: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      lastUsedAt: new Date().toISOString(),
+    };
+    current.quota = quota;
+    this.stats.set(accountName, current);
+    this.save();
   }
 
   reset(): void {

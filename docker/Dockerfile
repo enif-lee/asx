@@ -1,6 +1,7 @@
 FROM node:20-bookworm-slim
 
-# Install system dependencies
+LABEL asx.gateway="1"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
@@ -11,15 +12,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssl \
     && rm -rf /var/lib/apt/lists/*
 
-# Pre-install agent CLIs globally where available via npm
-RUN npm install -g @anthropic-ai/claude-code @openai/codex || true
-
-# Allow sudo without password
 RUN echo "%sudo ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
-# Set up working directory
-WORKDIR /workspace
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
+COPY dist ./dist
+
+# Bake OAuth auth CLIs when a recipe exists. Runtime ensure in bin.js is still authoritative.
+RUN node dist/engine/ensure-harnesses.js
+
+ENV ASX_IN_CONTAINER=1
+ENV ASX_GATEWAY_HOST=0.0.0.0
+ENV ASX_GATEWAY_PORT=8080
 
 EXPOSE 8080
 
-CMD ["tail", "-f", "/dev/null"]
+# Gateway HTTP server is PID 1.
+CMD ["node", "dist/gateway/bin.js"]

@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn, type SpawnOptions } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import chalk from 'chalk';
-import { ensureGatewayRunning } from './server.js';
+import { ensureGatewayRunning } from './daemon.js';
 import { dlog } from '../utils/log.js';
 
 export interface LaunchGatewayOptions {
@@ -21,15 +21,14 @@ export function setupAgentProxyEnv(
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-gw-${normFront}-`));
   const env: NodeJS.ProcessEnv = { ...process.env };
 
-  // Set universal profile header
-  env.ASX_ACTIVE_PROFILE = backendProfile;
+  if (backendProfile) env.ASX_ACTIVE_PROFILE = backendProfile;
 
   if (normFront.includes('claude')) {
     // Claude Code proxy configuration
     env.CLAUDE_CONFIG_DIR = tempDir;
     env.ANTHROPIC_BASE_URL = `${gatewayUrl}/v1`;
     env.ANTHROPIC_API_KEY = 'asx-proxy-dummy';
-    env.ANTHROPIC_CUSTOM_HEADERS = `X-ASX-Profile: ${backendProfile}`;
+    if (backendProfile) env.ANTHROPIC_CUSTOM_HEADERS = `X-ASX-Profile: ${backendProfile}`;
 
     // Dummy credentials stub so Claude Code doesn't invoke its native login
     const credPath = path.join(tempDir, '.credentials.json');
@@ -46,7 +45,7 @@ export function setupAgentProxyEnv(
     // config.toml with base_url pointing to gateway
     const configPath = path.join(tempDir, 'config.toml');
     const tomlContent = `
-model = "${backendProfile}--gpt-5.6-sol"
+model = "${backendProfile ? `${backendProfile}--` : ''}gpt-5.6-sol"
 model_provider = "asx-gateway"
 
 [model_providers.asx-gateway]
@@ -65,7 +64,7 @@ requires_api_key = false
     // Antigravity (agy) proxy configuration
     env.GEMINI_API_ENDPOINT = `${gatewayUrl}/v1beta`;
     env.GEMINI_API_KEY = 'asx-proxy-dummy';
-    env.X_ASX_PROFILE = backendProfile;
+    if (backendProfile) env.X_ASX_PROFILE = backendProfile;
   } else {
     // Generic fallback for OpenAPI compatible agents
     env.OPENAI_BASE_URL = `${gatewayUrl}/v1`;
@@ -95,6 +94,48 @@ export function getAgentBinary(frontend: string): string {
   return frontend;
 }
 
+export interface HostAgentLaunchPlan {
+  /** Host agent binary. Never `docker` — coding UX is not exec'd into the vault. */
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  cleanup: () => void;
+}
+
+/** Build the host-side spawn plan (env + binary). Does not touch Docker. */
+export function planHostAgentLaunch(
+  backend: string,
+  frontend: string,
+  args: string[],
+  opts: LaunchGatewayOptions & { gatewayUrl: string }
+): HostAgentLaunchPlan {
+  const { env, cleanup } = setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
+  const command = getAgentBinary(frontend);
+  const spawnArgs = [...args];
+  if (opts.bypass) {
+    if (command === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');
+    else if (command === 'codex') spawnArgs.unshift('--dangerously-bypass-approvals-and-sandbox');
+    else if (command === 'agy') spawnArgs.unshift('--dangerously-skip-permissions');
+  }
+  return {
+    command,
+    args: spawnArgs,
+    env,
+    cwd: opts.cwd || process.cwd(),
+    cleanup,
+  };
+}
+
+/** Launch a host harness with all LLM endpoints pointed at the gateway. */
+export async function launchHarness(
+  frontend: string,
+  args: string[],
+  opts: LaunchGatewayOptions = {},
+): Promise<number> {
+  return launchWithGateway('', frontend, args, opts);
+}
+
 export async function launchWithGateway(
   backend: string,
   frontend: string,
@@ -104,21 +145,14 @@ export async function launchWithGateway(
   const gatewayUrl = await ensureGatewayRunning();
   dlog(`[gateway-launch] backend=${backend}, frontend=${frontend}, gateway=${gatewayUrl}`);
 
-  const { env, cleanup } = setupAgentProxyEnv(frontend, backend, gatewayUrl);
-  const binary = getAgentBinary(frontend);
-
-  const spawnArgs = [...args];
-  if (opts.bypass) {
-    if (binary === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');
-    else if (binary === 'codex') spawnArgs.unshift('--dangerously-bypass-approvals-and-sandbox');
-    else if (binary === 'agy') spawnArgs.unshift('--dangerously-skip-permissions');
-  }
+  const plan = planHostAgentLaunch(backend, frontend, args, { ...opts, gatewayUrl });
+  const { command: binary, args: spawnArgs, env, cwd, cleanup } = plan;
 
   return new Promise((resolve) => {
     const child = spawn(binary, spawnArgs, {
       env,
       stdio: 'inherit',
-      cwd: opts.cwd || process.cwd(),
+      cwd,
       shell: process.platform === 'win32',
     });
 

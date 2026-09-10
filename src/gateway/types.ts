@@ -13,6 +13,14 @@ export interface RouteTarget {
   credential: string;
 }
 
+export interface QuotaWindow {
+  used: number;
+  limit: number;
+  resetsAt?: string;
+  windowStart?: string;
+  label?: string;
+}
+
 export interface AccountUsageStats {
   accountName: string;
   provider: string;
@@ -21,6 +29,8 @@ export interface AccountUsageStats {
   completionTokens: number;
   totalTokens: number;
   lastUsedAt: string;
+  /** Real provider quota. Request/token counters are never a limit. */
+  quota?: QuotaWindow;
 }
 
 export interface VirtualModelInfo {

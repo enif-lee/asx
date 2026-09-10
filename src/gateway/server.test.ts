@@ -34,6 +34,19 @@ describe('Central Gateway Server', () => {
     const html = await res.text();
     expect(html.toLowerCase()).toContain('asx gateway');
     expect(html).toContain('Accounts &amp; Vault');
+    expect(html).toContain('usage-bar-track');
+  });
+
+  it('serves dashboard html twice with the same usage bar structure', async () => {
+    const a = await fetch(`${gateway.url}/dashboard`);
+    const b = await fetch(`${gateway.url}/dashboard`);
+    const ha = await a.text();
+    const hb = await b.text();
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(ha).toContain('usage-bar-fill');
+    expect(hb).toContain('usage-bar-fill');
+    expect(ha).toBe(hb);
   });
 
   it('serves accounts and stats REST APIs', async () => {

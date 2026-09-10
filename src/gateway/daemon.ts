@@ -1,71 +1,65 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_VAULT_CONTAINER,
+  ensureVaultRunning,
+  isDockerAvailable,
+  stopVault,
+  vaultOwnsPublishedPort,
+} from '../docker/container.js';
+import { killHostGatewayListeners } from '../docker/port-lock.js';
 import { isGatewayRunning } from './server.js';
-import { dlog } from '../utils/log.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+export {
+  isContainerPortFrontend,
+  parseLsofPc,
+  shouldKillHostGatewayListener,
+  killHostGatewayListeners,
+} from '../docker/port-lock.js';
 
-function getPidFile(): string {
-  return path.join(os.homedir(), '.asx', 'gateway.pid');
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
+async function containerGatewayReady(port: number): Promise<boolean> {
+  return (await isGatewayRunning(port)) && (await vaultOwnsPublishedPort(port, DEFAULT_VAULT_CONTAINER));
+}
+
+/**
+ * Start the gateway by ensuring the vault container is running.
+ * Success requires the vault container to own the published port — a leftover
+ * host `node dist/gateway/bin.js` answering /healthz is not enough.
+ */
 export async function startGatewayDaemon(port = 8080): Promise<boolean> {
-  const already = await isGatewayRunning(port);
-  if (already) return true;
+  await killHostGatewayListeners(port);
 
-  const scriptPath = path.join(__dirname, 'bin.js');
-  const logFile = path.join(os.homedir(), '.asx', 'gateway.log');
-  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  const dockerOk = await isDockerAvailable();
+  if (!dockerOk) return false;
 
-  const out = fs.openSync(logFile, 'a');
-  const err = fs.openSync(logFile, 'a');
+  process.env.ASX_GATEWAY_PORT = String(port);
+  await ensureVaultRunning();
 
-  const child = spawn(process.execPath, [scriptPath], {
-    detached: true,
-    stdio: ['ignore', out, err],
-    env: { ...process.env, ASX_GATEWAY_PORT: String(port) },
-  });
-
-  child.unref();
-
-  if (child.pid) {
-    fs.writeFileSync(getPidFile(), String(child.pid), 'utf8');
+  for (let i = 0; i < 80; i++) {
+    await sleep(250);
+    if (await containerGatewayReady(port)) return true;
   }
-
-  // Poll until ready
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 100));
-    if (await isGatewayRunning(port)) {
-      return true;
-    }
-  }
-
   return false;
 }
 
 export async function stopGatewayDaemon(port = 8080): Promise<boolean> {
-  const pidFile = getPidFile();
-  if (fs.existsSync(pidFile)) {
-    try {
-      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-      if (pid && !isNaN(pid)) {
-        process.kill(pid, 'SIGTERM');
-      }
-    } catch {}
-    try { fs.unlinkSync(pidFile); } catch {}
+  await killHostGatewayListeners(port);
+  await stopVault();
+  for (let i = 0; i < 40; i++) {
+    await sleep(100);
+    if (!(await isGatewayRunning(port))) return true;
   }
+  return !(await isGatewayRunning(port));
+}
 
-  // Wait until stopped
-  for (let i = 0; i < 20; i++) {
-    await new Promise((r) => setTimeout(r, 100));
-    if (!(await isGatewayRunning(port))) {
-      return true;
-    }
+export async function ensureGatewayRunning(port = Number(process.env.ASX_GATEWAY_PORT) || 8080): Promise<string> {
+  const url = `http://127.0.0.1:${port}`;
+  if (await containerGatewayReady(port)) return url;
+  const ok = await startGatewayDaemon(port);
+  if (!ok) {
+    throw new Error(`Failed to start ASX gateway container on port ${port}. Is Docker running?`);
   }
-
-  return false;
+  return url;
 }

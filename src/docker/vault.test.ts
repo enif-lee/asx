@@ -11,12 +11,13 @@ import {
   writeVaultCredential,
 } from './index.js';
 
-describe('Docker Credential Vault (Live Container)', () => {
+const dockerAvailable = await isDockerAvailable();
+
+describe.skipIf(!dockerAvailable)('Docker Credential Vault (Live Container)', { timeout: 600_000 }, () => {
   const TEST_USER_1 = 'test_user_enif';
   const TEST_USER_2 = 'test_user_work';
 
   beforeAll(async () => {
-    // Ensure container is running
     await ensureVaultRunning();
   });
 

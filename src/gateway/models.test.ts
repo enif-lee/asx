@@ -18,6 +18,12 @@ describe('Virtual Models Routing & Parsing', () => {
     expect(r.realModel).toBe('gpt-4o');
   });
 
+  it('routes personal.codex virtual model ids to that account', () => {
+    const r = parseModelRoute('personal.codex--gpt-5.6-sol');
+    expect(r.accountName).toBe('personal.codex');
+    expect(r.realModel).toBe('gpt-5.6-sol');
+  });
+
   it('supports colon separator', () => {
     const r = parseModelRoute('alice:gemini-2.5-pro');
     expect(r.accountName).toBe('alice');

@@ -70,46 +70,16 @@ asx s codex work
 asx list
 asx list -u
 
-# Run under a profile-scoped home (other terminals unaffected)
-asx e ed.codex "refactor this function"
+# Start the Docker vault + gateway, then launch a host harness
+asx start
+asx claude
+asx codex
+asx agy --help
 
-# Run with automatic full-access bypass for the provider
-asx e ed.codex -b "do dangerous things"
-
-# Cross-provider via ASX Proxy (profile provider != target agent)
-# Pattern: asx e <profile = backend credential> <target = agent UI to launch>
-asx e ed.claude codex "run Codex UI on the Claude backend"
-asx e ed.codex claude "run Claude Code on the Codex backend"
-asx e ed.claude xai "run Grok UI on the Claude backend (xai = grok alias)"
-asx e personal.zai codex "run Codex UI on the ZAI backend"
-asx e yano2413.grok pi -p "run Pi UI on the Grok backend"
-
-# Control what the cross-provider run shares with the agent's system home
-asx e personal.zai codex -i "fully isolated run"
-asx e personal.zai codex --share sessions,skills "share only these"
-
-# Pi (https://pi.dev): load native auth.json, then run same- or cross-provider
-asx load pi personal
-asx e personal.pi -p "hello from isolated pi home"
-asx e personal.zai pi -i -- -p "hello via ZAI backend"
-
-# Antigravity (agy): load OAuth or API key, run same- or cross-provider
-asx load agy work
-asx e work.agy -p "hello from isolated agy home"
-asx e personal.zai agy -p "run agy UI on the ZAI backend"
-asx e work.agy codex "run Codex UI on the Antigravity backend"
-
-# Central Proxy Gateway & Linux Vault (Single-Flight Token Management)
-asx gateway start                       # Start central gateway daemon at http://127.0.0.1:8080
-asx gateway status                      # Check gateway health and active port
-asx gateway dashboard                   # Open OpenRouter-style web dashboard
-asx desktop                             # Launch native macOS menubar tray manager (⚡ ASX)
-
-# Simplified Proxy Execution
-# Frontends (claude, codex, agy) automatically point to the central gateway with virtual model routing
-asx codex claude -p "Hello"             # Run Claude Code with Codex backend
-asx e work.codex claude                 # Run Claude Code with work.codex profile
-asx e personal.claude codex             # Run Codex CLI with personal.claude backend
+# Pick a backend from the gateway model list (e.g. personal.codex--gpt-5.6-sol)
+asx status
+asx dashboard
+asx desktop
 ```
 
 ## 🖥️ Menubar Desktop Manager & OpenRouter Dashboard
@@ -122,30 +92,18 @@ ASX includes a native macOS menubar application (`desktop/asx-menubar`) and embe
 
 ## 📋 Commands
 
-| Command                  | Description |
-|--------------------------|-------------|
-| `asx list [provider] [-u/-d]` | List accounts and each profile's shared/isolated categories. `-u/--usage` shows live quota bars. `-d/--debug` dumps stored credentials. Marks the live system credential with `(current in system)`. |
-| `asx load [provider] [name]` | Register the currently active credential as a **system profile**. Auto-generates name like `ed.claude` / `ed.codex` if omitted. |
-| `asx login [provider] [name] [--long-lived] [share flags]` | Login and store a new isolated profile. Provider is optional when the profile name identifies it (`asx login jn.claude`). If the target profile is current in system, login keeps the provider's normal home path. |
-| `asx sharing <name> [share flags]` | Show or change what an isolated agent profile shares from its provider's system home. With no flags, prints the current setting. Only isolated agent profiles (claude/codex/grok) accept it — system and backend-only profiles are rejected. |
-| `asx rename <from> <to>` | Rename an account (moves the profile home + updates metadata + active markers). |
-| `asx switch <name>` / `asx switch <provider> <name>` (alias: `s`) | Switch the active credential. Provider is optional when the profile name identifies it (`asx switch ed.codex`). |
-| `asx status [provider]` | Show asx-tracked active account(s). |
-| `asx exec <name> [target?] [args...]` (alias: `e`) | Run the native CLI under a profile. When `target` differs from profile provider, requests are routed via local ASX Proxy (input→common→external schema transformers). `-b/--bypass` auto-injects full access flags; `-d/--debug` shows proxy/exec logs. |
-| `asx refresh <name>` / `asx refresh <provider> <name>` [`--no-login`] | Refresh (rotate) a stored credential using its refresh token. If the refresh token is revoked/expired, falls back to the interactive re-login flow (`--no-login` disables the fallback). `exec` also auto-refreshes expired credentials before launch. |
-| `asx proxy <name> <frontend>` | Start a standalone ASX Proxy for the profile's backend and print the env/config needed to point a `<frontend>`-wire agent (`claude`, `codex`, or `grok`) at it manually. Runs until Ctrl+C. |
+| Command | Description |
+|---------|-------------|
+| `asx start` / `asx stop` / `asx status` | Start, stop, or check the Docker vault + gateway stack. |
+| `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. |
+| `asx list [provider] [-u/-d]` | List stored accounts. `-u/--usage` shows live quota. `-d/--debug` dumps stored credentials. |
+| `asx load [provider] [name]` | Register the currently active credential as a system profile. |
+| `asx login [provider] [name] [--long-lived] [--vault]` | Login and store a profile. `--vault` stores credentials in the Docker vault. |
+| `asx rename <from> <to>` | Rename an account. |
+| `asx switch <name>` (alias: `s`) | Switch the active credential. |
 | `asx remove [provider] <name>` (alias: `rm`) | Remove a stored account. |
-
-### Sharing flags (per profile)
-
-Control what an isolated agent profile shares from the provider's system home (`~/.claude`, `~/.codex`, `~/.grok`). System profiles and backend-only profiles such as ZAI do not accept sharing flags. Default is **share everything supported by that provider**; only the credential is per-profile. Claude supports `sessions`, `skills`, `agents`, `hooks`, `settings`; Codex and Grok support `sessions`, `skills`, `settings`. Accepted by `asx login`, `asx load`, and `asx sharing`:
-
-| Flag | Effect |
-|------|--------|
-| `--shared` | Share all categories (the default). |
-| `--isolated` | Fully isolate — share nothing; the profile gets its own history/settings. |
-| `--share <a,b,...>` | Share only these categories; isolate the rest. |
-| `--isolate <a,b,...>` | Share everything except these categories. |
+| `asx dashboard` | Open the gateway dashboard. |
+| `asx desktop` | Launch the macOS menubar app. |
 
 What each category covers (symlinked from the system home; auth files and volatile caches are never shared):
 

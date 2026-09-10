@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
+  isDockerAvailable,
   ensureVaultRunning,
   stopVault,
   getVaultStatus,
@@ -12,7 +13,9 @@ import {
 } from './index.js';
 import { startProxyForExec } from '../proxy/index.js';
 
-describe('Docker Vault Long-Running & Concurrency PoC Verification', () => {
+const dockerAvailable = await isDockerAvailable();
+
+describe.skipIf(!dockerAvailable)('Docker Vault Long-Running & Concurrency PoC Verification', { timeout: 600_000 }, () => {
   const USER_ALPHA = 'user_stress_alpha';
   const USER_BETA = 'user_stress_beta';
 
