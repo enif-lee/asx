@@ -43,6 +43,25 @@ export function getProviderChoices(provider: string): Array<{ id: string; name?:
   }
 }
 
+/** Virtual model ids to inject into a harness picker. Prefer the named account, then personal.codex. */
+export function virtualModelIdsForLaunch(accountName?: string): string[] {
+  const all = buildVirtualModels();
+  if (accountName) {
+    const mine = all.filter((m) => m.accountName === accountName).map((m) => m.id);
+    if (mine.length) return mine;
+  }
+  const preferred = all.filter((m) => m.accountName === 'personal.codex').map((m) => m.id);
+  if (preferred.length) return preferred;
+  return all.map((m) => m.id);
+}
+
+export function defaultHarnessProfile(): string {
+  const accounts = listAccounts();
+  return accounts.find((a) => a.name === 'personal.codex')?.name
+    || accounts[0]?.name
+    || '';
+}
+
 export function buildVirtualModels(): VirtualModelInfo[] {
   const accounts = listAccounts();
   const models: VirtualModelInfo[] = [];

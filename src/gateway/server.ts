@@ -1,7 +1,14 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import type { CommonEvent, StreamCtx } from '../proxy/types.js';
+
 import { pickAgent, pickBackend } from '../proxy/adapters/index.js';
+import {
+  estimateAnthropicInputTokens,
+  fetchUpstreamWithRetry,
+  forEachUpstreamEvent,
+  toolAccumulator,
+} from '../proxy/server.js';
+import type { StreamCtx } from '../proxy/types.js';
 import { defaultTokenManager } from './token-manager.js';
 import { defaultStatsManager } from './stats.js';
 import { buildVirtualModels, parseModelRoute } from './models.js';
@@ -11,10 +18,16 @@ import { buildUsageRows } from './usage.js';
 import { generateDashboardHtml } from './dashboard-html.js';
 export { generateDashboardHtml };
 
+export interface GatewayCredential {
+  token: string;
+  provider: string;
+}
+
 export interface GatewayServerOptions {
   port?: number;
   host?: string;
   defaultProfile?: string;
+  getCredential?: (accountName: string) => Promise<GatewayCredential | null>;
 }
 
 export interface GatewayHandle {
@@ -47,7 +60,7 @@ function detectSourceProvider(urlPath: string, req: http.IncomingMessage): strin
 
 
 export async function startGatewayServer(opts: GatewayServerOptions = {}): Promise<GatewayHandle> {
-  const port = opts.port || Number(process.env.ASX_GATEWAY_PORT) || 8080;
+  const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
 
   const server = http.createServer(async (req, res) => {
@@ -135,6 +148,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    const isCountTokens = req.method === 'POST' && /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath);
+    if (isCountTokens) {
+      const rawBody = await readBody(req);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ input_tokens: estimateAnthropicInputTokens(rawBody) }));
+      return;
+    }
+
     // 7. Inference Endpoints (/chat/completions, /messages, /responses, etc.)
     const isInference = req.method === 'POST' && (
       /\/(v1\/)?responses\/?$/.test(urlPath)
@@ -150,17 +171,20 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
     try {
       const rawBody = await readBody(req);
       let body: any = {};
       try { body = rawBody ? JSON.parse(rawBody) : {}; } catch {}
 
-      // Routing resolution
       const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
       const requestedModel = body.model || '';
       const route = parseModelRoute(requestedModel, headerProfile);
 
-      // Determine target account
       const stored = listAccounts();
       const targetAccount = route.accountName
         || opts.defaultProfile
@@ -169,7 +193,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         || getActive('claude')
         || stored[0]?.name
         || 'default';
-      const cred = await defaultTokenManager.getCredential(targetAccount);
+      const cred = opts.getCredential
+        ? await opts.getCredential(targetAccount)
+        : await defaultTokenManager.getCredential(targetAccount);
 
       if (!cred) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -179,7 +205,6 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         return;
       }
 
-      // Rewrite model to realModel in payload
       body.model = route.realModel;
 
       const sourceProvider = detectSourceProvider(urlPath, req);
@@ -199,14 +224,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
-      const upstreamRes = await fetch(up.url, {
-        method: 'POST',
-        headers: up.headers,
-        body: up.body,
-      });
-
-      // Record basic usage stats
-      defaultStatsManager.recordUsage(targetAccount, targetProvider, 100, 50);
+      const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
+      defaultStatsManager.recordUsage(targetAccount, targetProvider);
 
       const ctx: StreamCtx = {
         id: 'chatcmpl-asx-' + reqId,
@@ -216,36 +235,88 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         toolNamespaces: common.toolNamespaces,
       };
 
-      if (common.stream && upstreamRes.body) {
-        res.writeHead(200, agent.streamHeaders());
-        const reader = upstreamRes.body.getReader();
-        const decoder = new TextDecoder();
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = decoder.decode(value, { stream: true });
-          res.write(chunk);
+      if (!upstreamRes.ok || errText != null) {
+        const detail = (errText ?? '').slice(0, 300);
+        const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
+        if (common.stream) {
+          res.writeHead(200, agent.streamHeaders());
+          res.write(agent.formatStreamChunk({ type: 'text', text: msg }, ctx));
+          res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(agent.formatResponse({ text: msg }, common)));
         }
-        res.end();
+        return;
+      }
+
+      if (common.stream) {
+        res.writeHead(200, agent.streamHeaders());
+        let sawDone = false;
+        const tools = toolAccumulator();
+        const flush = () => { for (const t of tools.list()) res.write(agent.formatStreamChunk(t, ctx)); tools.clear(); };
+        try {
+          await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
+            if (ev.type === 'done') { flush(); sawDone = true; }
+            res.write(agent.formatStreamChunk(ev, ctx));
+          }, { isCancelled: () => clientClosed });
+          flush();
+          if (!sawDone && !clientClosed) {
+            res.write(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
+            res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+          }
+        } catch (streamErr: any) {
+          if (!clientClosed) {
+            try {
+              flush();
+              res.write(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
+              res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+            } catch {}
+          }
+        } finally {
+          try { await upstreamRes.body?.cancel(); } catch {}
+          try { res.end(); } catch {}
+        }
       } else {
-        const text = await upstreamRes.text();
-        res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
-        res.end(text);
+        let text = '';
+        let finishReason: string | undefined;
+        const tools = toolAccumulator();
+        try {
+          await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'text') text += ev.text;
+            else if (ev.type === 'tool_call_delta') tools.push(ev);
+            else if (ev.type === 'done') finishReason = ev.finishReason;
+          }, { isCancelled: () => clientClosed });
+        } catch (streamErr: any) {
+          if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
+        } finally {
+          try { await upstreamRes.body?.cancel(); } catch {}
+        }
+        const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
       }
     } catch (err: any) {
       dlog(`[gateway:${reqId}] internal error: ${err?.message || err}`);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Gateway Internal Error', message: err?.message || String(err) }));
+      if (clientClosed) return;
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Gateway Internal Error', message: err?.message || String(err) }));
+      } else {
+        try { res.end(); } catch {}
+      }
     }
   });
 
   return new Promise((resolve, reject) => {
     server.on('error', reject);
     server.listen(port, host, () => {
-      const url = `http://${host}:${port}`;
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      const url = `http://${host}:${actualPort}`;
       resolve({
-        port,
+        port: actualPort,
         url,
         server,
         stop: async () => {

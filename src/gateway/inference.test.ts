@@ -1,0 +1,69 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { startGatewayServer, type GatewayHandle } from './server.js';
+
+describe('gateway inference transcode (claude agent × personal.codex backend)', () => {
+  let gw: GatewayHandle | undefined;
+  const originalFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    if (gw) await gw.stop();
+    gw = undefined;
+  });
+
+  it('translates Codex Responses SSE into Anthropic message events and serves count_tokens', async () => {
+    (globalThis as typeof globalThis & { fetch: typeof fetch }).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('chatgpt.com') || url.includes('codex/responses')) {
+        const sse = [
+          'data: {"type":"response.output_text.delta","delta":"hello from codex"}',
+          '',
+          'data: {"type":"response.completed"}',
+          '',
+        ].join('\n');
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return originalFetch(input, init);
+    };
+
+    gw = await startGatewayServer({
+      port: 0,
+      host: '127.0.0.1',
+      getCredential: async (accountName) => {
+        expect(accountName).toBe('personal.codex');
+        return {
+          provider: 'codex',
+          token: JSON.stringify({ tokens: { access_token: 'codex-access', account_id: 'acct_test' } }),
+        };
+      },
+    });
+
+    const count = await fetch(`${gw.url}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'personal.codex--gpt-5.6-sol', messages: [{ role: 'user', content: 'hi there' }] }),
+    });
+    expect(count.status).toBe(200);
+    const counted = await count.json() as { input_tokens: number };
+    expect(counted.input_tokens).toBeGreaterThan(0);
+
+    const res = await fetch(`${gw.url}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-ASX-Profile': 'personal.codex',
+      },
+      body: JSON.stringify({
+        model: 'personal.codex--gpt-5.6-sol',
+        stream: true,
+        max_tokens: 64,
+        messages: [{ role: 'user', content: 'Say hi' }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain('event: content_block_delta');
+    expect(text).toContain('hello from codex');
+    expect(text).not.toMatch(/response\.output_text\.delta/);
+  });
+});

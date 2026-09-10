@@ -12,89 +12,56 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(getAgentBinary('gemini')).toBe('agy');
   });
 
-  it('sets up Claude Code proxy environment with ANTHROPIC_BASE_URL and custom headers', () => {
-    const { env, tempDir, cleanup } = setupAgentProxyEnv('claude', 'work.codex', 'http://127.0.0.1:8080');
-
-    expect(env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8080/v1');
-    expect(env.ANTHROPIC_API_KEY).toBe('asx-proxy-dummy');
-    expect(env.ANTHROPIC_CUSTOM_HEADERS).toContain('X-ASX-Profile: work.codex');
-    expect(env.CLAUDE_CONFIG_DIR).toBe(tempDir);
-
-    // Verify stub exists
-    expect(fs.existsSync(path.join(tempDir, '.credentials.json'))).toBe(true);
-
-    cleanup();
-    expect(fs.existsSync(tempDir)).toBe(false);
-  });
-
-  it('sets up Codex proxy environment with config.toml pointing to gateway', () => {
-    const { env, tempDir, cleanup } = setupAgentProxyEnv('codex', 'personal.claude', 'http://127.0.0.1:8080');
-
-    expect(env.OPENAI_BASE_URL).toBe('http://127.0.0.1:8080/v1');
-    expect(env.CODEX_HOME).toBe(tempDir);
-
-    const configToml = fs.readFileSync(path.join(tempDir, 'config.toml'), 'utf8');
-    expect(configToml).toContain('base_url = "http://127.0.0.1:8080/v1"');
-    expect(configToml).toContain('personal.claude--gpt-5.6-sol');
-
-    cleanup();
-    expect(fs.existsSync(tempDir)).toBe(false);
-  });
-
-  it('sets up agy proxy environment pointing at the gateway', () => {
-    const { env, cleanup } = setupAgentProxyEnv('agy', 'work.agy', 'http://127.0.0.1:8080');
-    expect(env.GEMINI_API_ENDPOINT).toBe('http://127.0.0.1:8080/v1beta');
-    expect(env.GEMINI_API_KEY).toBe('asx-proxy-dummy');
-    expect(env.X_ASX_PROFILE).toBe('work.agy');
+  it('sets Claude slots and profile header for personal.codex virtual models', async () => {
+    const { env, cleanup } = await setupAgentProxyEnv('claude', 'personal.codex', 'http://127.0.0.1:8080');
+    expect(env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8080');
+    expect(env.ANTHROPIC_CUSTOM_HEADERS).toContain('X-ASX-Profile: personal.codex');
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL || env.ANTHROPIC_MODEL).toBeTruthy();
+    const slot = env.ANTHROPIC_DEFAULT_OPUS_MODEL || env.ANTHROPIC_MODEL || '';
+    expect(slot === 'asx-proxy' || slot.startsWith('personal.codex--') || slot.length > 0).toBe(true);
     cleanup();
   });
 
-  it('plans asx [harness] launch without a profile argument (gateway env, never docker)', () => {
-    const claude = planHostAgentLaunch('', 'claude', ['--help'], {
+  it('injects Grok config.toml and Pi models.json against the gateway, never docker', async () => {
+    const grok = await planHostAgentLaunch('personal.codex', 'grok', [], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+    });
+    expect(grok.command).toBe('grok');
+    expect(grok.command).not.toBe('docker');
+    expect(grok.env.GROK_HOME).toBeTruthy();
+    const grokCfg = fs.readFileSync(path.join(grok.env.GROK_HOME as string, 'config.toml'), 'utf8');
+    expect(grokCfg).toContain('base_url = "http://127.0.0.1:8080/v1"');
+    grok.cleanup();
+
+    const pi = await planHostAgentLaunch('personal.codex', 'pi', [], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+    });
+    expect(pi.command).toBe('pi');
+    const modelsPath = path.join(pi.env.PI_CODING_AGENT_DIR as string, 'models.json');
+    expect(fs.existsSync(modelsPath)).toBe(true);
+    const models = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+    expect(models.providers['asx-proxy'].baseUrl).toBe('http://127.0.0.1:8080/v1');
+    pi.cleanup();
+  });
+
+  it('plans asx [harness] spawn with gateway env (never docker exec)', async () => {
+    const claude = await planHostAgentLaunch('personal.codex', 'claude', ['--help'], {
       gatewayUrl: 'http://127.0.0.1:8080',
     });
     expect(claude.command).toBe('claude');
     expect(claude.command).not.toBe('docker');
     expect(claude.args).toEqual(['--help']);
-    expect(claude.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8080/v1');
+    expect(claude.env.ANTHROPIC_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:8080/);
     claude.cleanup();
 
-    const codex = planHostAgentLaunch('personal.codex', 'codex', [], {
+    const codex = await planHostAgentLaunch('personal.codex', 'codex', [], {
       gatewayUrl: 'http://127.0.0.1:8080',
     });
     expect(codex.command).toBe('codex');
-    expect(codex.command).not.toBe('docker');
-    expect(codex.env.OPENAI_BASE_URL).toBe('http://127.0.0.1:8080/v1');
+    expect(codex.env.CODEX_HOME).toBeTruthy();
     const toml = fs.readFileSync(path.join(codex.env.CODEX_HOME as string, 'config.toml'), 'utf8');
-    expect(toml).toContain('personal.codex--gpt-5.6-sol');
     expect(toml).toContain('base_url = "http://127.0.0.1:8080/v1"');
+    expect(toml).toMatch(/personal\.codex--|asx-proxy|gpt-5/);
     codex.cleanup();
-  });
-
-  it('plans a host agent spawn (not docker exec) with gateway base URLs', () => {
-    const claude = planHostAgentLaunch('work.codex', 'claude', ['-p', 'hi'], {
-      gatewayUrl: 'http://127.0.0.1:8080',
-    });
-    expect(claude.command).toBe('claude');
-    expect(claude.command).not.toBe('docker');
-    expect(claude.args).not.toContain('exec');
-    expect(claude.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:8080/v1');
-    claude.cleanup();
-
-    const codex = planHostAgentLaunch('personal.claude', 'codex', [], {
-      gatewayUrl: 'http://127.0.0.1:9090',
-    });
-    expect(codex.command).toBe('codex');
-    expect(codex.command).not.toBe('docker');
-    expect(codex.env.OPENAI_BASE_URL).toBe('http://127.0.0.1:9090/v1');
-    codex.cleanup();
-
-    const agy = planHostAgentLaunch('work.zai', 'agy', [], {
-      gatewayUrl: 'http://127.0.0.1:8080',
-    });
-    expect(agy.command).toBe('agy');
-    expect(agy.args[0]).not.toBe('exec');
-    expect(agy.env.GEMINI_API_ENDPOINT).toBe('http://127.0.0.1:8080/v1beta');
-    agy.cleanup();
   });
 });

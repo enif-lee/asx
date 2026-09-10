@@ -28,13 +28,16 @@ export async function injectProxyEndpoint(
   tmpDir?: string,
   backendProvider?: string,
   backendCredential?: string,
+  modelIds?: string[],
 ): Promise<void> {
   const prov = sourceProvider.toLowerCase();
   const backend = (backendProvider || prov).toLowerCase();
   if (backendCredential) {
     await refreshBackendChoices(backend, { credential: backendCredential });
   }
-  const choices = backendChoices(backend);
+  const choices = (modelIds && modelIds.length > 0)
+    ? modelIds.map((id) => ({ id, model: id }))
+    : backendChoices(backend);
 
   if (prov === 'codex') {
     await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
