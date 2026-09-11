@@ -46,14 +46,14 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-function detectSourceProvider(urlPath: string, req: http.IncomingMessage): string {
+export function detectSourceProvider(urlPath: string, req: { headers: http.IncomingHttpHeaders }): string {
   if (urlPath.includes('/messages')) return 'claude';
   if (urlPath.includes('/responses')) return 'codex';
   if (urlPath.includes('/generateContent')) return 'gemini';
   if (urlPath.includes('/chat/completions') || urlPath.includes('/completions')) {
-    const ua = req.headers['user-agent'] || '';
-    if (ua.includes('Codex') || ua.includes('codex')) return 'codex';
-    return 'codex'; // OpenAI/Codex wire compatible
+    const ua = String(req.headers['user-agent'] || '');
+    if (/\bcodex\b/i.test(ua)) return 'codex';
+    return 'grok';
   }
   return 'codex';
 }
@@ -133,16 +133,21 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // 6. Models API (GET /v1/models or GET /models)
     if (req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath)) {
       const virtualModels = buildVirtualModels();
-      const responseData = {
-        object: 'list',
-        data: virtualModels.map((m) => ({
-          id: m.id,
-          object: 'model',
-          created: 1700000000,
-          owned_by: m.accountName,
-          display_name: m.displayName,
-        })),
-      };
+      const choices = virtualModels.map((m) => ({ id: m.id, model: m.realModel }));
+      const responseData = urlPath.includes('v1beta')
+        ? pickAgent('agy')!.formatModels!(choices)
+        : req.headers['anthropic-version']
+          ? pickAgent('claude')!.formatModels!(choices)
+          : {
+            object: 'list',
+            data: virtualModels.map((m) => ({
+              id: m.id,
+              object: 'model',
+              created: 1700000000,
+              owned_by: m.accountName,
+              display_name: m.displayName,
+            })),
+          };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(responseData));
       return;

@@ -18,9 +18,44 @@ import { getAsxConfigDir, getGrokVersion } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
 
 export interface BackendChoice {
-  id: string;        // shown to the agent / picker
+  id: string;        // shown to the agent / picker — unique base model, not an effort variant
   model: string;     // real upstream model id
-  effort?: string;   // reasoning effort, if the backend supports it
+  effort?: string;   // default effort when the request does not send one
+}
+
+/** Reasoning-effort tokens that used to be exploded into picker rows. Longest first. */
+export const KNOWN_EFFORTS = ['xhigh', 'ultra', 'medium', 'high', 'low', 'max'] as const;
+
+/** Split a legacy `model-effort` picker id. `glm-4.5-air` is not an effort variant. */
+export function splitEffortSuffix(id: string): { model: string; effort?: string } {
+  const lower = id.toLowerCase();
+  for (const e of KNOWN_EFFORTS) {
+    if (lower.endsWith(`-${e}`)) {
+      return { model: id.slice(0, -(e.length + 1)), effort: e };
+    }
+  }
+  return { model: id };
+}
+
+function isEffortAlias(c: BackendChoice): boolean {
+  if (!c.effort) return false;
+  return c.id === `${c.model}-${c.effort}` || c.id === `${c.model}_${c.effort}`;
+}
+
+/** One picker row per upstream model. Effort stays on the request, not the id. */
+export function uniquePickerChoices(list: BackendChoice[]): BackendChoice[] {
+  const seen = new Set<string>();
+  const out: BackendChoice[] = [];
+  for (const c of list) {
+    if (seen.has(c.model)) continue;
+    seen.add(c.model);
+    if (isEffortAlias(c)) {
+      out.push({ id: c.model, model: c.model });
+    } else {
+      out.push({ id: c.id, model: c.model, effort: c.effort });
+    }
+  }
+  return out;
 }
 
 // In-process remote cache. Keyed by provider. TTL is soft — refreshBackendChoices always
@@ -30,32 +65,14 @@ const remoteCache = new Map<string, BackendChoice[]>();
 function defaults(provider: string): BackendChoice[] {
   const p = provider.toLowerCase();
   if (p === 'codex') {
-    // GPT-5.6 family (Sol/Terra/Luna) as exposed by Codex model catalog 2026-07.
-    // First four entries map to Claude's Opus/Sonnet/Haiku/Fable slots AND to agent
-    // tier aliases (model: "haiku" → slot 2). Haiku uses Sol-low (same family as the
-    // default, lower effort) rather than Luna: Luna is often preview-gated and 404s
-    // for accounts that already have Sol, which breaks Claude Task subagents that
-    // request model:"haiku".
-    const out: BackendChoice[] = [
-      { id: 'gpt-5.6-sol-high', model: 'gpt-5.6-sol', effort: 'high' },     // opus
-      { id: 'gpt-5.6-sol-medium', model: 'gpt-5.6-sol', effort: 'medium' }, // sonnet
-      { id: 'gpt-5.6-sol-low', model: 'gpt-5.6-sol', effort: 'low' },       // haiku
-      { id: 'gpt-5.6-sol-xhigh', model: 'gpt-5.6-sol', effort: 'xhigh' },   // fable
+    // Unique base models. Effort is a request field (Codex reasoning.effort, Grok
+    // reasoning_effort, Claude output_config.effort), not a picker row.
+    return [
+      { id: 'gpt-5.6-sol', model: 'gpt-5.6-sol' },
+      { id: 'gpt-5.6-terra', model: 'gpt-5.6-terra' },
+      { id: 'gpt-5.6-luna', model: 'gpt-5.6-luna' },
+      { id: 'gpt-5.5', model: 'gpt-5.5' },
     ];
-    for (const e of ['max', 'ultra'] as const) {
-      out.push({ id: `gpt-5.6-sol-${e}`, model: 'gpt-5.6-sol', effort: e });
-    }
-    for (const e of ['high', 'medium', 'low', 'xhigh', 'max', 'ultra'] as const) {
-      out.push({ id: `gpt-5.6-terra-${e}`, model: 'gpt-5.6-terra', effort: e });
-    }
-    for (const e of ['high', 'medium', 'low', 'xhigh', 'max'] as const) {
-      out.push({ id: `gpt-5.6-luna-${e}`, model: 'gpt-5.6-luna', effort: e });
-    }
-    // Keep GPT-5.5 for accounts/workflows still pinned to 5.5
-    for (const e of ['high', 'medium', 'low', 'xhigh'] as const) {
-      out.push({ id: `gpt-5.5-${e}`, model: 'gpt-5.5', effort: e });
-    }
-    return out;
   }
   if (p.includes('claude')) {
     return ['claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001'].map((m) => ({ id: m, model: m }));
@@ -71,7 +88,6 @@ function defaults(provider: string): BackendChoice[] {
     // stays non-thinking. Override with ASX_ZAI_MODELS / models.json.
     return [
       { id: 'glm-5.2', model: 'glm-5.2', effort: 'high' },
-      { id: 'glm-5.2-max', model: 'glm-5.2', effort: 'max' },
       { id: 'glm-5.2[1m]', model: 'glm-5.2[1m]', effort: 'high' },
       { id: 'glm-4.5-air', model: 'glm-4.5-air' },
     ];
@@ -87,17 +103,17 @@ function defaults(provider: string): BackendChoice[] {
   return [{ id: 'asx-proxy', model: 'asx-proxy' }];
 }
 
-// "model" or "model:effort" -> a choice. The picker id is "model-effort" (or "model").
+// "model" or "model:effort" -> a choice. Picker id is the base model; effort is a default.
 function parseSpec(spec: string): BackendChoice {
   const [model, effort] = spec.split(':');
-  return { id: effort ? `${model}-${effort}` : model, model, effort: effort || undefined };
+  return { id: model, model, effort: effort || undefined };
 }
 
 // A config entry may be a "model[:effort]" string or an object { id?, model, effort? }.
 function normalizeEntry(e: any): BackendChoice | null {
   if (typeof e === 'string' && e.trim()) return parseSpec(e.trim());
   if (e && typeof e === 'object' && e.model) {
-    return { id: e.id || (e.effort ? `${e.model}-${e.effort}` : e.model), model: e.model, effort: e.effort || undefined };
+    return { id: e.id || e.model, model: e.model, effort: e.effort || undefined };
   }
   return null;
 }
@@ -134,7 +150,8 @@ function fromCache(provider: string): BackendChoice[] | undefined {
 
 /** Sync lookup used by adapters / inject. Prefer calling refreshBackendChoices first. */
 export function backendChoices(provider: string): BackendChoice[] {
-  return fromEnv(provider) || fromConfigFile(provider) || fromCache(provider) || defaults(provider);
+  const raw = fromEnv(provider) || fromConfigFile(provider) || fromCache(provider) || defaults(provider);
+  return uniquePickerChoices(raw);
 }
 
 /** Claude-style agent tier aliases (Task/subagent `model: "haiku"` etc.). */
@@ -165,33 +182,32 @@ export function detectAgentTier(id?: string): AgentTier | undefined {
 export function pickTierChoice(list: BackendChoice[], tier: AgentTier): BackendChoice {
   if (!list.length) return { id: 'asx-proxy', model: 'asx-proxy' };
   const find = (pred: (c: BackendChoice) => boolean) => list.find(pred);
+  const withEffort = (c: BackendChoice | undefined, effort: string): BackendChoice => {
+    const base = c || list[0];
+    return { ...base, effort };
+  };
 
   if (tier === 'haiku') {
-    // Fast/cheap: prefer explicit low effort on the default family, then air/mini/fast names.
-    // Do NOT prefer luna/preview small models first — they often 404 while Sol works.
-    return find((c) => c.effort === 'low' && /sol|gpt-5\.5|default/i.test(c.model + c.id))
-      || find((c) => c.effort === 'low')
-      || find((c) => /(?:^|[-_.])(air|mini|fast|flash|haiku)(?:$|[-_.])/i.test(c.id))
-      || find((c) => /low/i.test(c.id))
-      || list[Math.min(2, list.length - 1)]
-      || list[0];
+    // Same family as default (Sol), low effort — do not switch to preview-gated Luna.
+    return withEffort(
+      find((c) => /sol|gpt-5\.5|default/i.test(c.model + c.id))
+        || find((c) => /(?:^|[-_.])(air|mini|fast|flash|haiku)(?:$|[-_.])/i.test(c.id))
+        || list[Math.min(2, list.length - 1)],
+      'low',
+    );
   }
   if (tier === 'sonnet') {
-    return find((c) => c.effort === 'medium' && /sol|gpt-5\.5/i.test(c.model + c.id))
-      || find((c) => c.effort === 'medium')
-      || find((c) => /terra|sonnet|medium/i.test(c.id))
-      || list[Math.min(1, list.length - 1)]
-      || list[0];
+    return withEffort(
+      find((c) => /sol|gpt-5\.5/i.test(c.model))
+        || find((c) => /terra|sonnet/i.test(c.id))
+        || list[Math.min(1, list.length - 1)],
+      'medium',
+    );
   }
   if (tier === 'fable') {
-    return find((c) => c.effort === 'xhigh' || c.effort === 'max' || c.effort === 'ultra')
-      || find((c) => /xhigh|max|ultra|fable/i.test(c.id))
-      || list[0];
+    return withEffort(find((c) => /sol|opus/i.test(c.model)) || list[0], 'xhigh');
   }
-  // opus — flagship high
-  return find((c) => c.effort === 'high' && /sol|opus|gpt-5\.5/i.test(c.model + c.id))
-    || find((c) => c.effort === 'high')
-    || list[0];
+  return withEffort(find((c) => /sol|opus|gpt-5\.5/i.test(c.model)) || list[0], 'high');
 }
 
 // Map an agent-requested id back to a concrete choice.
@@ -200,22 +216,26 @@ export function resolveChoice(provider: string, id?: string): BackendChoice {
   const list = backendChoices(provider);
   if (!list.length) return { id: 'asx-proxy', model: 'asx-proxy' };
   if (id) {
-    const exact = list.find((c) => c.id === id || c.model === id);
-    if (exact) return exact;
-    // Claude wraps non-claude ids as claude-asx-<id>; strip if still present.
     const stripped = id.startsWith('claude-asx-') ? id.slice('claude-asx-'.length) : id;
-    if (stripped !== id) {
-      const exact2 = list.find((c) => c.id === stripped || c.model === stripped);
-      if (exact2) return exact2;
+    const exact = list.find((c) => c.id === stripped || c.model === stripped);
+    if (exact) return { ...exact };
+
+    const split = splitEffortSuffix(stripped);
+    if (split.effort) {
+      const base = list.find((c) => c.id === split.model || c.model === split.model);
+      if (base) return { ...base, effort: split.effort };
+      return { id: split.model, model: split.model, effort: split.effort };
     }
+
     const tier = detectAgentTier(id) || detectAgentTier(stripped);
     if (tier) {
       const picked = pickTierChoice(list, tier);
       dlog(`[asx-models] ${provider}: alias '${id}' → tier=${tier} → ${picked.id} (${picked.model}${picked.effort ? '/' + picked.effort : ''})`);
       return picked;
     }
+    return { id: stripped, model: stripped };
   }
-  return list[0];
+  return { ...list[0] };
 }
 
 export type RefreshModelsOpts = {
@@ -237,16 +257,18 @@ export async function refreshBackendChoices(
   // Explicit overrides always win — do not hit the network.
   const pinned = fromEnv(p) || fromConfigFile(p);
   if (pinned) {
-    remoteCache.set(p, pinned);
-    return pinned;
+    const uniq = uniquePickerChoices(pinned);
+    remoteCache.set(p, uniq);
+    return uniq;
   }
 
   try {
     const remote = await fetchRemoteChoices(p, opts);
     if (remote?.length) {
-      remoteCache.set(p, remote);
-      dlog(`[asx-models] ${p}: loaded ${remote.length} model(s) from API → ${remote.map((c) => c.id).join(', ')}`);
-      return remote;
+      const uniq = uniquePickerChoices(remote);
+      remoteCache.set(p, uniq);
+      dlog(`[asx-models] ${p}: loaded ${uniq.length} model(s) from API → ${uniq.map((c) => c.id).join(', ')}`);
+      return uniq;
     }
   } catch (e: any) {
     dlog(`[asx-models] ${p}: remote fetch failed: ${e?.message || e}`);
@@ -272,8 +294,7 @@ async function fetchRemoteChoices(
 // --- Grok CLI cloud ----------------------------------------------------------
 // GET https://cli-chat-proxy.grok.com/v1/models
 // Auth: Bearer <OIDC access token> + X-XAI-Token-Auth / client version headers
-// (same as chat). Each entry may advertise reasoning_efforts[]; we expand those
-// into picker rows (grok-4.5-high / -medium / -low) so Codex/Claude can switch.
+// (same as chat). reasoning_efforts[] is not exploded into picker rows.
 
 function grokTokenFromCred(cred: string | undefined): string | null {
   if (!cred) return null;
@@ -297,7 +318,7 @@ function grokAuthHeaders(token: string): Record<string, string> {
   };
 }
 
-/** Expand a Grok /v1/models entry into one or more BackendChoice rows. */
+/** One BackendChoice per Grok model. Do not explode reasoning_efforts[] into picker rows. */
 export function grokModelsToChoices(data: any[]): BackendChoice[] {
   const out: BackendChoice[] = [];
   for (const m of data || []) {
@@ -307,26 +328,9 @@ export function grokModelsToChoices(data: any[]): BackendChoice[] {
       : null;
     if (!model) continue;
     const baseId = typeof m.id === 'string' && m.id ? m.id : model;
-    const efforts: string[] = Array.isArray(m.reasoning_efforts)
-      ? m.reasoning_efforts
-        .map((e: any) => e?.value || e?.id)
-        .filter((e: any): e is string => typeof e === 'string' && !!e)
-      : [];
-    if (m.supports_reasoning_effort && efforts.length) {
-      // Default effort first so list[0] is the natural default for inject/proxy.
-      const ordered = [...efforts].sort((a, b) => {
-        const aDef = m.reasoning_efforts?.find((e: any) => (e.value || e.id) === a)?.default;
-        const bDef = m.reasoning_efforts?.find((e: any) => (e.value || e.id) === b)?.default;
-        return (bDef ? 1 : 0) - (aDef ? 1 : 0);
-      });
-      for (const effort of ordered) {
-        out.push({ id: `${baseId}-${effort}`, model, effort });
-      }
-    } else {
-      out.push({ id: baseId, model });
-    }
+    out.push({ id: baseId, model });
   }
-  return out;
+  return uniquePickerChoices(out);
 }
 
 async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {

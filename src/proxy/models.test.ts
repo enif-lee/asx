@@ -12,6 +12,8 @@ import {
   pickTierChoice,
   rankZaiModelId,
   sortZaiChoices,
+  uniquePickerChoices,
+  splitEffortSuffix,
 } from './models.js';
 
 const ENV = ['ASX_CODEX_MODELS', 'ASX_GROK_MODELS', 'ASX_ZAI_MODELS', 'ASX_MODELS_CONFIG'];
@@ -21,25 +23,19 @@ afterEach(() => {
 });
 
 describe('backend model choices — external config injection', () => {
-  it('defaults to the built-in codex list (GPT-5.6 family + 5.5 fallback)', () => {
+  it('defaults to unique Codex base models (effort is not a picker id)', () => {
     const ids = backendChoices('codex').map((c) => c.id);
-    // Claude slots / tier aliases: opus/sonnet/haiku/fable all on Sol family
-    expect(ids.slice(0, 4)).toEqual([
-      'gpt-5.6-sol-high',
-      'gpt-5.6-sol-medium',
-      'gpt-5.6-sol-low',
-      'gpt-5.6-sol-xhigh',
-    ]);
-    expect(ids).toContain('gpt-5.6-terra-high');
-    expect(ids).toContain('gpt-5.6-luna-medium');
-    expect(ids).toContain('gpt-5.6-sol-ultra');
-    expect(ids).toContain('gpt-5.5-high'); // still listed for compatibility
-    // resolveChoice maps picker id → real upstream model + effort
-    expect(resolveChoice('codex', 'gpt-5.6-sol-xhigh')).toEqual({
-      id: 'gpt-5.6-sol-xhigh', model: 'gpt-5.6-sol', effort: 'xhigh',
+    expect(ids).toEqual(['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5']);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.some((id) => /-(high|low|medium|xhigh|max|ultra)$/.test(id))).toBe(false);
+    expect(resolveChoice('codex', 'gpt-5.6-sol-xhigh')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'xhigh',
     });
-    expect(resolveChoice('codex', 'gpt-5.6-terra-high')).toEqual({
-      id: 'gpt-5.6-terra-high', model: 'gpt-5.6-terra', effort: 'high',
+    expect(resolveChoice('codex', 'gpt-5.6-terra-high')).toMatchObject({
+      id: 'gpt-5.6-terra', model: 'gpt-5.6-terra', effort: 'high',
+    });
+    expect(resolveChoice('codex', 'gpt-5.6-sol')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol',
     });
   });
 
@@ -49,20 +45,19 @@ describe('backend model choices — external config injection', () => {
     expect(detectAgentTier('claude-sonnet-4-6')).toBe('sonnet');
     expect(detectAgentTier('claude-opus-4-8')).toBe('opus');
 
-    // Subagent `model: "haiku"` must NOT land on preview-gated luna (404); use Sol-low.
-    expect(resolveChoice('codex', 'haiku')).toEqual({
-      id: 'gpt-5.6-sol-low', model: 'gpt-5.6-sol', effort: 'low',
+    // Subagent `model: "haiku"` stays on Sol with low effort (not preview-gated Luna).
+    expect(resolveChoice('codex', 'haiku')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'low',
     });
-    expect(resolveChoice('codex', 'claude-haiku-4-5-20251001')).toEqual({
-      id: 'gpt-5.6-sol-low', model: 'gpt-5.6-sol', effort: 'low',
+    expect(resolveChoice('codex', 'claude-haiku-4-5-20251001')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'low',
     });
     expect(resolveChoice('codex', 'sonnet').effort).toBe('medium');
     expect(resolveChoice('codex', 'opus').model).toBe('gpt-5.6-sol');
     expect(resolveChoice('codex', 'fable').effort).toBe('xhigh');
 
-    // Wrapped ASX ids still resolve
-    expect(resolveChoice('codex', 'claude-asx-gpt-5.6-sol-low')).toEqual({
-      id: 'gpt-5.6-sol-low', model: 'gpt-5.6-sol', effort: 'low',
+    expect(resolveChoice('codex', 'claude-asx-gpt-5.6-sol-low')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'low',
     });
   });
 
@@ -71,27 +66,25 @@ describe('backend model choices — external config injection', () => {
     const haiku = pickTierChoice(list, 'haiku');
     expect(haiku.model).toBe('gpt-5.6-sol');
     expect(haiku.effort).toBe('low');
-    // Explicit luna still works via exact id (not via haiku alias)
     expect(resolveChoice('codex', 'gpt-5.6-luna-medium').model).toBe('gpt-5.6-luna');
   });
 
-  it('env ASX_<PROV>_MODELS overrides the list (model:effort)', () => {
+  it('env ASX_<PROV>_MODELS overrides the list (unique base + default effort)', () => {
     process.env.ASX_CODEX_MODELS = 'gpt-5.5:high,gpt-5.5:low';
     const c = backendChoices('codex');
-    expect(c.map((x) => x.id)).toEqual(['gpt-5.5-high', 'gpt-5.5-low']);
-    expect(c[0]).toEqual({ id: 'gpt-5.5-high', model: 'gpt-5.5', effort: 'high' });
+    expect(c.map((x) => x.id)).toEqual(['gpt-5.5']);
+    expect(c[0]).toEqual({ id: 'gpt-5.5', model: 'gpt-5.5', effort: 'high' });
   });
 
   it('config file overrides defaults; accepts strings and objects', () => {
     const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'asx-models-')), 'models.json');
     fs.writeFileSync(f, JSON.stringify({
-      codex: ['gpt-5.5:high', { id: 'fast', model: 'gpt-5.5', effort: 'low' }],
+      codex: ['gpt-5.5:high', { id: 'fast', model: 'gpt-4o', effort: 'low' }],
     }));
     process.env.ASX_MODELS_CONFIG = f;
     const c = backendChoices('codex');
-    expect(c.map((x) => x.id)).toEqual(['gpt-5.5-high', 'fast']);
-    // resolveChoice maps a custom id back to the real model + effort
-    expect(resolveChoice('codex', 'fast')).toEqual({ id: 'fast', model: 'gpt-5.5', effort: 'low' });
+    expect(c.map((x) => x.id)).toEqual(['gpt-5.5', 'fast']);
+    expect(resolveChoice('codex', 'fast')).toEqual({ id: 'fast', model: 'gpt-4o', effort: 'low' });
   });
 
   it('env takes precedence over the config file', () => {
@@ -104,7 +97,7 @@ describe('backend model choices — external config injection', () => {
 });
 
 describe('grokModelsToChoices', () => {
-  it('expands reasoning_efforts into picker rows with default first', () => {
+  it('keeps one row per model and does not explode reasoning_efforts', () => {
     const choices = grokModelsToChoices([
       {
         id: 'grok-4.5',
@@ -118,14 +111,20 @@ describe('grokModelsToChoices', () => {
       },
       { id: 'grok-composer-2.5-fast', model: 'grok-composer-2.5-fast' },
     ]);
-    expect(choices.map((c) => c.id)).toEqual([
-      'grok-4.5-high',
-      'grok-4.5-low',
-      'grok-4.5-medium',
-      'grok-composer-2.5-fast',
+    expect(choices.map((c) => c.id)).toEqual(['grok-4.5', 'grok-composer-2.5-fast']);
+    expect(choices[0]).toEqual({ id: 'grok-4.5', model: 'grok-4.5' });
+  });
+
+  it('uniquePickerChoices collapses effort-suffixed duplicates', () => {
+    const collapsed = uniquePickerChoices([
+      { id: 'gpt-5.6-sol-high', model: 'gpt-5.6-sol', effort: 'high' },
+      { id: 'gpt-5.6-sol-low', model: 'gpt-5.6-sol', effort: 'low' },
+      { id: 'glm-5.2', model: 'glm-5.2' },
+      { id: 'glm-5.2-max', model: 'glm-5.2', effort: 'max' },
     ]);
-    expect(choices[0]).toEqual({ id: 'grok-4.5-high', model: 'grok-4.5', effort: 'high' });
-    expect(choices[3]).toEqual({ id: 'grok-composer-2.5-fast', model: 'grok-composer-2.5-fast' });
+    expect(collapsed.map((c) => c.id)).toEqual(['gpt-5.6-sol', 'glm-5.2']);
+    expect(splitEffortSuffix('gpt-5.6-sol-high')).toEqual({ model: 'gpt-5.6-sol', effort: 'high' });
+    expect(splitEffortSuffix('glm-4.5-air')).toEqual({ model: 'glm-4.5-air' });
   });
 });
 
@@ -205,10 +204,9 @@ describe('refreshBackendChoices — remote Grok API', () => {
       credential: JSON.stringify({ 'https://auth.x.ai::x': { key: 'tok' } }),
       fetchImpl,
     });
-    expect(c.map((x) => x.id)).toEqual(['grok-4.5-high', 'grok-4.5-low']);
-    // Cache is visible to sync backendChoices / resolveChoice
-    expect(backendChoices('grok').map((x) => x.id)).toEqual(['grok-4.5-high', 'grok-4.5-low']);
-    expect(resolveChoice('grok', 'grok-4.5-low')).toEqual({ id: 'grok-4.5-low', model: 'grok-4.5', effort: 'low' });
+    expect(c.map((x) => x.id)).toEqual(['grok-4.5']);
+    expect(backendChoices('grok').map((x) => x.id)).toEqual(['grok-4.5']);
+    expect(resolveChoice('grok', 'grok-4.5-low')).toMatchObject({ id: 'grok-4.5', model: 'grok-4.5', effort: 'low' });
   });
 
   it('does not call the API when ASX_GROK_MODELS is set', async () => {

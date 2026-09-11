@@ -31,7 +31,7 @@ export const zaiBackend: BackendAdapter = {
     // GLM reasoning control. z.ai's coding endpoint takes `thinking: {type}` (not OpenAI's
     // reasoning_effort). ponytail: high/max collapse to "enabled" — swap to reasoning_effort
     // if z.ai confirms it accepts graded effort. No effort (e.g. glm-4.5-air) -> model default.
-    const effort = choice.effort || req.reasoningEffort;
+    const effort = req.reasoningEffort || choice.effort;
     if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
     const tools = chatToolsFromCommon(req.tools);
     if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = req.toolChoice; }

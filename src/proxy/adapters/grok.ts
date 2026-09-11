@@ -24,6 +24,7 @@ export const grokAgent: AgentAdapter = {
       stream: !!body.stream,
       maxTokens: body.max_tokens ?? body.max_completion_tokens,
       temperature: body.temperature,
+      reasoningEffort: body.reasoning_effort || body.reasoning?.effort,
     };
   },
 
@@ -88,9 +89,8 @@ export const grokBackend: BackendAdapter = {
     const GROK_VERSION = getGrokVersion();
     const messages = chatMessagesFromCommon(req.system, req.messages);
     const body: any = { model: choice.model, messages, stream: true };
-    // Models that advertise reasoning_efforts (e.g. grok-4.5) accept reasoning_effort
-    // on the chat-completions wire; effort-expanded picker ids map here.
-    if (choice.effort) body.reasoning_effort = choice.effort;
+    const effort = req.reasoningEffort || choice.effort;
+    if (effort) body.reasoning_effort = effort;
     const tools = chatToolsFromCommon(req.tools);
     if (tools) {
       body.tools = tools;

@@ -82,7 +82,7 @@ export async function planHostAgentLaunch(
   opts: LaunchGatewayOptions & { gatewayUrl: string }
 ): Promise<HostAgentLaunchPlan> {
   const { env, cleanup } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
-  const command = getAgentBinary(frontend);
+  const command = (env.ASX_AGY_WRAPPER as string | undefined) || getAgentBinary(frontend);
   const spawnArgs = [...args];
   if (opts.bypass) {
     if (command === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');

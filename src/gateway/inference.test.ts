@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { startGatewayServer, type GatewayHandle } from './server.js';
+import { startGatewayServer, detectSourceProvider, type GatewayHandle } from './server.js';
 
 describe('gateway inference transcode (claude agent × personal.codex backend)', () => {
   let gw: GatewayHandle | undefined;
@@ -65,5 +65,54 @@ describe('gateway inference transcode (claude agent × personal.codex backend)',
     expect(text).toContain('event: content_block_delta');
     expect(text).toContain('hello from codex');
     expect(text).not.toMatch(/response\.output_text\.delta/);
+  });
+
+  it('routes POST /v1/chat/completions through grokAgent and forwards reasoning_effort', async () => {
+    expect(detectSourceProvider('/v1/chat/completions', { headers: {} })).toBe('grok');
+    expect(detectSourceProvider('/v1/chat/completions', { headers: { 'user-agent': 'codex-cli' } })).toBe('codex');
+
+    let upstreamBody = '';
+    (globalThis as typeof globalThis & { fetch: typeof fetch }).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('chatgpt.com') || url.includes('codex/responses')) {
+        upstreamBody = typeof init?.body === 'string' ? init.body : String(init?.body || '');
+        const sse = [
+          'data: {"type":"response.output_text.delta","delta":"ok"}',
+          '',
+          'data: {"type":"response.completed"}',
+          '',
+        ].join('\n');
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return originalFetch(input, init);
+    };
+
+    gw = await startGatewayServer({
+      port: 0,
+      host: '127.0.0.1',
+      getCredential: async (accountName) => {
+        expect(accountName).toBe('personal.codex');
+        return {
+          provider: 'codex',
+          token: JSON.stringify({ tokens: { access_token: 'codex-access', account_id: 'acct_test' } }),
+        };
+      },
+    });
+
+    const res = await fetch(`${gw.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'personal.codex--gpt-5.6-sol',
+        stream: true,
+        reasoning_effort: 'high',
+        messages: [{ role: 'user', content: 'Say hi' }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const sent = JSON.parse(upstreamBody);
+    expect(sent.model).toBe('gpt-5.6-sol');
+    expect(sent.reasoning.effort).toBe('high');
+    expect(sent.input.some((m: any) => m.role === 'user')).toBe(true);
   });
 });

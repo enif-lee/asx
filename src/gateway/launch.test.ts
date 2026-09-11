@@ -63,5 +63,15 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(toml).toContain('base_url = "http://127.0.0.1:8080/v1"');
     expect(toml).toMatch(/personal\.codex--|asx-proxy|gpt-5/);
     codex.cleanup();
+
+    const agy = await planHostAgentLaunch('personal.codex', 'agy', ['models'], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+    });
+    expect(agy.command).toBe(agy.env.ASX_AGY_WRAPPER);
+    expect(agy.command).not.toBe('docker');
+    expect(agy.env.HOME).toBeTruthy();
+    expect(agy.env.HOME).not.toBe(process.env.HOME);
+    expect(agy.args).toEqual(['models']);
+    agy.cleanup();
   });
 });

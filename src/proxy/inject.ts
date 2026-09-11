@@ -42,7 +42,7 @@ export async function injectProxyEndpoint(
   if (prov === 'codex') {
     await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov.includes('claude')) {
-    await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id));
+    await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir);
   } else if (prov === 'grok') {
     await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'pi') {
@@ -100,6 +100,11 @@ requires_openai_auth = false
       models: models.map((m, i) => codexModelInfo(m, i, { provider: providerId, hidden: false })),
     }, null, 2), { mode: 0o600 });
     fs.writeFileSync(cfgPath, cleanConfig, { mode: 0o600 });
+    env.OPENAI_API_KEY = env.OPENAI_API_KEY || 'asx-proxy-dummy';
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
+      auth_mode: 'apikey',
+      OPENAI_API_KEY: env.OPENAI_API_KEY,
+    }), { mode: 0o600 });
 
     dlog(`[asx-proxy] Injected Codex config at ${cfgPath}`);
     dlog(`[asx-proxy] base_url=${base}/v1  (model_provider=${providerId})`);
@@ -111,27 +116,76 @@ requires_openai_auth = false
 // Claude Code's built-in Opus/Sonnet/Haiku/Fable model slots (there are exactly these four).
 const CLAUDE_MODEL_SLOTS = ['OPUS', 'SONNET', 'HAIKU', 'FABLE'];
 
-async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, models: string[]) {
+function slotRank(id: string): number {
+  const rest = id.includes('--') ? id.split('--').slice(1).join('--') : id;
+  if (rest === 'asx-proxy' || rest === 'default') return 9;
+  if (/^grok/i.test(rest) || /\.grok--/.test(id)) return 0;
+  if (/^glm/i.test(rest) || /\.zai--/.test(id)) return 1;
+  if (/^gpt-/i.test(rest) || /\.codex--/.test(id)) return 2;
+  if (/^claude/i.test(rest)) return 3;
+  if (/^gemini/i.test(rest)) return 4;
+  return 8;
+}
+
+/** Prefer one model per account so grok/glm get a slot, then fill from the rest. */
+export function pickClaudeSlotModels(ids: string[], n = CLAUDE_MODEL_SLOTS.length): string[] {
+  const groups = new Map<string, string[]>();
+  for (const id of ids) {
+    const acct = id.includes('--') ? id.split('--')[0] : '_';
+    const list = groups.get(acct) || [];
+    list.push(id);
+    groups.set(acct, list);
+  }
+  const accountOrder = [...groups.keys()].sort((a, b) => slotRank(groups.get(a)![0]) - slotRank(groups.get(b)![0]));
+  const slots: string[] = [];
+  for (const acct of accountOrder) {
+    if (slots.length >= n) break;
+    const first = (groups.get(acct) || []).find((id) => slotRank(id) < 9);
+    if (first) slots.push(first);
+  }
+  for (const id of ids) {
+    if (slots.length >= n) break;
+    if (!slots.includes(id) && slotRank(id) < 9) slots.push(id);
+  }
+  if (slots.length < n) {
+    for (const id of ids) {
+      if (slots.length >= n) break;
+      if (!slots.includes(id)) slots.push(id);
+    }
+  }
+  return slots;
+}
+
+async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, models: string[], tmpDir?: string) {
+  // Isolate Claude's config home so auth status does not read the user's real ~/.claude / Keychain.
+  if (tmpDir) {
+    env.CLAUDE_CONFIG_DIR = tmpDir;
+    fs.mkdirSync(tmpDir, { recursive: true });
+    try { fs.chmodSync(tmpDir, 0o700); } catch {}
+    try {
+      fs.writeFileSync(path.join(tmpDir, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: 'asx-proxy-dummy' },
+      }), { mode: 0o600 });
+    } catch {}
+  }
   // Claude Code respects ANTHROPIC_BASE_URL for all model calls.
   // We point it at our proxy. Auth is handled inside proxy using target cred.
   env.ANTHROPIC_BASE_URL = proxyBaseUrl.replace(/\/$/, '');
-  // Provide a dummy or proxy-accepted token. Real target key is in proxy.
-  if (!env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
-    env.ANTHROPIC_AUTH_TOKEN = 'asx-proxy-token';
-  }
-  // Claude Code hardcodes its Opus/Sonnet/Haiku picker rows and offers no way to hide them; gateway
-  // discovery would only *append* backend models alongside them. So instead we REMAP the built-in
-  // slots onto the backend models (id + display name) and leave gateway discovery OFF. Result: the
-  // /model picker shows Default + the backend models only, with real names — no Claude names.
-  delete env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY;
-  models.slice(0, CLAUDE_MODEL_SLOTS.length).forEach((m, i) => {
+  env.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY || 'asx-proxy-dummy';
+  env.ANTHROPIC_AUTH_TOKEN = env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-token';
+  // Four built-in slots cannot hide Claude names; remap them onto a diverse slice of the
+  // union (one per account when possible so grok/glm appear, not four Codex effort rows).
+  // Extra union models show up via gateway discovery; ids are claude-asx- wrapped in formatModels.
+  env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1';
+  const slots = pickClaudeSlotModels(models);
+  slots.forEach((m, i) => {
     const slot = CLAUDE_MODEL_SLOTS[i];
-    env[`ANTHROPIC_DEFAULT_${slot}_MODEL`] = m;             // raw backend id; the proxy resolves it
-    env[`ANTHROPIC_DEFAULT_${slot}_MODEL_NAME`] = m;        // shown in the picker
+    env[`ANTHROPIC_DEFAULT_${slot}_MODEL`] = m;
+    env[`ANTHROPIC_DEFAULT_${slot}_MODEL_NAME`] = m;
     env[`ANTHROPIC_DEFAULT_${slot}_MODEL_DESCRIPTION`] = 'via asx proxy';
   });
-  if (models.length > CLAUDE_MODEL_SLOTS.length) {
-    dlog(`[asx-proxy] ${models.length - CLAUDE_MODEL_SLOTS.length} extra backend model(s) not shown (Claude has only ${CLAUDE_MODEL_SLOTS.length} model slots)`);
+  if (models.length > slots.length) {
+    dlog(`[asx-proxy] ${models.length - slots.length} extra backend model(s) via gateway /v1/models`);
   }
   // Default the session to the first backend model instead of Claude's built-in Opus.
   if (models[0] && !env.ANTHROPIC_MODEL) env.ANTHROPIC_MODEL = models[0];
@@ -263,33 +317,104 @@ async function injectPiProxy(
   }
 }
 
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function resolveOnPath(cmd: string, pathEnv: string | undefined, skipDir?: string): string | undefined {
+  if (!pathEnv) return undefined;
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir || (skipDir && path.resolve(dir) === path.resolve(skipDir))) continue;
+    const candidate = path.join(dir, cmd);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
 async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
-  // Always prefer isolated tmpDir context when provided, never mutating user's real home.
+  // Isolate from the user's ~/.gemini and macOS Keychain (go-keyring shells out to `security`).
   const agyHome = tmpDir || fallbackAgentHome('agy');
   env.HOME = agyHome;
+  delete env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete env.CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE;
+  delete env.AGY_ADC_AUTH;
+
   const settingsDir = path.join(agyHome, '.gemini', 'antigravity-cli');
+  const binDir = path.join(agyHome, 'bin');
   fs.mkdirSync(settingsDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
   try { fs.chmodSync(settingsDir, 0o700); } catch {}
+  try { fs.chmodSync(agyHome, 0o700); } catch {}
 
   const base = proxyBaseUrl.replace(/\/+$/, '');
+  const host = base.replace(/^https?:\/\//, '');
   env.GOOGLE_GEMINI_BASE_URL = base;
   env.GEMINI_API_KEY = env.GEMINI_API_KEY || 'asx-proxy-dummy';
+  env.GOOGLE_API_KEY = env.GEMINI_API_KEY;
 
-  const defaultModel = models[0] || 'gemini-2.5-pro';
+  const list = models.length ? models : ['asx-proxy'];
+  const defaultModel = list[0];
+  // agy accepts custom models as gemini-api://<host>/models/<id> (see the binary's
+  // adHocCustomModelResolver). Keys are the ids shown in `agy models` / `--model`.
+  const customModels: Record<string, { modelName: string }> = {};
+  for (const id of list) {
+    customModels[id] = { modelName: `gemini-api://${host}/models/${id}` };
+  }
   const settingsDoc = {
     modelProvider: 'gemini',
     model: defaultModel,
+    customModels,
   };
 
   try {
     const settingsPath = path.join(settingsDir, 'settings.json');
-    let existing: any = {};
-    if (fs.existsSync(settingsPath)) {
-      try { existing = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch {}
+    fs.writeFileSync(settingsPath, JSON.stringify(settingsDoc, null, 2), { mode: 0o600 });
+
+    const catalogPath = path.join(settingsDir, 'asx-models.txt');
+    fs.writeFileSync(catalogPath, list.map((id) => `${id}\t${id}`).join('\n') + '\n', { mode: 0o600 });
+
+    // agy models with GEMINI_API_KEY prints a hardcoded Gemini 3.x catalog and never
+    // GETs GOOGLE_GEMINI_BASE_URL. Shadow `agy models` with a wrapper that prints the
+    // injected catalog; every other invocation execs the real binary.
+    const realAgy = resolveOnPath('agy', env.PATH, binDir);
+    const wrapperPath = path.join(binDir, 'agy');
+    const wrapper = realAgy
+      ? `#!/bin/sh
+if [ "$1" = "models" ] && [ "$2" != "-h" ] && [ "$2" != "--help" ]; then
+  cat ${shQuote(catalogPath)}
+  exit 0
+fi
+exec ${shQuote(realAgy)} "$@"
+`
+      : `#!/bin/sh
+if [ "$1" = "models" ]; then
+  cat ${shQuote(catalogPath)}
+  exit 0
+fi
+echo "agy: real binary not found on PATH" >&2
+exit 127
+`;
+    fs.writeFileSync(wrapperPath, wrapper, { mode: 0o755 });
+    env.ASX_AGY_WRAPPER = wrapperPath;
+    env.PATH = `${binDir}${path.delimiter}${env.PATH || ''}`;
+
+    if (process.platform === 'darwin') {
+      const realSecurity = '/usr/bin/security';
+      const stub = `#!/bin/sh
+# Isolated agy home: never return the user's Keychain gemini/antigravity item.
+if echo " $* " | grep -q " find-generic-password "; then
+  echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+  exit 44
+fi
+${fs.existsSync(realSecurity) ? `exec ${shQuote(realSecurity)} "$@"` : 'exit 44'}
+`;
+      fs.writeFileSync(path.join(binDir, 'security'), stub, { mode: 0o755 });
     }
-    fs.writeFileSync(settingsPath, JSON.stringify({ ...existing, ...settingsDoc }, null, 2), { mode: 0o600 });
+
     dlog(`[asx-proxy] Injected agy settings.json at ${settingsPath}`);
-    dlog(`[asx-proxy] GOOGLE_GEMINI_BASE_URL=${base} model=${defaultModel}`);
+    dlog(`[asx-proxy] GOOGLE_GEMINI_BASE_URL=${base} model=${defaultModel} models=[${list.join(', ')}]`);
   } catch (e: any) {
     dlog('[asx proxy] failed to inject agy settings.json:', e?.message || e);
   }

@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { grokAgent, grokBackend } from './grok.js';
 import { codexAgent, codexBackend } from './codex.js';
-import { claudeAgent, claudeBackend } from './claude.js';
+import { claudeAgent, claudeBackend, claudeRequestEffort } from './claude.js';
 import { zaiBackend, isZaiOverload } from './zai.js';
 import { clearRemoteModelCache, refreshBackendChoices } from '../models.js';
 import type { StreamCtx, CommonEvent } from '../types.js';
@@ -27,6 +27,17 @@ describe('grok agent (chat completions wire)', () => {
   it('array content is flattened to text', () => {
     const r = grokAgent.parseRequest('/x', { messages: [{ role: 'user', content: [{ text: 'a' }, { text: 'b' }] }] });
     expect(r.messages[0].content).toBe('ab');
+  });
+  it('parses reasoning_effort from the chat-completions body', () => {
+    const r = grokAgent.parseRequest('/v1/chat/completions', {
+      model: 'grok-4.5',
+      reasoning_effort: 'low',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(r.reasoningEffort).toBe('low');
+    const { body } = grokBackend.buildRequest({ ...r, stream: true }, '{}');
+    expect(JSON.parse(body).model).toBe('grok-4.5');
+    expect(JSON.parse(body).reasoning_effort).toBe('low');
   });
   it('stream chunk has required chat.completion.chunk fields + [DONE]', () => {
     const out = stream(grokAgent, [{ type: 'text', text: 'hi' }, { type: 'done' }]);
@@ -56,6 +67,28 @@ describe('codex backend (Responses wire)', () => {
     const b = JSON.parse(body);
     expect(b.model).toBe('gpt-5.6-sol');
     expect(b.reasoning.effort).toBe('xhigh');
+  });
+  it('prefers request reasoningEffort over an effort baked into the model id', () => {
+    const { body } = codexBackend.buildRequest({
+      model: 'gpt-5.6-sol-xhigh',
+      messages: [],
+      stream: true,
+      reasoningEffort: 'low',
+    } as any, '{}');
+    const b = JSON.parse(body);
+    expect(b.model).toBe('gpt-5.6-sol');
+    expect(b.reasoning.effort).toBe('low');
+  });
+  it('applies request effort on a unique base model id', () => {
+    const { body } = codexBackend.buildRequest({
+      model: 'gpt-5.6-sol',
+      messages: [],
+      stream: true,
+      reasoningEffort: 'high',
+    } as any, '{}');
+    const b = JSON.parse(body);
+    expect(b.model).toBe('gpt-5.6-sol');
+    expect(b.reasoning.effort).toBe('high');
   });
   it('maps terra/luna choice ids to the correct upstream model strings', () => {
     const terra = JSON.parse(codexBackend.buildRequest(
@@ -114,6 +147,20 @@ describe('claude backend (Messages wire)', () => {
   });
 });
 
+describe('claude agent effort', () => {
+  it('reads output_config.effort and thinking type into COMMON', () => {
+    expect(claudeRequestEffort({ output_config: { effort: 'high' } })).toBe('high');
+    expect(claudeRequestEffort({ thinking: { type: 'enabled' } })).toBe('high');
+    const r = claudeAgent.parseRequest('/v1/messages', {
+      model: 'claude-asx-glm-5.2',
+      output_config: { effort: 'low' },
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(r.model).toBe('glm-5.2');
+    expect(r.reasoningEffort).toBe('low');
+  });
+});
+
 describe('claude agent done-only', () => {
   it('opens then closes the message even with no text', () => {
     const out = stream(claudeAgent, [{ type: 'done' }]);
@@ -138,9 +185,13 @@ describe('zai backend (OpenAI chat completions)', () => {
 
   it('forwards thinking for an effort-bearing model, omits it for glm-4.5-air', () => {
     const withEffort = JSON.parse(zaiBackend.buildRequest(
-      { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true } as any, 'k',
+      { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true, reasoningEffort: 'high' } as any, 'k',
     ).body);
     expect(withEffort.thinking).toEqual({ type: 'enabled' });
+    const off = JSON.parse(zaiBackend.buildRequest(
+      { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true, reasoningEffort: 'none' } as any, 'k',
+    ).body);
+    expect(off.thinking).toEqual({ type: 'disabled' });
 
     const air = JSON.parse(zaiBackend.buildRequest(
       { model: 'glm-4.5-air', messages: [{ role: 'user', content: 'hi' }], stream: true } as any, 'k',

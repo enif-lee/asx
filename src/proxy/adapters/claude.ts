@@ -49,6 +49,17 @@ const CLAUDE_ID_PREFIX = 'claude-asx-';
 export const wrapModelId = (id: string) => (/^(claude|anthropic)/i.test(id) ? id : CLAUDE_ID_PREFIX + id);
 const unwrapModelId = (id: string) => (typeof id === 'string' && id.startsWith(CLAUDE_ID_PREFIX) ? id.slice(CLAUDE_ID_PREFIX.length) : id);
 
+/** Claude Code `--effort` / thinking / output_config → COMMON reasoningEffort. */
+export function claudeRequestEffort(body: any): string | undefined {
+  if (typeof body?.output_config?.effort === 'string') return body.output_config.effort;
+  if (typeof body?.effort === 'string') return body.effort;
+  if (typeof body?.thinking?.effort === 'string') return body.thinking.effort;
+  const t = body?.thinking?.type;
+  if (t === 'enabled' || t === 'adaptive') return 'high';
+  if (t === 'disabled') return 'low';
+  return undefined;
+}
+
 export const claudeAgent: AgentAdapter = {
   parseRequest(_path, body): CommonRequest {
     const tools = Array.isArray(body.tools)
@@ -64,6 +75,7 @@ export const claudeAgent: AgentAdapter = {
       stream: !!body.stream,
       maxTokens: body.max_tokens,
       temperature: body.temperature,
+      reasoningEffort: claudeRequestEffort(body),
     };
   },
   streamHeaders: sseHeaders,

@@ -43,16 +43,13 @@ export function getProviderChoices(provider: string): Array<{ id: string; name?:
   }
 }
 
-/** Virtual model ids to inject into a harness picker. Prefer the named account, then personal.codex. */
+/** Virtual model ids to inject into a harness picker. Union of every stored account; named account first. */
 export function virtualModelIdsForLaunch(accountName?: string): string[] {
   const all = buildVirtualModels();
-  if (accountName) {
-    const mine = all.filter((m) => m.accountName === accountName).map((m) => m.id);
-    if (mine.length) return mine;
-  }
-  const preferred = all.filter((m) => m.accountName === 'personal.codex').map((m) => m.id);
-  if (preferred.length) return preferred;
-  return all.map((m) => m.id);
+  if (!accountName) return all.map((m) => m.id);
+  const mine = all.filter((m) => m.accountName === accountName);
+  const rest = all.filter((m) => m.accountName !== accountName);
+  return [...mine, ...rest].map((m) => m.id);
 }
 
 export function defaultHarnessProfile(): string {
@@ -62,12 +59,13 @@ export function defaultHarnessProfile(): string {
     || '';
 }
 
-export function buildVirtualModels(): VirtualModelInfo[] {
-  const accounts = listAccounts();
+export function buildVirtualModelsFrom(
+  accounts: Array<{ name: string; provider: string }>,
+  choicesFor: (provider: string) => Array<{ id: string; name?: string }> = getProviderChoices,
+): VirtualModelInfo[] {
   const models: VirtualModelInfo[] = [];
-
   for (const acct of accounts) {
-    const choices = getProviderChoices(acct.provider);
+    const choices = choicesFor(acct.provider);
     for (const c of choices) {
       models.push({
         id: `${acct.name}--${c.id}`,
@@ -78,8 +76,11 @@ export function buildVirtualModels(): VirtualModelInfo[] {
       });
     }
   }
-
   return models;
+}
+
+export function buildVirtualModels(): VirtualModelInfo[] {
+  return buildVirtualModelsFrom(listAccounts());
 }
 
 export interface ParsedModelRoute {
@@ -90,6 +91,11 @@ export interface ParsedModelRoute {
 export function parseModelRoute(requestedModel: string, headerProfile?: string): ParsedModelRoute {
   if (!requestedModel) {
     return { accountName: headerProfile, realModel: 'default' };
+  }
+
+  // Claude Code gateway discovery wraps non-claude ids; unwrap before account--model split.
+  if (requestedModel.startsWith('claude-asx-')) {
+    requestedModel = requestedModel.slice('claude-asx-'.length);
   }
 
   // Check for composite syntax: account--model
