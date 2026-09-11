@@ -152,6 +152,24 @@ describe('fetchUpstreamWithRetry', () => {
       fetchUpstreamWithRetry(up, undefined, { fetchImpl, sleep: noSleep, retries: 0, ttfbTimeoutMs: 30 }),
     ).rejects.toThrow(/timeout|aborted/i);
   });
+
+  it('uses backend.executeRequest instead of fetch when present (h2 transports)', async () => {
+    let fetchCalls = 0;
+    let execCalls = 0;
+    const fetchImpl = (async () => { fetchCalls++; return stream(); }) as any;
+    const backendWithTransport = {
+      executeRequest: async (req: { url: string }) => {
+        execCalls++;
+        expect(req.url).toBe(up.url);
+        return stream();
+      },
+    };
+    const { res, errText } = await fetchUpstreamWithRetry(up, backendWithTransport, { fetchImpl, sleep: noSleep });
+    expect(execCalls).toBe(1);
+    expect(fetchCalls).toBe(0);
+    expect(res.ok).toBe(true);
+    expect(errText).toBeUndefined();
+  });
 });
 
 describe('createTtfbAbort / resolveTtfbTimeoutMs', () => {

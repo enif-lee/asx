@@ -242,12 +242,31 @@ export function estimateAnthropicInputTokens(rawBody: string): number {
 // stop reading early (e.g. when the downstream client disconnected).
 export async function forEachUpstreamEvent(
   body: ReadableStream<Uint8Array> | null,
-  backend: { parseStreamChunk(block: string): CommonEvent[] },
+  backend: {
+    parseStreamChunk(block: string): CommonEvent[];
+    createBinaryParser?(): { push(chunk: Uint8Array): CommonEvent[]; flush(): CommonEvent[] };
+  },
   emit: (ev: CommonEvent) => void,
   opts?: { isCancelled?: () => boolean },
 ): Promise<void> {
   if (!body) return;
   const reader = body.getReader();
+  // Binary-wire backends (Cursor): feed raw chunks to a per-stream parser.
+  const binary = backend.createBinaryParser?.();
+  if (binary) {
+    try {
+      while (true) {
+        if (opts?.isCancelled?.()) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const ev of binary.push(value)) emit(ev);
+      }
+      for (const ev of binary.flush()) emit(ev);
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return;
+  }
   const decoder = new TextDecoder();
   let buf = '';
   const drain = () => {
@@ -368,8 +387,11 @@ export function createTtfbAbort(ttfbMs: number): { signal: AbortSignal; clear: (
 }
 
 export async function fetchUpstreamWithRetry(
-  up: { url: string; headers: Record<string, string>; body: string },
-  backend?: { isRetryable?(status: number, body: string): boolean },
+  up: { url: string; headers: Record<string, string>; body: string | Uint8Array },
+  backend?: {
+    isRetryable?(status: number, body: string): boolean;
+    executeRequest?(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }): Promise<Response>;
+  },
   opts: FetchUpstreamOpts = {},
 ): Promise<{ res: Response; errText?: string }> {
   const retries = opts.retries ?? 4;
@@ -390,7 +412,10 @@ export async function fetchUpstreamWithRetry(
     const { signal, clear } = createTtfbAbort(ttfbMs);
     let res: Response;
     try {
-      res = await doFetch(up.url, { method: 'POST', headers: up.headers, body: up.body, signal });
+      // Wires fetch cannot speak (Cursor agent RPC is HTTP/2-only) plug in here.
+      res = backend?.executeRequest
+        ? await backend.executeRequest({ url: up.url, headers: up.headers, body: up.body })
+        : await doFetch(up.url, { method: 'POST', headers: up.headers, body: up.body as any, signal });
     } catch (e: any) {
       clear();
       lastText = e?.message || 'network error';

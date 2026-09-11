@@ -85,13 +85,30 @@ export interface AgentAdapter {
 // Provider acting as the BACKEND (the real upstream the proxy calls).
 export interface BackendAdapter {
   // Build the upstream HTTP call from COMMON + the profile credential (raw stored secret).
-  buildRequest(req: CommonRequest, cred: string): { url: string; headers: Record<string, string>; body: string };
+  // Binary-wire backends (Cursor Connect-RPC) return the framed bytes as body.
+  buildRequest(req: CommonRequest, cred: string): {
+    url: string;
+    headers: Record<string, string>;
+    body: string | Uint8Array;
+  };
   // Parse one upstream SSE event block into COMMON events.
   parseStreamChunk(eventBlock: string): CommonEvent[];
+  // Binary-wire backends implement this instead: per-stream stateful parsing of
+  // raw response chunks. When present the server feeds raw bytes here and never
+  // calls parseStreamChunk.
+  createBinaryParser?(): {
+    push(chunk: Uint8Array): CommonEvent[];
+    flush(): CommonEvent[];
+  };
   // Provider-specific retry decision from a non-stream response (e.g. z.ai returns a 200 whose
   // body carries {"error":{"code":"1305"}} on overload). The server already retries generic
   // transport failures (network errors, 429/5xx); this only adds per-provider body cases.
   isRetryable?(status: number, body: string): boolean;
+  // Custom transport for wires fetch cannot speak (Cursor agent RPC is HTTP/2-only).
+  // When present the server calls it instead of fetch; the returned Response must
+  // expose status/headers/body like a fetch Response (ReadableStream body). Throw
+  // on transport failure so the server's retry loop applies.
+  executeRequest?(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }): Promise<Response>;
 }
 
 export interface StreamCtx {

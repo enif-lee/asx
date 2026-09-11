@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,20 +7,39 @@ import {
   resolveChoice,
   refreshBackendChoices,
   clearRemoteModelCache,
+  cursorModelsToChoices,
   grokModelsToChoices,
+  claudeModelsToChoices,
+  codexModelsToChoices,
   detectAgentTier,
   pickTierChoice,
   rankZaiModelId,
   sortZaiChoices,
   uniquePickerChoices,
   splitEffortSuffix,
+  modelCacheFilePath,
 } from './models.js';
 
-const ENV = ['ASX_CODEX_MODELS', 'ASX_GROK_MODELS', 'ASX_ZAI_MODELS', 'ASX_MODELS_CONFIG'];
+const ENV = ['ASX_CODEX_MODELS', 'ASX_GROK_MODELS', 'ASX_ZAI_MODELS', 'ASX_CLAUDE_MODELS', 'ASX_MODELS_CONFIG', 'ASX_MODEL_CACHE'];
+let cacheDir = '';
+beforeEach(() => {
+  isolatedCache();
+});
 afterEach(() => {
   for (const k of ENV) delete process.env[k];
   clearRemoteModelCache();
+  if (cacheDir) {
+    try { fs.rmSync(cacheDir, { recursive: true, force: true }); } catch {}
+    cacheDir = '';
+  }
 });
+
+function isolatedCache(): string {
+  cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-model-cache-'));
+  const file = path.join(cacheDir, 'model-cache.json');
+  process.env.ASX_MODEL_CACHE = file;
+  return file;
+}
 
 describe('backend model choices — external config injection', () => {
   it('defaults to unique Codex base models (effort is not a picker id)', () => {
@@ -219,8 +238,152 @@ describe('refreshBackendChoices — remote Grok API', () => {
   });
 
   it('falls back to defaults when fetch fails', async () => {
+    isolatedCache();
     const fetchImpl = (async () => { throw new Error('network down'); }) as any;
     const c = await refreshBackendChoices('grok', { credential: 'tok', fetchImpl });
     expect(c.map((x) => x.id)).toEqual(['grok-build']);
+  });
+});
+
+describe('refreshBackendChoices — remote Cursor API', () => {
+  it('defaults to base cursor models (effort rides the request)', () => {
+    expect(backendChoices('cursor').map((c) => c.id)).toEqual([
+      'composer-2.5',
+      'claude-opus-4-8',
+      'claude-sonnet-4-6',
+      'gpt-5-mini',
+    ]);
+  });
+
+  it('harvests model ids from an undocumented payload and collapses variants', () => {
+    expect(
+      cursorModelsToChoices({ models: [{ model: 'composer-2.5' }, { name: 'gpt-5-mini' }, { name: 'claude-opus-5-high' }], noise: [1, true, 'xy'] }).map((c) => c.id),
+    ).toEqual(['composer-2.5', 'gpt-5-mini', 'claude-opus-5']);
+  });
+
+  it('loads models from AvailableModels and caches them', async () => {
+    const fetchImpl = jsonFetch({ available: [{ id: 'composer-9' }] });
+    const c = await refreshBackendChoices('cursor', {
+      credential: JSON.stringify({ accessToken: 'jwt' }),
+      fetchImpl,
+    });
+    expect(c.map((x) => x.id)).toEqual(['composer-9']);
+    expect(backendChoices('cursor').map((x) => x.id)).toEqual(['composer-9']);
+  });
+
+  it('falls back to defaults when fetch fails', async () => {
+    isolatedCache();
+    const fetchImpl = (async () => { throw new Error('network down'); }) as any;
+    const c = await refreshBackendChoices('cursor', {
+      credential: JSON.stringify({ accessToken: 'jwt' }),
+      fetchImpl,
+    });
+    expect(c.map((x) => x.id)).toEqual([
+      'composer-2.5',
+      'claude-opus-4-8',
+      'claude-sonnet-4-6',
+      'gpt-5-mini',
+    ]);
+  });
+});
+
+function jsonFetch(body: unknown, status = 200) {
+  return (async () =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  ) as any;
+}
+
+describe('refreshBackendChoices — Claude / Codex / Grok / ZAI cache', () => {
+  it('parses Claude models API, caches, updates on second refresh, pin skips fetch, failure keeps previous', async () => {
+    isolatedCache();
+    const first = jsonFetch({
+      data: [
+        { id: 'claude-opus-4-8', display_name: 'Opus' },
+        { id: 'claude-sonnet-4-6', display_name: 'Sonnet' },
+      ],
+    });
+    const parsed = claudeModelsToChoices({
+      data: [{ id: 'claude-opus-4-8' }, { id: 'claude-sonnet-4-6' }],
+    });
+    expect(parsed.map((c) => c.id)).toEqual(['claude-opus-4-8', 'claude-sonnet-4-6']);
+
+    const c1 = await refreshBackendChoices('claude', {
+      credential: JSON.stringify({ claudeAiOauth: { accessToken: 'atok' } }),
+      fetchImpl: first,
+    });
+    expect(c1.map((x) => x.id)).toEqual(['claude-opus-4-8', 'claude-sonnet-4-6']);
+    expect(backendChoices('claude').map((x) => x.id)).toEqual(['claude-opus-4-8', 'claude-sonnet-4-6']);
+    expect(fs.existsSync(modelCacheFilePath())).toBe(true);
+
+    clearRemoteModelCache();
+    expect(backendChoices('claude').map((x) => x.id)).toEqual(['claude-opus-4-8', 'claude-sonnet-4-6']);
+
+    const second = jsonFetch({ data: [{ id: 'claude-haiku-4-5' }] });
+    const c2 = await refreshBackendChoices('claude', {
+      credential: JSON.stringify({ claudeAiOauth: { accessToken: 'atok' } }),
+      fetchImpl: second,
+    });
+    expect(c2.map((x) => x.id)).toEqual(['claude-haiku-4-5']);
+    expect(backendChoices('claude').map((x) => x.id)).toEqual(['claude-haiku-4-5']);
+
+    let calls = 0;
+    process.env.ASX_CLAUDE_MODELS = 'pinned-claude';
+    const pinned = await refreshBackendChoices('claude', {
+      credential: 'atok',
+      fetchImpl: (async () => { calls++; return new Response('nope', { status: 500 }); }) as any,
+    });
+    expect(pinned.map((x) => x.id)).toEqual(['pinned-claude']);
+    expect(calls).toBe(0);
+    delete process.env.ASX_CLAUDE_MODELS;
+    clearRemoteModelCache();
+
+    const kept = await refreshBackendChoices('claude', {
+      credential: JSON.stringify({ claudeAiOauth: { accessToken: 'atok' } }),
+      fetchImpl: (async () => { throw new Error('network down'); }) as any,
+    });
+    expect(kept.map((x) => x.id)).toEqual(['claude-haiku-4-5']);
+  });
+
+  it('parses Codex models API and glm alias of zai, keeps previous cache on non-OK', async () => {
+    isolatedCache();
+    expect(codexModelsToChoices({
+      models: { 'gpt-5.6-sol': { display_name: 'Sol' }, 'gpt-5.5': {} },
+    }).map((c) => c.id)).toEqual(['gpt-5.6-sol', 'gpt-5.5']);
+
+    const c1 = await refreshBackendChoices('codex', {
+      credential: JSON.stringify({ tokens: { access_token: 'ctok', account_id: 'acct' } }),
+      fetchImpl: jsonFetch({ data: [{ id: 'gpt-5.6-sol' }, { id: 'gpt-5.6-terra' }] }),
+    });
+    expect(c1.map((x) => x.id)).toEqual(['gpt-5.6-sol', 'gpt-5.6-terra']);
+    expect(backendChoices('codex').map((x) => x.id)).toEqual(['gpt-5.6-sol', 'gpt-5.6-terra']);
+
+    const c2 = await refreshBackendChoices('codex', {
+      credential: JSON.stringify({ tokens: { access_token: 'ctok' } }),
+      fetchImpl: jsonFetch({ data: [{ id: 'gpt-5.6-luna' }] }),
+    });
+    expect(c2.map((x) => x.id)).toEqual(['gpt-5.6-luna']);
+
+    const failed = await refreshBackendChoices('codex', {
+      credential: JSON.stringify({ tokens: { access_token: 'ctok' } }),
+      fetchImpl: jsonFetch({ error: 'nope' }, 503),
+    });
+    expect(failed.map((x) => x.id)).toEqual(['gpt-5.6-luna']);
+
+    process.env.ASX_CODEX_MODELS = 'pinned-codex';
+    let calls = 0;
+    const pin = await refreshBackendChoices('codex', {
+      credential: 'ctok',
+      fetchImpl: (async () => { calls++; return new Response('nope', { status: 500 }); }) as any,
+    });
+    expect(pin.map((x) => x.id)).toEqual(['pinned-codex']);
+    expect(calls).toBe(0);
+    delete process.env.ASX_CODEX_MODELS;
+
+    const glm = await refreshBackendChoices('glm', {
+      credential: 'sk-glm',
+      fetchImpl: jsonFetch({ data: [{ id: 'glm-5.2' }, { id: 'glm-4.5-air' }] }),
+    });
+    expect(glm.map((x) => x.id)[0]).toBe('glm-5.2');
+    expect(backendChoices('zai').map((x) => x.id)[0]).toBe('glm-5.2');
   });
 });
