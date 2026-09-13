@@ -44,4 +44,20 @@ describe('in-container vault credential files', () => {
     const roundTrip = await readVaultCredential('alice', 'codex');
     expect(roundTrip).toBe(payload);
   });
+
+  it('stores cursor CLI auth under ~/.config/cursor/auth.json in the vault', () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+    expect(getProviderCredPath('bob', 'cursor')).toBe(path.join(tmp, 'bob', '.config', 'cursor', 'auth.json'));
+  });
+
+  it('stores devin CLI credentials under ~/.local/share/devin/credentials.toml in the vault', () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+    expect(getProviderCredPath('bob', 'devin')).toBe(path.join(tmp, 'bob', '.local', 'share', 'devin', 'credentials.toml'));
+  });
 });

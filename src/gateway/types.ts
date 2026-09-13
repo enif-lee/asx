@@ -29,8 +29,8 @@ export interface AccountUsageStats {
   completionTokens: number;
   totalTokens: number;
   lastUsedAt: string;
-  /** Real provider quota. Request/token counters are never a limit. */
-  quota?: QuotaWindow;
+  /** Real provider quota windows (one bar each). Request/token counters are never a limit. */
+  quotas?: QuotaWindow[];
 }
 
 export interface VirtualModelInfo {

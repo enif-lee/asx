@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import chalk from 'chalk';
+import Table from 'cli-table3';
 import { spawn, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,10 +26,12 @@ import {
   stopVault,
   execInVault,
   ensureVaultUser,
+  vaultUsernameForAccount,
   listVaultUsers,
   deleteVaultUser,
   readVaultCredential,
   writeVaultCredential,
+  vaultHasBinary,
 } from './docker/index.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
@@ -41,6 +44,7 @@ function getProviderShortName(provider: string): string {
   if (p === 'cursor') return 'cursor';
   if (p === 'zai') return 'zai';
   if (p === 'pi') return 'pi';
+  if (p === 'devin') return 'devin';
   // fallback
   return p.replace(/-code$/, '').split('-')[0];
 }
@@ -62,6 +66,8 @@ const AGENT_SPEC: Record<string, AgentSpec> = {
   // Pi (https://pi.dev): config under PI_CODING_AGENT_DIR (default ~/.pi/agent).
   // Cross-provider auth is via models.json apiKey + empty auth.json stub (proxy holds real backend cred).
   pi: { bin: 'pi', homeEnv: 'PI_CODING_AGENT_DIR', file: 'auth.json', bypass: [], stub: () => '{}' },
+  // Devin honors XDG_DATA_HOME; credentials land in <dir>/devin/credentials.toml.
+  devin: { bin: 'devin', homeEnv: 'XDG_DATA_HOME', file: 'devin/credentials.toml', bypass: [], stub: null },
   agy: { bin: 'agy', homeEnv: 'HOME', file: 'oauth_creds.json', bypass: ['--dangerously-skip-permissions'], stub: () => '{}' },
   gemini: { bin: 'agy', homeEnv: 'HOME', file: 'oauth_creds.json', bypass: ['--dangerously-skip-permissions'], stub: () => '{}' },
 };
@@ -150,6 +156,61 @@ function resolveProviderName(a?: string, b?: string): { provider?: string; name?
 function normalizeProviderSync(p: string): string | undefined { return provIndex.normalizeProvider(p); }
 function isKnownProviderSync(p: string): boolean { return provIndex.isKnownProvider(p); }
 
+export interface VaultLoginCmd {
+  cmd: string[];
+  hint?: string;
+  env?: Record<string, string>;
+}
+
+/** docker exec argv for an interactive provider login inside the vault container. */
+export function vaultLoginCommand(provider: string): VaultLoginCmd {
+  const p = provider.toLowerCase();
+  if (p === 'claude' || p === 'claude-code') return { cmd: ['claude', 'auth', 'login'] };
+  if (p === 'codex') return { cmd: ['codex', 'login'] };
+  if (p === 'grok') return { cmd: ['grok', 'login'] };
+  if (p === 'cursor') {
+    return {
+      cmd: ['cursor-agent', 'login'],
+      hint: 'Open the printed login URL in your host browser (NO_OPEN_BROWSER=1).',
+      env: {
+        AGENT_CLI_CREDENTIAL_STORE: 'file',
+        NO_OPEN_BROWSER: '1',
+        PATH: '/usr/local/bin:/usr/bin:/bin',
+      },
+    };
+  }
+  if (p === 'devin') return { cmd: ['devin', 'auth', 'login'] };
+  // No non-interactive login subcommand: drive the TUI and capture the file after exit.
+  if (p === 'pi') return { cmd: ['pi'], hint: 'Complete /login inside pi, then exit — the credential will be captured.' };
+  if (p === 'agy' || p === 'gemini') return { cmd: ['agy'], hint: 'Complete the sign-in inside agy, then quit — the credential will be captured.' };
+  return { cmd: [p, 'login'] };
+}
+
+export type LoginRoute =
+  | { target: 'vault'; username?: string; note?: string }
+  | { target: 'host'; note?: string }
+  | { error: string };
+
+/**
+ * Login routing: vault-container stdio proxy by default; host-native only via
+ * --host or for paste/key flows without a CLI to proxy (zai keys,
+ * long-lived token minting).
+ */
+export function resolveLoginRoute(
+  provider: string,
+  opts: { vault?: boolean | string; host?: boolean; longLived?: boolean },
+): LoginRoute {
+  const p = provider.toLowerCase();
+  if (opts.host && opts.vault) return { error: 'Options --host and --vault conflict; pick one.' };
+  if (opts.host) return { target: 'host' };
+  if (p === 'zai') return { target: 'host', note: 'API-key login always runs on the host.' };
+  if (opts.longLived) return { target: 'host', note: 'Long-lived token flow runs on the host.' };
+  return {
+    target: 'vault',
+    username: typeof opts.vault === 'string' && opts.vault.length > 0 ? opts.vault : undefined,
+  };
+}
+
 export function createAsxProgram(): Command {
 const program = new Command();
 
@@ -192,16 +253,17 @@ program
       provs = listKnownProviders();
     }
 
+    // Collect rows across providers; empty providers are skipped entirely.
+    type Row = { p: string; name: string; email: string; active: boolean; live: boolean; usage: string };
+    const rows: Row[] = [];
+    const debugCreds: Array<{ p: string; name: string; cred: string }> = [];
+
     for (const p of provs) {
       const accts = singleName
         ? listAccounts(p).filter(a => a.name === singleName)
         : listAccounts(p);
+      if (accts.length === 0) continue; // skip providers with no accounts
       const active = getActive(p);
-      console.log(chalk.bold(`${p}:`));
-      if (accts.length === 0) {
-        if (provider && !singleName) console.log('  (none)');
-        continue;
-      }
       const adapter = getAdapter(p);
 
       // Detect which (if any) of our stored accounts matches the *actual* credential
@@ -220,48 +282,114 @@ program
       }
 
       for (const a of accts) {
-        const star = a.name === active ? chalk.green(' *') : '  ';
-        const emailPart = a.email ? chalk.gray(` <${a.email}>`) : '';
         const labelPart = a.label && a.label !== a.name ? ` (${a.label})` : '';
-
-        let systemMark = '';
-        let currentInSystem = false;
+        let live = false;
         if (liveCredential && getSecretFn) {
           try {
             const stored = await getSecretFn(p, a.name);
-            if (stored === liveCredential) {
-              currentInSystem = true;
-              systemMark = chalk.cyan(' (current in system)');
-            }
+            if (stored === liveCredential) live = true;
           } catch {}
         }
-
-        console.log(`${star} ${a.name}${emailPart}${labelPart}${systemMark}`);
 
         if (opts.debug) {
           try {
             const { getSecret } = await import('./storage/secure-store.js');
             const cred = await getSecret(p, a.name);
-            if (cred) {
-              console.log(`    credential: ${cred}`);
-            } else {
-              console.log(`    credential: (none)`);
-            }
+            debugCreds.push({ p, name: a.name, cred: cred || '(none)' });
           } catch (e: any) {
-            console.log(`    credential: error - ${e.message || e}`);
+            debugCreds.push({ p, name: a.name, cred: `error - ${e.message || e}` });
           }
         }
 
+        let usage = '';
         if (opts.usage) {
           try {
             await ensureFresh(p, a.name, false); // auto-refresh expired token before reading usage
-            const usage = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
-            const lines = String(usage).trim().split('\n');
-            for (const line of lines) {
-              if (line) console.log(`    ${line}`);
-            }
-          } catch {}
+            const raw = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
+            // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
+            usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+          } catch {
+            usage = '';
+          }
         }
+
+        rows.push({
+          p,
+          name: `${a.name}${labelPart}`,
+          email: a.email || '',
+          active: a.name === active,
+          live,
+          usage,
+        });
+      }
+    }
+
+    if (rows.length === 0) {
+      if (singleName) console.log(chalk.gray(`No account '${singleName}'.`));
+      else if (provider) console.log(chalk.gray(`No accounts for '${provider}'.`));
+      else console.log(chalk.gray('No accounts found.'));
+      return;
+    }
+
+    // Align every quota bar at the same x across the whole table: labels differ
+    // in width (`5h:` vs `total:` vs `7d/build:`), so pad each bar line's prefix
+    // to the widest one. Non-bar lines (plan=, on-demand=, …) untouched.
+    if (opts.usage) {
+      const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
+      const barColOf = (line: string): number | null => {
+        if (!line.includes('[') || (!line.includes('█') && !line.includes('░') && !line.includes('▒'))) return null;
+        return stripAnsi(line.slice(0, line.indexOf('['))).length;
+      };
+      let maxBarCol = 0;
+      for (const r of rows) {
+        for (const line of r.usage.split('\n')) {
+          const c = barColOf(line);
+          if (c != null && c > maxBarCol) maxBarCol = c;
+        }
+      }
+      if (maxBarCol > 0) {
+        for (const r of rows) {
+          r.usage = r.usage.split('\n').map((line) => {
+            const c = barColOf(line);
+            if (c == null || c >= maxBarCol) return line;
+            const idx = line.indexOf('[');
+            return line.slice(0, idx) + ' '.repeat(maxBarCol - c) + line.slice(idx);
+          }).join('\n');
+        }
+      }
+    }
+
+    const head = ['Provider', 'Account', 'Email', 'Active', 'System'];
+    if (opts.usage) head.push('Usage');
+    const table = new Table({
+      head: head.map(h => chalk.cyan(h)),
+      // compact:false draws a separator between every row (compact:true hides them).
+      style: { head: [], border: ['gray'], compact: false, 'padding-left': 1, 'padding-right': 1 },
+      wordWrap: true,
+    });
+    for (const r of rows) {
+      const cells: string[] = [
+        r.p,
+        r.active ? chalk.green(r.name) : r.name,
+        r.email || chalk.gray('—'),
+        r.active ? chalk.green('*') : '',
+        r.live ? chalk.cyan('●') : '',
+      ];
+      if (opts.usage) cells.push(r.usage || chalk.gray('—'));
+      table.push(cells);
+    }
+    console.log(table.toString());
+
+    // Bar language legend, shown when a window-aware provider reports usage
+    // (only those shade elapsed window time brighter than the future).
+    const PACE_PROVIDERS = new Set(['codex', 'claude', 'cursor', 'grok', 'devin']);
+    if (opts.usage && rows.some((r) => r.usage && PACE_PROVIDERS.has(r.p))) {
+      console.log(chalk.gray('  ▒ = elapsed window time (usage past ▒ means over pace)'));
+    }
+
+    if (opts.debug) {
+      for (const d of debugCreds) {
+        console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.cred}`));
       }
     }
   });
@@ -505,39 +633,38 @@ async function runVaultLoginFlow(
 ): Promise<string | null> {
   const dockerOk = await isDockerAvailable();
   if (!dockerOk) {
-    console.error(chalk.red('Docker daemon is not reachable. Please start Docker first.'));
+    console.error(chalk.red('Docker daemon is not reachable. Start Docker, or use --host for a native host login.'));
     return null;
   }
 
   await ensureVaultRunning();
 
+  const { cmd: loginCmd, hint, env } = vaultLoginCommand(provider);
+  // Fail fast before creating users when the auth CLI is missing in the image.
+  if (!(await vaultHasBinary(loginCmd[0]))) {
+    console.error(chalk.red(`[asx vault] '${loginCmd[0]}' is not installed in the vault image. Rebuild it (asx start), or use --host for a native host login.`));
+    return null;
+  }
+
   const targetName = name || deriveAccountName(undefined, provider);
   const vaultUser = typeof vaultUserSpecified === 'string' && vaultUserSpecified.length > 0
-    ? vaultUserSpecified
-    : targetName.split('.')[0].replace(/[^a-zA-Z0-9_-]/g, '_');
+    ? vaultUsernameForAccount(vaultUserSpecified)
+    : vaultUsernameForAccount(targetName);
 
   console.log(chalk.cyan(`[asx vault] Setting up isolated Linux user: ${vaultUser}`));
   await ensureVaultUser(vaultUser);
 
-  // Determine login command per provider inside container
-  let loginCmd: string[];
-  const p = provider.toLowerCase();
-  if (p === 'claude' || p === 'claude-code') {
-    loginCmd = ['claude', 'auth', 'login'];
-  } else if (p === 'codex') {
-    loginCmd = ['codex', 'login'];
-  } else if (p === 'agy' || p === 'gemini') {
-    loginCmd = ['agy', 'auth', 'login'];
-  } else if (p === 'grok') {
-    loginCmd = ['grok', 'auth', 'login'];
-  } else {
-    loginCmd = [p, 'login'];
-  }
-
   console.log(chalk.cyan(`[asx vault] Launching login shell for ${vaultUser} in container...`));
   console.log(chalk.gray(`Command: docker exec -it -u ${vaultUser} asx-vault ${loginCmd.join(' ')}`));
+  if (hint) {
+    console.log(chalk.gray(hint));
+  }
 
-  const res = await execInVault(loginCmd, { user: vaultUser, interactive: true });
+  const res = await execInVault(loginCmd, {
+    user: vaultUser,
+    interactive: true,
+    env,
+  });
   if (res.code !== 0) {
     console.log(chalk.yellow(`[asx vault] Login process exited with code ${res.code}.`));
   }
@@ -546,11 +673,12 @@ async function runVaultLoginFlow(
   const cred = await readVaultCredential(vaultUser, provider);
   if (!cred) {
     console.log(chalk.yellow(`[asx vault] No credential file detected yet for ${provider} under ${vaultUser}. You can complete login later via: asx vault shell ${vaultUser}`));
-  } else {
-    console.log(chalk.green(`[asx vault] Successfully captured ${provider} credential for ${vaultUser}!`));
-    const { setSecret } = await import('./storage/secure-store.js');
-    await setSecret(provider, targetName, cred);
+    return null;
   }
+
+  console.log(chalk.green(`[asx vault] Successfully captured ${provider} credential for ${vaultUser}!`));
+  const { setSecret } = await import('./storage/secure-store.js');
+  await setSecret(provider, targetName, cred);
 
   const { addAccount } = await import('./storage/account-store.js');
   addAccount({
@@ -569,10 +697,11 @@ async function runVaultLoginFlow(
 
 program
   .command('login [provider] [name]')
-  .description('Login and store a new account. Claude defaults to native access/refresh tokens in an isolated CLAUDE_CONFIG_DIR; use --long-lived for setup-token.\nProvider is optional when a profile name identifies it: asx login jn.claude')
-  .option('--long-lived', 'For Claude only: run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens')
-  .option('--vault [username]', 'Store credentials inside the Docker Vault container under an isolated Linux user')
-  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vault?: boolean | string } = {}) => {
+  .description('Login and store a new account inside the Docker vault (stdio-proxied); use --host for native host login.\nProvider is optional when a profile name identifies it: asx login jn.claude')
+  .option('--long-lived', 'For Claude only (host): run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens')
+  .option('--vault [username]', 'Login inside the Docker Vault container under an isolated Linux user (default unless --host)')
+  .option('--host', 'Run the native login on this host instead of the Docker vault')
+  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vault?: boolean | string; host?: boolean } = {}) => {
     const { provider, name } = resolveProviderName(a, b);
     if (!provider) { console.error(chalk.red('Specify a provider or a profile name. e.g. asx login claude | asx login jn.claude')); process.exit(1); }
     let adapter: any;
@@ -584,8 +713,31 @@ program
     }
     const storedProvider = adapter.name || provider;
 
-    if (opts.vault) {
-      await runVaultLoginFlow(storedProvider, name, opts.vault);
+    if (storedProvider === 'cursor' && opts.longLived && typeof adapter.loadLongLivedToken === 'function') {
+      const targetName = name || deriveAccountName(undefined, storedProvider);
+      const token = process.env.ASX_CURSOR_ACCESS_TOKEN || await (async () => {
+        const { password } = await import('@inquirer/prompts');
+        return password({ message: 'Paste Cursor access token:' });
+      })();
+      if (!token.trim()) {
+        console.error(chalk.red('No token provided.'));
+        return;
+      }
+      await adapter.loadLongLivedToken(targetName, token);
+      console.log(chalk.green(`Loaded ${storedProvider}/${targetName} access token.`));
+      return;
+    }
+
+    const route = resolveLoginRoute(storedProvider, opts);
+    if ('error' in route) {
+      console.error(chalk.red(route.error));
+      process.exit(1);
+    }
+    if (route.note) {
+      console.log(chalk.gray(route.note));
+    }
+    if (route.target === 'vault') {
+      await runVaultLoginFlow(storedProvider, name, route.username);
       return;
     }
 

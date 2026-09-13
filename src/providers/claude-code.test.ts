@@ -122,7 +122,7 @@ describe('claude long-lived token credentials', () => {
     const usage = await claudeCodeAdapter.getUsage!('acct.claude');
 
     expect(usage).toContain('5h:');
-    expect(usage).toContain('75.0% / 25.0%');
+    expect(usage).toContain('used 25.0%');
     expect(state.execFileCalls).toBe(2);
   });
 
@@ -145,5 +145,47 @@ describe('claude long-lived token credentials', () => {
     const usage = await claudeCodeAdapter.getUsage!('acct.claude');
 
     expect(usage).toContain('rate limited (HTTP 429), retry after 83s');
+  });
+
+  it('exposes structured quotas with 5h/7d-derived window starts', async () => {
+    state.saved = {
+      provider: 'claude',
+      name: 'acct.claude',
+      value: JSON.stringify({ type: 'claude-code-oauth-token', token: 'long-token' }),
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      five_hour: { utilization: 25, resets_at: '2026-09-13T20:00:00.000Z' },
+      seven_day: { utilization: 10, resets_at: '2026-09-20T00:00:00.000Z' },
+    }), { status: 200 })));
+
+    const qs = await claudeCodeAdapter.getQuotas!('acct.claude');
+
+    expect(qs).toEqual([
+      {
+        label: '5h',
+        used: 25,
+        limit: 100,
+        resetsAt: '2026-09-13T20:00:00.000Z',
+        windowStart: new Date(Date.parse('2026-09-13T20:00:00.000Z') - 5 * 3600 * 1000).toISOString(),
+      },
+      {
+        label: '7d',
+        used: 10,
+        limit: 100,
+        resetsAt: '2026-09-20T00:00:00.000Z',
+        windowStart: new Date(Date.parse('2026-09-20T00:00:00.000Z') - 7 * 86400 * 1000).toISOString(),
+      },
+    ]);
+  });
+
+  it('returns empty quotas when usage is unauthorized', async () => {
+    state.saved = {
+      provider: 'claude',
+      name: 'acct.claude',
+      value: JSON.stringify({ type: 'claude-code-oauth-token', token: 'long-token' }),
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })));
+
+    await expect(claudeCodeAdapter.getQuotas!('acct.claude')).resolves.toEqual([]);
   });
 });

@@ -24,7 +24,11 @@ export function getProviderCredPath(username: string, provider: string): string 
     case 'grok':
       return path.join(home, '.grok', 'credentials.json');
     case 'cursor':
-      return path.join(home, '.cursor', 'auth.json');
+      // cursor-agent (Linux): $XDG_CONFIG_HOME/cursor/auth.json
+      return path.join(home, '.config', 'cursor', 'auth.json');
+    case 'devin':
+      // Devin CLI (Linux): $XDG_DATA_HOME/devin/credentials.toml
+      return path.join(home, '.local', 'share', 'devin', 'credentials.toml');
     default:
       return path.join(home, `.${norm}`, 'credentials.json');
   }
@@ -49,6 +53,9 @@ export async function readVaultCredential(username: string, provider: string): P
     if (provider.toLowerCase() === 'claude') {
       return readLocalFile(path.join(vaultHomeRoot(), username, '.claude', 'credentials.json'));
     }
+    if (provider.toLowerCase() === 'cursor') {
+      return readLocalFile(path.join(vaultHomeRoot(), username, '.cursor', 'auth.json'));
+    }
     return null;
   }
 
@@ -59,6 +66,14 @@ export async function readVaultCredential(username: string, provider: string): P
 
   if (provider.toLowerCase() === 'claude') {
     const fallbackPath = path.posix.join('/home', username, '.claude', 'credentials.json');
+    const fRes = await execInVault(['cat', fallbackPath], { user: username });
+    if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
+      return fRes.stdout.trim();
+    }
+  }
+
+  if (provider.toLowerCase() === 'cursor') {
+    const fallbackPath = path.posix.join('/home', username, '.cursor', 'auth.json');
     const fRes = await execInVault(['cat', fallbackPath], { user: username });
     if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
       return fRes.stdout.trim();

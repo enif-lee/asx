@@ -18,6 +18,12 @@ export class GatewayStatsManager {
         const raw = fs.readFileSync(this.statsFile, 'utf8');
         const data: AccountUsageStats[] = JSON.parse(raw);
         for (const item of data) {
+          // Migrate legacy single-quota files.
+          const legacy = (item as AccountUsageStats & { quota?: QuotaWindow }).quota;
+          if (legacy && !item.quotas) {
+            item.quotas = [legacy];
+            delete (item as AccountUsageStats & { quota?: QuotaWindow }).quota;
+          }
           this.stats.set(item.accountName, item);
         }
       } catch {}
@@ -62,8 +68,8 @@ export class GatewayStatsManager {
     return this.stats.get(accountName);
   }
 
-  /** Attach a real quota window. Token counters from recordUsage are not a limit. */
-  setQuota(accountName: string, provider: string, quota: QuotaWindow): void {
+  /** Attach real quota windows. Token counters from recordUsage are not a limit. */
+  setQuotas(accountName: string, provider: string, quotas: QuotaWindow[]): void {
     const current = this.stats.get(accountName) || {
       accountName,
       provider,
@@ -73,7 +79,7 @@ export class GatewayStatsManager {
       totalTokens: 0,
       lastUsedAt: new Date().toISOString(),
     };
-    current.quota = quota;
+    current.quotas = quotas;
     this.stats.set(accountName, current);
     this.save();
   }

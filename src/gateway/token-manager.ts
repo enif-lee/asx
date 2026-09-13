@@ -26,7 +26,7 @@ export class GatewayTokenManager {
     }
 
     const provider = acct.provider;
-    const vaultUser = acct.vaultUser || acct.name.split('.')[0];
+    const vaultUser = acct.profileType === 'vault' ? (acct.vaultUser || undefined) : undefined;
     const cacheKey = `account:${accountName}`;
 
     // Return cached if valid and not forcing refresh
@@ -40,14 +40,14 @@ export class GatewayTokenManager {
     return this.singleFlight.do(cacheKey, async () => {
       let rawCred: string | null = null;
 
-      // 1. Try reading from container Linux user home
-      try {
-        rawCred = await readVaultCredential(vaultUser, provider);
-      } catch (e: any) {
-        dlog(`[token-manager] failed reading vault credential for ${vaultUser}: ${e?.message}`);
+      if (vaultUser) {
+        try {
+          rawCred = await readVaultCredential(vaultUser, provider);
+        } catch (e: any) {
+          dlog(`[token-manager] failed reading vault credential for ${vaultUser}: ${e?.message}`);
+        }
       }
 
-      // 2. Fallback to host secure store if not found in vault
       if (!rawCred) {
         rawCred = await getSecret(provider, accountName);
       }
@@ -70,7 +70,7 @@ export class GatewayTokenManager {
               if (updated) {
                 token = updated;
                 // Sync back to container vault user home
-                await writeVaultCredential(vaultUser, provider, updated).catch(() => {});
+                if (vaultUser) await writeVaultCredential(vaultUser, provider, updated).catch(() => {});
               }
             }
           }
@@ -82,7 +82,7 @@ export class GatewayTokenManager {
       const entry: CachedCredential = {
         accountName,
         provider,
-        vaultUser,
+        vaultUser: vaultUser || '',
         token,
         cachedAt: Date.now(),
       };
@@ -97,7 +97,7 @@ export class GatewayTokenManager {
     const result = [];
 
     for (const a of accounts) {
-      const vaultUser = a.vaultUser || a.name.split('.')[0];
+      const vaultUser = a.profileType === 'vault' ? (a.vaultUser || '') : '';
       const hasToken = !!(await this.getCredential(a.name).catch(() => null));
       result.push({
         accountName: a.name,

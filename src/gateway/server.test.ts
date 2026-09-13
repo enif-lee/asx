@@ -33,7 +33,8 @@ describe('Central Gateway Server', () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html.toLowerCase()).toContain('asx gateway');
-    expect(html).toContain('Accounts &amp; Vault');
+    expect(html).toContain('Accounts');
+    expect(html).not.toContain('tab-btn-usage');
     expect(html).toContain('usage-bar-track');
   });
 

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { setSecret, getSecret } from '../storage/secure-store.js';
 import { addAccount, setActive, getAccount } from '../storage/account-store.js';
-import { renderBar } from '../utils/bar.js';
+import { renderUsageBar, formatReset, elapsedFromRange } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 import { ensureDirFor, getGrokAuthPath, getGrokVersion } from '../utils/platform.js';
 import type { ProviderAdapter } from './base.js';
@@ -134,6 +134,130 @@ function parsePercent(value: any): number | null {
   return n <= 1 && !String(value).trim().endsWith('%') ? n * 100 : n;
 }
 
+/** Parse an xAI amount which may be a number, a numeric string, or `{ val }`. */
+export function grokNumVal(v: any): number | null {
+  if (v == null) return null;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const n = Number.parseFloat(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof v === 'object' && 'val' in v) return grokNumVal((v as any).val);
+  return null;
+}
+
+function grokCliHeaders(token: string): Record<string, string> {
+  const version = getGrokVersion();
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+    'X-XAI-Token-Auth': 'xai-grok-cli',
+    'x-grok-client-version': version,
+    'x-grok-client-surface': 'grok-build',
+    'User-Agent': `grok-shell/${version} (macos; aarch64)`,
+  };
+}
+
+export interface GrokBillingSnapshot {
+  weeklyPct: number | null;
+  weeklyEnd?: string;
+  weeklyStart?: string;
+  products: Array<{ name: string; pct: number }>;
+  monthlyUsedCents: number | null;
+  monthlyLimitCents: number | null;
+  monthlyEnd?: string;
+  monthlyStart?: string;
+  prepaidCents: number | null;
+  onDemandUsedCents: number | null;
+  onDemandCapCents: number | null;
+  isUnified: boolean;
+}
+
+/** Pure mapper for cli-chat-proxy `/v1/billing` + `?format=credits` bodies. */
+export function parseGrokBilling(defaultBody: any, creditsBody?: any): GrokBillingSnapshot {
+  const def = defaultBody?.config || defaultBody || {};
+  const cred = creditsBody?.config || {};
+  const get = (o: any, ...keys: string[]) => {
+    for (const k of keys) if (o?.[k] !== undefined) return o[k];
+    return undefined;
+  };
+
+  const weeklyPct = grokNumVal(get(cred, 'creditUsagePercent', 'credit_usage_percent'));
+  const period = get(cred, 'currentPeriod', 'current_period') || {};
+  const weeklyEnd = period?.end || get(cred, 'billingPeriodEnd', 'billing_period_end') || undefined;
+  const weeklyStart = period?.start || get(cred, 'billingPeriodStart', 'billing_period_start') || undefined;
+
+  const products: Array<{ name: string; pct: number }> = [];
+  const list = get(cred, 'productUsage', 'product_usage');
+  if (Array.isArray(list)) {
+    for (const p of list) {
+      const pct = grokNumVal(p?.usagePercent ?? p?.usage_percent);
+      const name = typeof p?.product === 'string' && p.product ? p.product : 'product';
+      if (pct != null) products.push({ name, pct: Math.max(0, Math.min(100, pct)) });
+    }
+  }
+
+  const monthlyLimitCents = grokNumVal(get(def, 'monthlyLimit', 'monthly_limit'));
+  const monthlyUsedCents = grokNumVal(get(def, 'used'));
+  const monthlyEnd = get(def, 'billingPeriodEnd', 'billing_period_end') || undefined;
+  const monthlyStart = get(def, 'billingPeriodStart', 'billing_period_start') || undefined;
+  const prepaidCents = grokNumVal(get(cred, 'prepaidBalance', 'prepaid_balance'));
+  const onDemandCapCents = grokNumVal(get(cred, 'onDemandCap', 'on_demand_cap') ?? get(def, 'onDemandCap', 'on_demand_cap'));
+  const onDemandUsedCents = grokNumVal(get(cred, 'onDemandUsed', 'on_demand_used') ?? get(def, 'onDemandUsed', 'on_demand_used'));
+  const isUnified = get(cred, 'isUnifiedBillingUser', 'is_unified_billing_user') === true;
+
+  return {
+    weeklyPct: weeklyPct != null ? Math.max(0, Math.min(100, weeklyPct)) : null,
+    weeklyEnd: typeof weeklyEnd === 'string' ? weeklyEnd : undefined,
+    weeklyStart: typeof weeklyStart === 'string' ? weeklyStart : undefined,
+    products,
+    monthlyUsedCents, monthlyLimitCents,
+    monthlyEnd: typeof monthlyEnd === 'string' ? monthlyEnd : undefined,
+    monthlyStart: typeof monthlyStart === 'string' ? monthlyStart : undefined,
+    prepaidCents, onDemandUsedCents, onDemandCapCents,
+    isUnified,
+  };
+}
+
+function shortGrokProduct(name: string): string {
+  if (name === 'GrokBuild') return 'build';
+  if (name === 'Api' || name === 'API') return 'api';
+  if (name === 'GrokChat') return 'chat';
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+/** Render a billing snapshot in asx's `used X%` bar style (weekly first). */
+export function formatGrokBilling(snap: GrokBillingSnapshot, tierSuffix = '', nowMs = Date.now()): string {
+  const lines: string[] = [];
+  const weeklyElapsed = elapsedFromRange(nowMs, snap.weeklyStart, snap.weeklyEnd);
+  if (snap.weeklyPct != null) {
+    const used = snap.weeklyPct;
+    const r = snap.weeklyEnd ? formatReset(snap.weeklyEnd) : '';
+    lines.push(`7d: ${renderUsageBar(used, weeklyElapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}${tierSuffix}`);
+    for (const p of snap.products) {
+      lines.push(`7d/${shortGrokProduct(p.name)}: ${renderUsageBar(p.pct, weeklyElapsed)} used ${p.pct.toFixed(1)}%`);
+    }
+  }
+  if (snap.monthlyLimitCents != null && snap.monthlyLimitCents > 0 && snap.monthlyUsedCents != null) {
+    const used = snap.monthlyUsedCents;
+    const limit = snap.monthlyLimitCents;
+    const usedPct = Math.min(100, (used / limit) * 100);
+    const monthlyElapsed = elapsedFromRange(nowMs, snap.monthlyStart, snap.monthlyEnd);
+    const r = snap.monthlyEnd ? formatReset(snap.monthlyEnd) : '';
+    const dollars = `($${(used / 100).toFixed(2)}/$${(limit / 100).toFixed(2)})`;
+    const prefix = lines.length === 0 && tierSuffix ? tierSuffix : '';
+    lines.push(`monthly: ${renderUsageBar(usedPct, monthlyElapsed)} used ${usedPct.toFixed(1)}% ${dollars}${r ? ` - ${r}` : ''}${prefix}`);
+  }
+  if (snap.prepaidCents != null && snap.prepaidCents > 0) {
+    lines.push(`balance=$${(snap.prepaidCents / 100).toFixed(2)}`);
+  }
+  if (snap.onDemandCapCents != null && snap.onDemandCapCents > 0) {
+    const used = snap.onDemandUsedCents || 0;
+    lines.push(`on-demand=$${(used / 100).toFixed(2)}/$${(snap.onDemandCapCents / 100).toFixed(2)}`);
+  }
+  return lines.join('\n');
+}
+
 async function testZaiKey(key: string): Promise<void> {
   const res = await fetch(`${ZAI_BASE_URL}/models`, {
     headers: {
@@ -144,6 +268,77 @@ async function testZaiKey(key: string): Promise<void> {
     const detail = (await res.text().catch(() => '')).slice(0, 240);
     throw new Error(`ZAI endpoint test failed (${res.status} ${res.statusText}${detail ? `: ${detail}` : ''})`);
   }
+}
+
+async function resolveKeyAdapterSecret(provider: string, accountName?: string): Promise<string | null> {
+  const key: string | null = await getSecret(provider, accountName || '');
+  if (key || provider !== 'grok') return key;
+  const env = process.env.XAI_API_KEY || process.env['XAI_API_KEY'];
+  if (env) return env;
+  // Fallback for Grok accounts loaded from ~/.grok/auth.json (no XAI env)
+  return getGrokAuth()?.key || null;
+}
+
+interface GrokBillingFetch {
+  defBody: any;
+  credBody: any;
+  rejectedStatus: number | null;
+  unreachable: boolean;
+}
+
+async function fetchGrokBillingBodies(key: string): Promise<GrokBillingFetch> {
+  const headers = grokCliHeaders(key);
+  const [defSettled, credSettled] = await Promise.allSettled([
+    fetch('https://cli-chat-proxy.grok.com/v1/billing', { headers }),
+    fetch('https://cli-chat-proxy.grok.com/v1/billing?format=credits', { headers }),
+  ]);
+  const defRes = defSettled.status === 'fulfilled' ? defSettled.value : null;
+  const credRes = credSettled.status === 'fulfilled' ? credSettled.value : null;
+  let defBody: any = null;
+  let credBody: any = null;
+  try { defBody = defRes && defRes.ok ? await defRes.json() : null; } catch {}
+  try { credBody = credRes && credRes.ok ? await credRes.json() : null; } catch {}
+  const rejectedStatus = defRes && (defRes.status === 401 || defRes.status === 403) ? defRes.status : null;
+  return {
+    defBody,
+    credBody,
+    rejectedStatus,
+    unreachable: !defRes && !credRes,
+  };
+}
+
+async function fetchGrokQuotas(accountName: string): Promise<Array<{
+  label?: string;
+  used: number;
+  limit: number;
+  resetsAt?: string;
+  windowStart?: string;
+}>> {
+  let key = await resolveKeyAdapterSecret('grok', accountName);
+  if (!key) return [];
+  key = grokBearer(key);
+  if (!key.startsWith('ey')) return []; // API keys have no window quota
+  let fetched: GrokBillingFetch;
+  try {
+    fetched = await fetchGrokBillingBodies(key);
+  } catch {
+    return [];
+  }
+  if (!fetched.defBody && !fetched.credBody) return [];
+  const snap = parseGrokBilling(fetched.defBody, fetched.credBody);
+  // Mirror text order: weekly, product breakdown, monthly allowance.
+  const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
+  if (snap.weeklyPct != null) {
+    out.push({ label: '7d', used: snap.weeklyPct, limit: 100, resetsAt: snap.weeklyEnd, windowStart: snap.weeklyStart });
+    for (const p of snap.products) {
+      out.push({ label: `7d/${shortGrokProduct(p.name)}`, used: p.pct, limit: 100, resetsAt: snap.weeklyEnd, windowStart: snap.weeklyStart });
+    }
+  }
+  if (snap.monthlyLimitCents != null && snap.monthlyLimitCents > 0 && snap.monthlyUsedCents != null) {
+    const usedPct = Math.min(100, (snap.monthlyUsedCents / snap.monthlyLimitCents) * 100);
+    out.push({ label: 'monthly', used: usedPct, limit: 100, resetsAt: snap.monthlyEnd, windowStart: snap.monthlyStart });
+  }
+  return out;
 }
 
 export function createKeyAdapter(provider: string): ProviderAdapter {
@@ -198,135 +393,100 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       setActive(provider, accountName);
     },
     async getUsage(accountName?: string) {
-      const suffix = accountName ? ` (${accountName})` : '';
-      let key: string | null = await getSecret(provider, accountName || '');
-      if (!key && provider === 'grok') {
-        key = process.env.XAI_API_KEY || process.env['XAI_API_KEY'] || null;
-        if (!key) {
-          // Fallback for Grok accounts loaded from ~/.grok/auth.json (no XAI env)
-          const auth = getGrokAuth();
-          key = auth?.key || null;
-        }
-      }
-      if (!key) return `API key (no live quota data)${suffix}`;
+      let key = await resolveKeyAdapterSecret(provider, accountName);
+      if (!key) return 'API key (no live quota data)';
       if (provider === 'grok') key = grokBearer(key);
 
       const isGrok = provider === 'grok';
       const base = 'https://api.x.ai/v1';
-      // match openusage style: just Bearer auth (no extra Accept)
-      const authHeaders = { Authorization: `Bearer ${key}` };
 
       try {
         if (isGrok) {
-          let lines: string[] = [];
-          let keyName = '';
-
-          const isGrokJwt = key && key.startsWith('ey');
+          const isGrokJwt = key.startsWith('ey');
+          const tokenInfo = parseGrokTokenInfo(key);
+          const shortTeam = typeof tokenInfo?.team_id === 'string' && tokenInfo.team_id
+            ? ` team=${tokenInfo.team_id.slice(0, 8)}`
+            : '';
+          const tierInfo = tokenInfo ? ` tier=${tokenInfo.tier ?? '?'}${shortTeam}` : '';
 
           if (isGrokJwt) {
-            // For Grok CLI / subscription accounts (token from ~/.grok/auth.json)
-            // Use the CLI billing endpoint for subscription quota (like usagebar, codexbar etc.)
-            try {
-              const billingRes = await fetch('https://cli-chat-proxy.grok.com/v1/billing', { headers: authHeaders });
-              if (billingRes.ok) {
-                const binfo: any = await billingRes.json();
-                const config = binfo.config || {};
-                const monthlyLimit = config.monthlyLimit?.val ?? config.monthly_limit?.val;
-                const used = config.used?.val ?? config.used?.val;
-                if (monthlyLimit != null && used != null) {
-                  const rem = Math.max(0, monthlyLimit - used);
-                  const usedPct = Math.min(100, (used / monthlyLimit) * 100);
-                  const remPct = Math.max(0, 100 - usedPct);
-                  lines.push(`credits: ${renderBar(remPct)} ${remPct.toFixed(1)}% / ${usedPct.toFixed(1)}% (${used}/${monthlyLimit})`);
-                }
-                if (binfo.billingPeriodEnd) {
-                  lines.push(`billingPeriodEnd=${binfo.billingPeriodEnd}`);
-                }
-              }
-            } catch {}
+            // Subscription (OIDC) accounts: cli-chat-proxy billing is the source
+            // of truth — monthly allowance at /v1/billing plus the rolling
+            // weekly pool at /v1/billing?format=credits (what `grok /usage`
+            // shows under WEEKLY). Both need the grok-cli client headers.
+            const { defBody, credBody, rejectedStatus, unreachable } = await fetchGrokBillingBodies(key);
 
-            // Also try settings for plan info
-            try {
-              const settingsRes = await fetch('https://cli-chat-proxy.grok.com/v1/settings', { headers: authHeaders });
-              if (settingsRes.ok) {
-                const sinfo: any = await settingsRes.json();
-                if (sinfo.plan || sinfo.subscription) {
-                  keyName = sinfo.plan || sinfo.subscription;
-                }
+            if (rejectedStatus) {
+              return `Grok session rejected (HTTP ${rejectedStatus})${tierInfo} — run \`grok login\` then \`asx load grok\``;
+            }
+            if (defBody || credBody) {
+              const snap = parseGrokBilling(defBody, credBody);
+              const out = formatGrokBilling(snap, tierInfo);
+              if (out) return out;
+            }
+            // Fall through to a graceful message (network or unexpected shape).
+            if (unreachable) return `Grok usage fetch error: network unreachable${tierInfo}`;
+            return `Grok subscription (no quota data returned)${tierInfo}`;
+          }
+
+          // Pure xAI API keys (xai-…): /v1/api-key carries key metadata only
+          // (name/team/status) — balances live behind the Management API which
+          // inference keys cannot call. Show metadata + rate-limit headers,
+          // plus prepaid balance when a management key is configured.
+          const lines: string[] = [];
+          let teamId: string | undefined;
+          try {
+            const keyRes = await fetch(`${base}/api-key`, { headers: { Authorization: `Bearer ${key}` } });
+            if (keyRes.status === 401 || keyRes.status === 403) {
+              return `Grok API key rejected (HTTP ${keyRes.status}) — check the key`;
+            }
+            if (keyRes.ok) {
+              const kinfo: any = await keyRes.json().catch(() => null);
+              if (kinfo) {
+                const parts: string[] = [];
+                if (kinfo.name) parts.push(`key=${kinfo.name}`);
+                if (kinfo.team_id) { parts.push(`team=${kinfo.team_id}`); teamId = kinfo.team_id; }
+                if (kinfo.api_key_disabled) parts.push('disabled');
+                else if (kinfo.api_key_blocked || kinfo.team_blocked) parts.push('blocked');
+                if (parts.length) lines.push(parts.join(' '));
               }
-            } catch {}
-          } else {
-            // credits from /api-key for pure XAI API keys
+            }
+          } catch {}
+
+          const mgmtKey = process.env.XAI_MANAGEMENT_KEY || process.env.XAI_MANAGEMENT_API_KEY;
+          const mgmtTeam = teamId || process.env.XAI_TEAM_ID;
+          if (mgmtKey && mgmtTeam) {
             try {
-              const keyRes = await fetch(`${base}/api-key`, { headers: authHeaders });
-              if (keyRes.ok) {
-                const kinfo: any = await keyRes.json();
-                const rem = kinfo.remaining_balance ?? kinfo.remainingBalance;
-                const spent = kinfo.spent_balance ?? kinfo.spentBalance;
-                const total = kinfo.total_granted ?? kinfo.totalGranted;
-                if (rem != null && total != null && total > 0) {
-                  const used = Math.max(0, total - rem);
-                  const usedPct = Math.min(100, (used / total) * 100);
-                  const remPct = Math.max(0, 100 - usedPct);
-                  lines.push(`credits: ${renderBar(remPct)} ${remPct.toFixed(1)}% / ${usedPct.toFixed(1)}% ($${rem.toFixed(2)} left)`);
-                } else if (rem != null) {
-                  lines.push(`credits_remaining=$${rem}`);
-                }
-                if (kinfo.name) {
-                  keyName = kinfo.name;
-                  lines.push(`key=${kinfo.name}`);
+              const balRes = await fetch(`https://management-api.x.ai/v1/billing/teams/${mgmtTeam}/prepaid/balance`, {
+                headers: { Authorization: `Bearer ${mgmtKey}` },
+              });
+              if (balRes.ok) {
+                const bal: any = await balRes.json().catch(() => null);
+                const totalCents = grokNumVal(bal?.total);
+                if (totalCents != null) {
+                  // Ledger is inverted: remaining credit shows as negative cents.
+                  const remaining = Math.abs(totalCents) / 100;
+                  lines.push(`balance=$${remaining.toFixed(2)}`);
                 }
               }
             } catch {}
           }
 
-          // rate limits ...
-          let rateLines: string[] = [];
           try {
-            const modelsRes = await fetch(`${base}/models`, { headers: authHeaders });
+            const modelsRes = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${key}` } });
             if (modelsRes.ok) {
               const remReq = modelsRes.headers.get('x-ratelimit-remaining-requests');
               const remTok = modelsRes.headers.get('x-ratelimit-remaining-tokens');
               if (remReq || remTok) {
-                rateLines.push(`rate remaining req=${remReq ?? '?'} tok=${remTok ?? '?'}`);
+                lines.push(`rate remaining req=${remReq ?? '?'} tok=${remTok ?? '?'}`);
               }
             }
           } catch {}
-          if (rateLines.length === 0 && isGrok) {
-            try {
-              const probeRes = await fetch(`${base}/chat/completions`, {
-                method: 'POST',
-                headers: { ...authHeaders, 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  model: 'grok-4.20-non-reasoning',
-                  messages: [{ role: 'user', content: 'hi' }],
-                  max_tokens: 1
-                })
-              });
-              const remReq = probeRes.headers.get('x-ratelimit-remaining-requests');
-              const remTok = probeRes.headers.get('x-ratelimit-remaining-tokens');
-              if (remReq || remTok) {
-                rateLines.push(`rate remaining req=${remReq ?? '?'} tok=${remTok ?? '?'}`);
-              }
-            } catch {}
-          }
-          lines.push(...rateLines);
 
-          const prefix = keyName ? `Grok ${keyName}` : 'Grok key';
-          const tokenInfo = parseGrokTokenInfo(key);
-          let tierInfo = '';
-          if (tokenInfo) {
-            const tier = tokenInfo.tier ?? '?';
-            const team = tokenInfo.team_id ? ` team=${tokenInfo.team_id}` : '';
-            tierInfo = ` tier=${tier}${team}`;
-          }
           if (lines.length === 0) {
-            return `${prefix}${tierInfo} (rate limits via headers on calls)${suffix}`;
+            return `Grok key${tierInfo} (no live quota — set XAI_MANAGEMENT_KEY + XAI_TEAM_ID for prepaid balance)`;
           }
-          if (tierInfo) {
-            lines[0] = lines[0] + tierInfo;
-          }
-          return `${lines[0]}${suffix}\n  ${lines.slice(1).join('\n  ')}`;
+          return lines.join('\n');
         }
 
         if (provider === 'zai') {
@@ -337,25 +497,28 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
               'Content-Type': 'application/json',
             },
           });
-          if (!res.ok) return `ZAI usage fetch failed: ${res.status}${suffix}`;
+          if (!res.ok) return `ZAI usage fetch failed: ${res.status}`;
 
           const payload: any = await res.json();
           const limits = payload?.data?.limits || payload?.limits || [];
           const tokenLimit = Array.isArray(limits) ? limits.find((x: any) => x?.type === 'TOKENS_LIMIT') : null;
           const usedPct = parsePercent(tokenLimit?.percentage);
-          if (usedPct == null) return `ZAI usage (no token quota returned)${suffix}`;
+          if (usedPct == null) return 'ZAI usage (no token quota returned)';
 
           const used = Math.max(0, Math.min(100, usedPct));
-          const rem = Math.max(0, 100 - used);
-          return `5h: ${renderBar(rem)} ${rem.toFixed(1)}% / ${used.toFixed(1)}%${suffix}`;
+          return `5h: ${renderUsageBar(used)} used ${used.toFixed(1)}%`;
         }
 
         // generic key provider - minimal info
-        return `API key stored${suffix}`;
+        return 'API key stored';
       } catch (e: any) {
-        return `API key fetch error: ${e.message || e}${suffix}`;
+        return `API key fetch error: ${e.message || e}`;
       }
     },
+
+    // Only grok defines getQuotas (window billing); zai etc. have no window
+    // quota, so the gateway falls back to parsing their getUsage text.
+    ...(provider === 'grok' ? { getQuotas: fetchGrokQuotas } : {}),
 
     async getCurrentEmail() {
       if (provider === 'grok') {

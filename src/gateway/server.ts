@@ -15,6 +15,8 @@ import { buildVirtualModels, parseModelRoute } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
+import { defaultUsageQuotaCache } from './quota-cache.js';
+import { getAdapter } from '../providers/index.js';
 import { generateDashboardHtml } from './dashboard-html.js';
 export { generateDashboardHtml };
 
@@ -110,6 +112,37 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     if (req.method === 'GET' && urlPath === '/api/usage') {
       const accounts = await defaultTokenManager.listAllAccounts();
+      const force = (req.url || '').includes('refresh=1');
+      await Promise.all(accounts.map(async (a) => {
+        // Structured quotas when the adapter offers them (real windowStarts
+        // for pace shading); otherwise parse getUsage text as before.
+        let quotas: import('./types.js').QuotaWindow[] = [];
+        try {
+          const adapter = getAdapter(a.provider);
+          if (adapter.getQuotas) {
+            quotas = await defaultUsageQuotaCache.quotaForStructured(
+              { accountName: a.accountName, provider: a.provider },
+              (acc) => adapter.getQuotas!(acc.accountName),
+              force,
+            );
+          } else {
+            quotas = await defaultUsageQuotaCache.quotaFor(
+              { accountName: a.accountName, provider: a.provider },
+              async (acc) => {
+                try {
+                  return (await adapter.getUsage?.(acc.accountName)) || '';
+                } catch {
+                  return '';
+                }
+              },
+              force,
+            );
+          }
+        } catch {
+          quotas = [];
+        }
+        if (quotas.length) defaultStatsManager.setQuotas(a.accountName, a.provider, quotas);
+      }));
       const rows = buildUsageRows(accounts, defaultStatsManager.getAll());
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(rows));
@@ -120,6 +153,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     if (req.method === 'POST' && urlPath.startsWith('/api/refresh/')) {
       const accountName = decodeURIComponent(urlPath.replace('/api/refresh/', ''));
       try {
+        defaultUsageQuotaCache.invalidate(accountName);
         const cred = await defaultTokenManager.getCredential(accountName, true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: !!cred, accountName }));

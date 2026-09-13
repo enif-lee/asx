@@ -35,7 +35,7 @@ vi.mock('../storage/account-store.js', () => ({
   addAccount: vi.fn(),
 }));
 
-import { codexAdapter } from './codex.js';
+import { codexAdapter, codexWindowLabel, mapCodexQuotas } from './codex.js';
 
 function configDir(home: string): string {
   if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'asx');
@@ -112,6 +112,97 @@ describe('codex refresh (in-place, profile home is the SSOT)', () => {
       expect(fs.readFileSync(sharedAuth, 'utf8')).toBe(state.refreshed);
     } finally {
       fs.rmSync(sharedHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('codex window labels (from limit_window_seconds)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('labels 18000s as 5h and 604800s as 7d', () => {
+    expect(codexWindowLabel({ limit_window_seconds: 18000 }, 'x')).toBe('5h');
+    expect(codexWindowLabel({ limit_window_seconds: 604800 }, 'x')).toBe('7d');
+    expect(codexWindowLabel({}, 'fallback')).toBe('fallback');
+    expect(codexWindowLabel({ limit_window_seconds: 86400 }, 'x')).toBe('1d');
+  });
+
+  it('renders Pro shape (weekly primary, null secondary) as 7d only', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      plan_type: 'pro',
+      rate_limit: {
+        limit_reached: false,
+        primary_window: { used_percent: 22, limit_window_seconds: 604800, reset_after_seconds: 533263 },
+        secondary_window: null,
+      },
+    }), { status: 200 }));
+    try {
+      const usage = await codexAdapter.getUsage!('acct');
+      expect(usage).toContain('plan=pro');
+      expect(usage).toContain('7d:');
+      expect(usage).toContain('used 22.0%');
+      expect(usage).not.toContain('5h:');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('renders Plus shape (5h primary + 7d secondary) as both windows', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      plan_type: 'plus',
+      rate_limit: {
+        limit_reached: false,
+        primary_window: { used_percent: 33, limit_window_seconds: 18000, reset_after_seconds: 7200 },
+        secondary_window: { used_percent: 12, limit_window_seconds: 604800, reset_after_seconds: 432000 },
+      },
+    }), { status: 200 }));
+    try {
+      const usage = await codexAdapter.getUsage!('acct');
+      expect(usage).toContain('5h:');
+      expect(usage).toContain('used 33.0%');
+      expect(usage).toContain('7d:');
+      expect(usage).toContain('used 12.0%');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('maps payloads to structured quotas with real window starts', () => {
+    const week = 604800;
+    const resetAt = 1_789_807_385; // epoch seconds
+    const qs = mapCodexQuotas({
+      rate_limit: {
+        primary_window: { used_percent: 22, limit_window_seconds: week, reset_at: resetAt },
+        secondary_window: null,
+      },
+    });
+    expect(qs).toEqual([{
+      label: '7d',
+      used: 22,
+      limit: 100,
+      resetsAt: new Date(resetAt * 1000).toISOString(),
+      windowStart: new Date(resetAt * 1000 - week * 1000).toISOString(),
+    }]);
+    expect(mapCodexQuotas({ rate_limit: { primary_window: null, secondary_window: null } })).toEqual([]);
+  });
+
+  it('exposes structured quotas from the live endpoint', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      plan_type: 'pro',
+      rate_limit: {
+        primary_window: { used_percent: 22, limit_window_seconds: 604800, reset_at: 1_789_807_385 },
+        secondary_window: null,
+      },
+    }), { status: 200 }));
+    try {
+      const qs = await codexAdapter.getQuotas!('acct');
+      expect(qs).toHaveLength(1);
+      expect(qs[0]).toMatchObject({ label: '7d', used: 22, limit: 100 });
+      expect(qs[0].resetsAt).toBe(new Date(1_789_807_385_000).toISOString());
+      expect(qs[0].windowStart).toBe(new Date((1_789_807_385 - 604800) * 1000).toISOString());
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

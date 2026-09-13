@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { buildUsageRows } from './usage.js';
 import type { AccountUsageStats } from './types.js';
 
@@ -18,13 +18,11 @@ describe('buildUsageRows', () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].na).toBe(true);
-    expect(rows[0].quota).toBeNull();
-    expect(rows[0].pace).toBeNull();
-    expect(rows[0].barPct).toBe(0);
+    expect(rows[0].windows).toEqual([]);
     expect(rows[0].requestCount).toBe(12);
   });
 
-  it('projects pace from an explicit quota window', () => {
+  it('projects one view per quota window with pace and reset labels', () => {
     const now = 1_700_000_000_000;
     const windowStart = now - 60 * 60 * 1000;
     const resetsAt = new Date(windowStart + 10 * 60 * 60 * 1000).toISOString();
@@ -36,7 +34,10 @@ describe('buildUsageRows', () => {
       completionTokens: 50,
       totalTokens: 150,
       lastUsedAt: new Date(now).toISOString(),
-      quota: { used: 50, limit: 100, resetsAt, windowStart: new Date(windowStart).toISOString() },
+      quotas: [
+        { label: '5h', used: 50, limit: 100, resetsAt, windowStart: new Date(windowStart).toISOString() },
+        { label: '7d', used: 10, limit: 100 },
+      ],
     }];
     const rows = buildUsageRows(
       [{ accountName: 'work.codex', provider: 'codex' }],
@@ -44,9 +45,11 @@ describe('buildUsageRows', () => {
       now,
     );
     expect(rows[0].na).toBe(false);
-    expect(rows[0].quota?.limit).toBe(100);
-    expect(rows[0].pace?.verdict).toBe('early-depletion');
-    expect(rows[0].barPct).toBe(50);
-    expect(rows[0].resetLabel).toMatch(/^Resets in /);
+    expect(rows[0].windows).toHaveLength(2);
+    expect(rows[0].windows[0]).toMatchObject({ label: '5h', usedPct: 50, elapsedPct: 10 });
+    expect(rows[0].windows[0].resetLabel).toMatch(/^resets \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(/);
+    expect(rows[0].windows[0].note).toContain('Limit');
+    expect(rows[0].windows[1]).toMatchObject({ label: '7d', usedPct: 10, elapsedPct: null });
+    expect(rows[0].windows[1].resetLabel).toBe('');
   });
 });

@@ -24,8 +24,10 @@ Decide which shape you are adding:
 |---|---|---|
 | Credential provider only | API-key service with no CLI | provider adapter |
 | Backend only | ZAI routed through Codex/Grok | backend adapter + models |
-| Native agent only | New CLI using existing backend | agent spec + inject + agent adapter |
+| Native agent only | New CLI using existing backend | harness id + inject + agent adapter |
 | Full provider + agent | Claude, Codex, Grok style | provider adapter + agent adapter + backend adapter |
+
+New providers also need vault login support (the default `asx login` path): a `vaultLoginCommand()` mapping, a container credential path, and a harness installer recipe — see Release Checklist.
 
 Keep provider-specific behavior inside the provider or proxy adapter. Add branches in `src/cli.ts` only when the lifecycle really differs.
 
@@ -38,7 +40,7 @@ Checklist:
 - Add or reuse a provider adapter module.
 - Register it in `src/providers/index.ts`.
 - Add provider aliases or target names to `normalizeProvider()` / `KNOWN_TARGET_PROVIDERS` only when users should type those names.
-- Add focused tests for `loadCurrent`, `login`, `switchTo`, `getUsage`, and `refresh` only when implemented.
+- Add focused tests for `loadCurrent`, `login`, `switchTo`, `getUsage`, `getQuotas`, and `refresh` only when implemented.
 
 Adapter responsibilities:
 
@@ -48,10 +50,11 @@ Adapter responsibilities:
 | `login(name)` | ASX must collect an API key or run a custom login flow. |
 | `getLoginCommand()` | The provider already has a native CLI login command. |
 | `switchTo(name)` | Normal CLI usage should be changed to this stored profile. |
-| `getCurrentCredential()` | `asx list` should mark `(current in system)`. |
+| `getCurrentCredential()` | `asx list` should mark the live account in the System column. |
 | `getUsage(name)` | A stable usage or quota endpoint exists. |
+| `getQuotas(name)` | The dashboard should show labeled quota windows with real starts. |
 | `isExpired()` / `refresh()` | Stored credentials expire and can be refreshed safely. |
-| `clearCurrent()` | `asx login` needs to temporarily remove local native state before native login. |
+| `clearCurrent()` | `asx login --host` needs to temporarily remove local native state before native login. |
 
 ## Profile Home Rules
 
@@ -66,24 +69,23 @@ Rules:
 
 - Each profile's home directory is the source of truth for its stored credential.
 - `setSecret`/`getSecret` read/write a `0600` file inside the profile home (`<asx config>/profiles/<provider>-<name>/`), named to match the provider's native auth file so the same directory can be handed to the native CLI via its home env var.
-- `asx load` creates system profiles that use the provider's normal user-level home at runtime; `asx login` creates isolated profiles unless the target profile is already current in system.
+- `asx load` creates system profiles that use the provider's normal user-level home at runtime; `asx login` creates vault profiles (native login inside the Docker container) unless `--host` is given, which creates isolated profiles unless the target profile is already current in system.
 - Account metadata belongs in `src/storage/account-store.ts`, not with the credential.
 - Prefer plain `0600` files under the asx config dir. Use provider-native secure storage only when the provider itself does so, such as Claude on macOS Keychain.
 - Do not store secrets in README, config samples, tests, or logs.
 - Preserve the provider's native credential shape when snapshotting. If the native file is a JSON wrapper, store the wrapper unless there is a clear reason to extract one field.
 
-`switchTo()` may mutate provider-native state. `exec` should prefer the profile or scratch home so other terminals are not affected.
+`switchTo()` may mutate provider-native state. Launched harnesses run on the host pointed at the gateway; only `asx login` (vault) and `asx switch` write credentials.
 
 ## Native Agent Configuration
 
-If ASX launches a new native CLI, add an agent spec in `src/cli.ts`:
+If the provider has a native CLI with a home directory, add an agent spec in `src/cli.ts` (used for `--host` login isolation):
 
 ```ts
 const AGENT_SPEC: Record<string, AgentSpec> = {
   provider: {
     bin: 'provider-cli',
     homeEnv: 'PROVIDER_HOME',
-    sub: 'provider',
     file: 'auth.json',
     bypass: [],
     stub: null,
@@ -95,12 +97,12 @@ Checklist:
 
 - Use the native CLI's real config/home environment variable.
 - Seed only the files required to make the agent start.
-- Keep generated runtime files inside the profile home or ASX scratch home under the profiles directory.
+- Keep generated runtime files inside the profile home.
 - Add bypass flags only if the native CLI already supports them.
-- Add config injection in `src/proxy/inject.ts` when this agent can be routed through ASX Proxy.
+- Add config injection in `src/proxy/inject.ts` when this agent can be routed through the gateway.
 - Add an injection test in `src/proxy/inject.test.ts`.
 
-Prefer profile or scratch homes over editing the user's global native config. Use the provider's real home env var when the provider's own refresh/session flow expects a consistent config path.
+Prefer profile homes (or temp dirs for launch-time injection) over editing the user's global native config. Use the provider's real home env var when the provider's own refresh/session flow expects a consistent config path.
 
 ## Proxy Adapter
 
@@ -131,7 +133,7 @@ Checklist:
 - Add default choices in `src/proxy/models.ts`.
 - Add adapter tests in `src/proxy/adapters/adapters.test.ts`.
 
-`buildRequest()` receives the raw stored credential. The native agent must not receive backend credentials directly during cross-provider execution.
+`buildRequest()` receives the raw stored credential. Stored backend credentials never leave the gateway; launched agents only see the gateway endpoint.
 
 ### Native Agent Frontend
 
@@ -169,10 +171,17 @@ Add `getUsage()` only when there is a stable provider endpoint.
 Rules:
 
 - Prefer quota endpoints over local logs.
-- Return a short terminal-friendly string.
-- Use `renderBar(remainingPct)` for quota bars.
+- One line per window: `<label>: [bar] used X% - resets yyyy-MM-dd HH:mm (... left)`.
+- Use `renderUsageBar(usedPct, elapsedFrac)` for quota bars (used-fill, level colors, elapsed shading).
+- Show used percent only (no remaining percent, no `(used/limit)` duplicates, no `billingPeriodEnd=` lines).
 - Do not label usage statistics as limits.
 - On auth failure, return a clear re-login or failed-fetch message.
+
+Add `getQuotas()` alongside `getUsage()` so the dashboard can render one bar per window:
+
+- Return windows in the same order as the text lines, each with `label`, `used`, `limit: 100`, `resetsAt`, and the real `windowStart`.
+- Derive `windowStart` from the API (cycle/period start) or from fixed window lengths — never from fetch time.
+- Return `[]` when quota is unknowable; omit the method entirely when the provider has no window quota (gateway falls back to text parsing).
 
 ## Tests
 
@@ -199,9 +208,10 @@ npm run build
 - Provider is registered.
 - Native agent target is normalized if users can type it.
 - Profile credentials are stored through `secure-store.ts`.
+- Vault login works: `vaultLoginCommand()` mapping, container credential path, and a harness installer recipe (npm package or curl installer) so `asx login` succeeds in the vault image.
 - Native config writes are isolated unless the command is `switch`.
 - Proxy adapter is registered for each supported role: agent, backend, or both.
 - Model choices appear through `/models` and `/v1/models`.
-- Usage output is accurate and not overstated.
+- Usage output follows the `<label>: [bar] used X% - resets ...` spec and matches `getQuotas()` windows.
 - README supported-provider table is updated.
 - `ARCHITECTURE.md` is updated when the provider adds a new credential or proxy pattern.

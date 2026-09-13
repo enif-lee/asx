@@ -1,35 +1,36 @@
 # Architecture
 
-ASX is a small CLI that separates credential ownership from agent execution.
+ASX is a small CLI that separates credential ownership (Docker vault + per-profile homes) from agent execution (host CLIs pointed at the gateway).
 
-The core path is:
+The core paths are:
 
 ```mermaid
 flowchart LR
-  Native["Provider native auth<br/>or API key"]
-  ProfileHome["ASX profile home<br/>0600 native auth file"]
-  AgentHome["Agent home env<br/>profile or scratch home"]
-  Proxy{"Agent wire differs<br/>from backend provider?"}
-  Direct["Provider upstream"]
-  AsxProxy["ASX Proxy"]
+  Login["asx login<br/>vault stdio proxy (default)<br/>or --host native"]
+  VaultStore["ASX vault store<br/>0600 profile credential"]
+  Dashboard["Dashboard<br/>per-window quota bars"]
+  Harness["asx [harness]<br/>host agent binary"]
+  Gateway["ASX gateway<br/>wire adapters"]
+  Upstream["Provider upstream"]
 
-  Native --> ProfileHome --> AgentHome --> Proxy
-  Proxy -- "No" --> Direct
-  Proxy -- "Yes" --> AsxProxy --> Direct
+  Login --> VaultStore --> Dashboard
+  VaultStore --> Gateway
+  Harness --> Gateway --> Upstream
 ```
 
 ## Core Terms
 
 ```text
 Provider
-  A credential/backend family such as claude, codex, grok, or zai.
+  A credential/backend family such as claude, codex, grok, cursor, or devin.
 
 Profile
   One named ASX account under a provider.
   Stored as: provider + name + profile home credential + metadata.
 
-Agent
-  The native CLI process ASX launches, such as codex, claude, or grok.
+Harness
+  A host coding CLI launched by `asx [harness]` with its LLM
+  endpoints pointed at the gateway (claude, codex, agy, grok, pi).
 
 Backend
   The upstream provider that receives the final model request.
@@ -57,21 +58,6 @@ flowchart TD
   Claude --> ClaudeMax
 ```
 
-The profile chooses the credential. The optional target argument chooses the launched agent.
-
-```mermaid
-flowchart LR
-  Cmd["asx e personal.zai codex"]
-  ProfileArg["profile argument<br/>personal.zai"]
-  TargetArg["target argument<br/>codex"]
-  ProfileProvider["profile provider<br/>zai"]
-  AgentProvider["agent provider<br/>codex"]
-  BackendProvider["backend provider<br/>zai"]
-
-  Cmd --> ProfileArg --> ProfileProvider --> BackendProvider
-  Cmd --> TargetArg --> AgentProvider
-```
-
 ## Main Layers
 
 ### CLI
@@ -81,11 +67,13 @@ flowchart LR
 Main commands:
 
 - `load`: snapshot the current native provider credential into ASX.
-- `login`: run a provider login flow and store the result.
-- `sharing`: show or change which default-home state a profile symlinks.
+- `login`: run a provider login flow inside the Docker vault by default (`--host` for native host login) and store the result.
 - `switch`: write a stored credential back to the provider's native location.
-- `exec` / `e`: run an agent with a profile-scoped home.
-- `proxy`: expose a standalone ASX Proxy endpoint.
+- `list` / `ls`: compact account table, with live quota bars via `-u`.
+- `start` / `stop` / `status`: manage the Docker vault + gateway stack.
+- `vault`: manage Linux users inside the vault container.
+- `dashboard` / `desktop`: open the web dashboard / launch the macOS menubar app.
+- `asx [harness]`: launch a host coding CLI pointed at the gateway.
 
 The CLI does orchestration only. Provider-specific credential rules live in provider adapters.
 
@@ -93,10 +81,10 @@ The CLI does orchestration only. Provider-specific credential rules live in prov
 
 ASX keeps secrets and metadata separate.
 
-- `src/storage/profile-home.ts` maps isolated `(provider, name)` profiles to a stable profile home and native auth filename.
+- `src/storage/profile-home.ts` maps `(provider, name)` profiles to a stable profile home and native auth filename.
 - `src/storage/secure-store.ts` stores credentials as `0600` files, except Claude on macOS where the profile-specific Keychain service is the source of truth. Credential lookup, ownership checks, and generation safety are documented in [Claude Credential Security](./docs/CLAUDE_CREDENTIAL_SECURITY.md).
 - `src/storage/account-store.ts` stores account metadata, labels, email, profile type, and active markers.
-- `src/storage/shared-state.ts` symlinks selected history/settings state from the provider's system home into an isolated profile or scratch home.
+- `src/docker/` owns the vault container: per-user Linux homes, credential capture paths, and the gateway server lifecycle.
 
 The full on-disk profile structure:
 
@@ -107,28 +95,23 @@ flowchart TD
   Active[".active.json<br/>provider -> active profile name"]
   Profiles["profiles/"]
 
-  subgraph IsolatedHome["isolated profile home: profiles/&lt;provider&gt;-&lt;name&gt;/ (0700)"]
-    Credential["native auth file<br/>0600 credential (auth.json / .credentials.json)"]
-    SharedLinks["shared categories per profile `share`<br/>sessions, skills, settings, ...<br/>symlinks into the provider system home"]
+  subgraph ProfileHomeDir["profile home: profiles/&lt;provider&gt;-&lt;name&gt;/ (0700)"]
+    Credential["native auth file<br/>0600 credential (auth.json / .credentials.json / credential)"]
   end
 
-  SystemHome["provider system home<br/>~/.claude ~/.codex ~/.grok<br/>(system profiles run here directly)"]
+  SystemHome["provider system home<br/>~/.claude ~/.codex ~/.grok ...<br/>(system profiles run here directly)"]
   Keychain["Claude macOS exception<br/>Keychain: Claude Code-credentials-&lt;sha256(home)[:8]&gt;"]
-
-  subgraph AgentsDir["profiles/.agents/ (non-profile agent homes)"]
-    Scratch["&lt;provider&gt;-&lt;name&gt;/<br/>standalone `asx proxy` scratch home"]
-    RunHome["sessions/&lt;provider&gt;-&lt;name&gt;-&lt;runId&gt;/<br/>per-run cross-provider context home<br/>removed on exit unless --keep-context"]
-  end
+  VaultUser["vault container user<br/>/home/&lt;user&gt; (isolated login)"]
 
   Config --> Accounts
   Config --> Active
   Config --> Profiles
-  Profiles --> IsolatedHome
-  Profiles --> AgentsDir
+  Profiles --> ProfileHomeDir
   Accounts -- "profileType: system" --> SystemHome
-  Accounts -- "profileType: isolated" --> IsolatedHome
+  Accounts -- "profileType: isolated" --> ProfileHomeDir
+  Accounts -- "profileType: vault" --> VaultUser
+  VaultUser -- "captured credential" --> ProfileHomeDir
   Credential -. "claude on macOS lives in" .-> Keychain
-  SharedLinks -. "symlink" .-> SystemHome
 ```
 
 Credential files are named like the native CLI expects:
@@ -137,6 +120,8 @@ Credential files are named like the native CLI expects:
 claude -> .credentials.json
 codex  -> auth.json
 grok   -> auth.json
+pi     -> auth.json
+agy    -> oauth_creds.json
 other  -> credential
 ```
 
@@ -152,16 +137,17 @@ There is no `vault.json`, migration layer, or `/tmp` credential copy in the curr
 
 ### System Profiles vs Isolated Profiles
 
-ASX has two profile types:
+ASX has three profile types:
 
 - **system profile**: registered by `asx load`; uses the provider's normal user-level home path.
-- **isolated profile**: created by `asx login`; uses an ASX-owned profile home.
+- **isolated profile**: created by `asx login --host`; uses an ASX-owned profile home.
+- **vault profile**: created by `asx login` (default); the native login runs inside the Docker vault container under an isolated Linux user with stdio proxied to the terminal.
 
 Provider-native state is what the original tool reads when it runs normally without ASX.
 
 ```mermaid
 flowchart TD
-  ProfileHome["ASX isolated profile home<br/>native auth file or hashed Keychain key"]
+  ProfileHome["ASX profile home<br/>native auth file or hashed Keychain key"]
 
   ClaudeNative["Claude native state<br/>macOS Keychain or .credentials.json"]
   CodexNative["Codex native state<br/>~/.codex/auth.json"]
@@ -173,13 +159,13 @@ flowchart TD
   ProfileHome -- "switch grok" --> GrokNative
   ProfileHome -- "switch zai updates ASX marker/env only" --> ZaiNative
 
-  ClaudeNative -- "load registers system profile<br/>login creates isolated profile" --> ProfileHome
-  CodexNative -- "load registers system profile<br/>login creates isolated profile" --> ProfileHome
-  GrokNative -- "load registers system profile<br/>login creates isolated profile" --> ProfileHome
+  ClaudeNative -- "load registers system profile" --> ProfileHome
+  CodexNative -- "load registers system profile" --> ProfileHome
+  GrokNative -- "load registers system profile" --> ProfileHome
   ZaiNative -- "login API key" --> ProfileHome
 ```
 
-`exec` avoids mutating provider-native state by setting the launched process's home env var to a profile or scratch home.
+`asx login` captures into a vault profile by default (native login inside the vault container); `asx login --host` uses an isolated profile home instead. `asx switch` is the only command that writes a stored profile back to provider-native state.
 
 ### Provider Adapters
 
@@ -190,7 +176,8 @@ Common responsibilities:
 - `loadCurrent(name)`: read the live provider credential and store it in ASX.
 - `switchTo(name)`: make a stored profile active for normal native provider use.
 - `getCurrentCredential()`: read the live provider credential for `list` matching.
-- `getUsage(name)`: return displayable quota or usage text.
+- `getUsage(name)`: return displayable quota text (`used X% - resets ...` bars).
+- `getQuotas(name)`: return structured quota windows (label, used, limit, resetsAt, real windowStart) for the dashboard.
 - `refresh(name)`: rotate expiring stored credentials when the provider supports it.
 - `login(name)`: handle providers with no native CLI login, such as ZAI API keys.
 - `getLoginCommand()`: return a native login command for providers with native auth.
@@ -202,14 +189,19 @@ Current provider mapping:
 - `grok`: `src/providers/key-adapter.ts`
 - `zai`: `src/providers/key-adapter.ts`
 - `cursor`: `src/providers/cursor.ts`
+- `pi`: `src/providers/pi.ts`
+- `agy` (+`gemini` alias): `src/providers/agy.ts`
+- `devin`: `src/providers/devin.ts`
 
 ## Credential Flows
 
+`asx login` runs the native login inside the Docker vault container by default (`docker exec -it` under an isolated Linux user, stdio-proxied), then captures the provider's credential file into a vault profile. `asx login --host` keeps the legacy flow: native login on the host into an isolated profile home.
+
 ### Claude
 
-Claude native login for isolated profiles sets `CLAUDE_CONFIG_DIR` to the profile home before running `claude auth login`. On macOS, Claude stores OAuth credentials in the Keychain service `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[:8]>`; on Linux/Windows, it uses `.credentials.json`. If the target profile is current in system, ASX does not override `CLAUDE_CONFIG_DIR`.
+Vault login runs `claude auth login` in the container; host login (`--host`) sets `CLAUDE_CONFIG_DIR` to the profile home first. On macOS, Claude stores OAuth credentials in the Keychain service `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[:8]>`; on Linux/Windows, it uses `.credentials.json`. If the target profile is current in system, ASX does not override `CLAUDE_CONFIG_DIR`.
 
-Normal Claude profiles store access/refresh credentials in the provider-native store: macOS Keychain for Claude Code, `.credentials.json` on Linux/Windows. Claude long-lived profiles store a wrapper containing `CLAUDE_CODE_OAUTH_TOKEN`; `exec` injects that value into the spawned process.
+Normal Claude profiles store access/refresh credentials in the provider-native store: macOS Keychain for Claude Code, `.credentials.json` on Linux/Windows. Claude long-lived profiles (host-only `asx login claude --long-lived`) store a wrapper containing `CLAUDE_CODE_OAUTH_TOKEN`.
 
 Profile homes are stable, so concurrent Claude sessions for the same ASX profile share Claude's own credential file.
 
@@ -217,7 +209,7 @@ Profile homes are stable, so concurrent Claude sessions for the same ASX profile
 
 Codex reads and writes `auth.json` under `CODEX_HOME`.
 
-ASX snapshots the current `auth.json` into the profile home. During same-provider `exec`, `CODEX_HOME` points directly at that profile home, so refreshed tokens persist in place.
+ASX snapshots the current `auth.json` into the profile home. The profile home doubles as `CODEX_HOME` for native refresh flows, so refreshed tokens persist in place.
 
 ### Grok
 
@@ -226,6 +218,22 @@ Grok native login runs `grok login`.
 ASX snapshots the full `auth.json` under `GROK_HOME` or `~/.grok` into the profile home, preserving the issuer wrapper. `switch` writes the stored Grok auth back to `auth.json`.
 
 For usage and proxy calls, ASX extracts the bearer token from either the full Grok auth wrapper or a bare token.
+
+### Cursor
+
+Cursor credentials come from `cursor-agent login` (vault by default). ASX snapshots the CLI `auth.json` (access token + email). Quota comes from the dashboard `usage-summary` endpoint, synthesized into the same session cookie the official client uses.
+
+### Devin
+
+Devin credentials live in `$XDG_DATA_HOME/devin/credentials.toml` (default `~/.local/share/devin/credentials.toml`) holding a `windsurf_api_key` session token. Quota comes from the Connect-RPC `SeatManagementService/GetUserStatus` method with a metadata wrapper (daily/weekly remaining percents + resets).
+
+### Antigravity (agy)
+
+Antigravity credentials live in `~/.gemini/oauth_creds.json` (macOS Keychain or `GEMINI_API_KEY` also work). There is no scriptable login subcommand: vault login drives the interactive `agy` TUI and captures the file after exit; host API-key setup goes through the adapter prompt.
+
+### Pi
+
+Pi credentials live in `$PI_CODING_AGENT_DIR/auth.json` (default `~/.pi/agent/auth.json`) as a multi-provider map. There is no non-interactive login: vault login drives the `pi` TUI (complete `/login`, then exit) and captures the file; host setup pastes `PI_AUTH_JSON` or loads after `/login`.
 
 ### ZAI
 
@@ -247,125 +255,51 @@ GET https://api.z.ai/api/monitor/usage/quota/limit
 
 ZAI `switch` cannot write to a native agent config because ASX does not manage a ZAI native agent. It updates ASX's active marker and exposes `ZAI_API_KEY` inside the current process.
 
-## Profile-Scoped Execution
+## Gateway + Harness Launch
 
-`asx exec <profile> [target?]` chooses two providers:
+`asx start` brings up the Docker vault container, which hosts the ASX gateway
+(`src/gateway/server.ts`) on 127.0.0.1:8080. The gateway serves the dashboard,
+per-account quota (`/api/usage`), virtual models (`/v1/models`), and proxied
+inference for launched harnesses.
 
-- profile provider: where the stored credential comes from.
-- agent provider: which native binary is launched.
-
-If no target is passed, both are the profile provider.
-
-If a target is passed, ASX launches the target agent and uses the profile provider as the backend through ASX Proxy.
-
-Examples:
-
-```text
-asx e personal.codex
-  profile=codex, agent=codex, backend=codex
-
-asx e personal.zai codex
-  profile=zai, agent=codex, backend=zai
-```
-
-Agent home selection is controlled through provider home env vars:
-
-- Codex: `CODEX_HOME`
-- Claude: `CLAUDE_CONFIG_DIR`
-- Grok: `GROK_HOME`
-
-### Same-Provider Execution
-
-When profile provider and agent provider are the same, ASX runs system profiles on the provider's normal home path. Isolated profiles run with the profile home as the native home.
+`asx [harness]` (claude, codex, agy, grok, pi) ensures the gateway is running,
+injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),
+and spawns the **host** agent binary pointed at it. Extra args are forwarded;
+`-b/--bypass` injects full-access flags. Coding UX is never exec'd into the
+vault — only `asx login` runs there.
 
 ```mermaid
-flowchart TD
-  Cmd["asx e personal.codex"]
-  ProfileHome["ASX profile home<br/>codex-personal.codex/auth.json"]
-  Shared["optional symlinks<br/>sessions/settings/..."]
-  Agent["codex CLI"]
-  Upstream["Codex upstream"]
+flowchart LR
+  Cmd["asx codex"]
+  Ensure["ensure gateway running"]
+  Inject["inject gateway endpoint<br/>temp config + env"]
+  Agent["host codex CLI"]
+  Gateway["ASX gateway<br/>wire adapters"]
+  Upstream["provider upstream"]
 
-  Cmd --> ProfileHome
-  Shared --> ProfileHome
-  ProfileHome --> Agent --> Upstream
+  Cmd --> Ensure --> Inject --> Agent --> Gateway --> Upstream
 ```
 
-No ASX Proxy is needed because the launched agent already speaks the backend provider's native wire format.
+Provider home env vars (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
+`XDG_DATA_HOME`, ...) select where a native CLI reads its config. ASX uses
+them for `--host` login isolation; `asx switch` writes directly to the
+provider's normal home instead.
 
-### Profile Sharing / Isolation
+### Dashboard Quota
 
-Shared-state symlinks are category-controlled for isolated agent profiles. The profile's
-`share` metadata (set at `asx login`, changed with `asx sharing`) selects categories:
+`/api/usage` returns one row per account with one view per quota window
+(label, used percent, elapsed percent, reset label, pace note). Adapters
+that implement `getQuotas()` supply labeled windows with real window starts;
+others fall back to parsing `getUsage()` text. Rows render one bar per window
+with the same encoding as the CLI: used fill in level colors, elapsed-window
+shading, and a dimmed over-pace segment.
 
-- unset `share`: share all categories.
-- `share: []`: share nothing.
-- `share: ["sessions", ...]`: share only those categories.
-
-Supported categories are provider-specific. Claude supports `sessions`, `skills`, `agents`, `hooks`, and `settings`; Codex and Grok support `sessions`, `skills`, and `settings`.
-
-`src/storage/shared-state.ts` owns the category → home-entry mapping:
-
-```text
-sessions  claude: projects/ sessions/ shell-snapshots/ file-history/ plans/ tasks/ todos/ history.jsonl
-          codex:  sessions/ archived_sessions/ history.jsonl session_index.jsonl
-          grok:   sessions/ projects/ active_sessions.json
-skills    all:    skills/
-agents    claude: agents/
-hooks     claude: hooks/
-settings  claude: plugins/ settings.json CLAUDE.md
-          codex:  rules/ plugins/ AGENTS.md config.toml
-          grok:   completions/ config.toml
-```
-
-Linking rules (`linkSharedState`):
-
-- Auth files and volatile runtime state (caches, logs, sqlite, tmp) are never in the map —
-  identity and scratch state stay per-profile unconditionally.
-- Shared directories are created in the system home if missing, so new history written
-  through the link lands in the shared home; missing shared *files* are simply skipped.
-- An existing real file/dir in the profile home is never clobbered by a symlink; only
-  stale symlinks are replaced.
-- On cross-provider runs `config.toml` is excluded even when `settings` is shared — the
-  proxy injection writes its own and must not overwrite the user's real config.
-- Everything is best-effort: a missing or odd system home never blocks execution.
-
-Cross-provider runs take the same selection per run via `-s`/`-i`/`--share`/`--isolate`
-(default: the agent provider's full category set), applied to the throwaway context home.
-
-### Cross-Provider Execution
-
-When profile provider and agent provider differ, ASX starts a local proxy and launches the agent under a fresh per-run context home. The context can share the target agent's history/settings categories, but the real backend credential stays in the profile home and is only read by ASX Proxy. The context is removed on normal exit, error, SIGINT, or SIGTERM unless `--keep-context` or `ASX_KEEP_CONTEXT=1` is set.
-
-```mermaid
-flowchart TD
-  Cmd["asx e personal.zai codex"]
-  ProfileHome["ASX profile home<br/>zai-personal.zai/credential"]
-  BackendCred["ASX Proxy backend credential"]
-  Scratch["agent context home<br/>profiles/.agents/sessions/codex-personal.zai-run-id"]
-  Config["scratch CODEX_HOME/config.toml<br/>base_url = http://127.0.0.1:port/v1<br/>model_provider = asx-proxy<br/>model = glm-5.2"]
-  Agent["codex CLI"]
-  Proxy["ASX Proxy"]
-  Upstream["ZAI upstream"]
-
-  Cmd --> ProfileHome --> BackendCred --> Proxy
-  Cmd --> Scratch --> Config --> Agent
-  Agent -- "Codex Responses wire" --> Proxy
-  Proxy -- "ZAI OpenAI-compatible chat completions wire" --> Upstream
-```
-
-Cross-provider exec consumes ASX options before forwarding agent args. `-s`/`--shared` shares all provider-supported categories; `-i`/`--isolated` shares none; `--share <categories>` and `--isolate <categories>` narrow the per-run context. Args after `--` are always forwarded to the agent.
-
-In this mode:
-
-- The profile provider supplies the credential.
-- The target agent supplies the local UX and request wire format.
-- The proxy converts between the agent wire and backend wire.
-- The native agent never receives the real backend credential directly.
+The legacy `share` metadata field is retained in account records but currently
+has no effect on launch flows.
 
 ## ASX Proxy
 
-ASX Proxy is a local in-process HTTP proxy used when the launched agent wire differs from the stored backend credential.
+ASX Proxy is the wire-conversion layer hosted by the gateway. Launched harnesses send provider-native requests to it; it converts them to COMMON requests, calls the backend upstream, and streams COMMON events back framed for the agent. Stored backend credentials never leave the gateway.
 
 The proxy shape is:
 
@@ -388,9 +322,10 @@ flowchart LR
 
 Files:
 
-- `src/proxy/server.ts`: local HTTP server and request routing.
+- `src/gateway/server.ts`: gateway HTTP server, dashboard, quota, and inference routing.
+- `src/proxy/server.ts`: proxy request handling and routing.
 - `src/proxy/types.ts`: COMMON request, response, and adapter contracts.
-- `src/proxy/inject.ts`: writes scratch-home config/env so native agents point at ASX Proxy.
+- `src/proxy/inject.ts`: writes temp config/env so launched harnesses point at the gateway.
 - `src/proxy/models.ts`: backend model choices shown to the launched agent.
 - `src/proxy/adapters/*`: agent/backend wire adapters.
 
@@ -499,7 +434,14 @@ For credential management:
 
 1. Add a `ProviderAdapter` implementation in `src/providers`.
 2. Register it in `src/providers/index.ts`.
-3. Add focused tests for load, login, switch, usage, or refresh behavior.
+3. Add an `AGENT_SPEC` entry in `src/cli.ts` when the provider has a native CLI home (used for `--host` login isolation).
+4. Add focused tests for load, login, switch, usage, quotas, or refresh behavior.
+
+For vault login support (default `asx login` path):
+
+1. Map the container login argv in `vaultLoginCommand()` in `src/cli.ts`.
+2. Map the container credential path in `getProviderCredPath()` (`src/docker/credentials.ts`).
+3. Add an install recipe in `src/engine/harness-install.ts` (npm package or curl installer) so the auth CLI exists in the vault image.
 
 For proxy backend support:
 
@@ -512,7 +454,7 @@ For a new native agent frontend:
 
 1. Add an agent adapter in `src/proxy/adapters`.
 2. Register it in `src/proxy/adapters/index.ts`.
-3. Add an `AGENT_SPEC` entry in `src/cli.ts`.
+3. Add a harness id in `src/cli-surface.ts` so `asx [harness]` launches it.
 4. Add injection support in `src/proxy/inject.ts`.
 
 Keep provider behavior local to the provider or proxy adapter. Avoid adding provider-specific branches to shared CLI flow unless the provider really has a different lifecycle.

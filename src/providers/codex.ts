@@ -6,7 +6,7 @@ import { setSecret, getSecret } from '../storage/secure-store.js';
 import { addAccount } from '../storage/account-store.js';
 import { getCodexAuthPath, ensureDirFor } from '../utils/platform.js';
 import { getProfileHome } from '../storage/profile-home.js';
-import { renderBar, formatReset } from '../utils/bar.js';
+import { renderUsageBar, formatReset, elapsedFromEndAndWindow } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 
 // Codex windows report reset_at (unix seconds) or reset_after_seconds (relative).
@@ -14,6 +14,60 @@ function codexReset(w: any): string {
   if (w?.reset_at) return formatReset(w.reset_at * 1000);
   if (w?.reset_after_seconds) return formatReset(Date.now() + w.reset_after_seconds * 1000);
   return '';
+}
+
+function codexWindowEndMs(w: any, nowMs: number): number | null {
+  if (w?.reset_at) {
+    const t = Number(w.reset_at) * 1000;
+    return Number.isFinite(t) && t > 0 ? t : null;
+  }
+  if (typeof w?.reset_after_seconds === 'number' && Number.isFinite(w.reset_after_seconds)) {
+    return nowMs + w.reset_after_seconds * 1000;
+  }
+  return null;
+}
+
+function codexWindowElapsed(w: any, nowMs: number): number | null {
+  return elapsedFromEndAndWindow(nowMs, codexWindowEndMs(w, nowMs), w?.limit_window_seconds);
+}
+
+// Structured quotas for the dashboard: primary then secondary (mirrors text
+// order), with real windowStart derived from limit_window_seconds.
+export function mapCodexQuotas(payload: any): Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> {
+  const rl = payload?.rate_limit || payload?.rate_limits || {};
+  const primary = rl.primary_window || rl.primary;
+  const secondary = rl.secondary_window || rl.secondary;
+  const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
+  const push = (w: any, fallback: string) => {
+    if (!w || typeof w.used_percent !== 'number') return;
+    const nowMs = Date.now();
+    const endMs = codexWindowEndMs(w, nowMs);
+    const secs = typeof w.limit_window_seconds === 'number' ? w.limit_window_seconds : null;
+    out.push({
+      label: codexWindowLabel(w, fallback),
+      used: w.used_percent,
+      limit: 100,
+      resetsAt: endMs ? new Date(endMs).toISOString() : undefined,
+      windowStart: endMs && secs ? new Date(endMs - secs * 1000).toISOString() : undefined,
+    });
+  };
+  push(primary, '5h');
+  push(secondary, '7d');
+  return out;
+}
+
+// Window labels come from the API's limit_window_seconds — NOT from the
+// primary/secondary slot. Verified against live payloads: Plus reports
+// primary=18000s (5h) + secondary=604800s (7d), while Pro reports
+// primary=604800s (7d) + secondary=null (i.e. Pro has no 5h window).
+export function codexWindowLabel(w: any, fallback: string): string {
+  const secs = typeof w?.limit_window_seconds === 'number' ? w.limit_window_seconds : null;
+  if (secs == null) return fallback;
+  if (secs === 18000) return '5h';
+  if (secs === 604800) return '7d';
+  if (secs % 86400 === 0) return `${secs / 86400}d`;
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  return `${Math.max(1, Math.round(secs / 3600))}h`;
 }
 import type { ProviderAdapter } from './base.js';
 
@@ -90,26 +144,37 @@ async function attemptCodexNativeRefresh(accountName: string): Promise<boolean> 
   }
 }
 
-async function fetchAndFormatCodexUsage(
+async function fetchCodexUsagePayload(
   token: string,
   accountId: string | undefined,
-  originalDataForPlan: any,
-  accountName?: string,
-): Promise<string> {
-  const base = 'https://chatgpt.com/backend-api';
-  const url = `${base}/wham/usage`;
+): Promise<{ status: number; payload: any | null }> {
+  const url = 'https://chatgpt.com/backend-api/wham/usage';
   const headers: any = {
     'Authorization': `Bearer ${token}`,
     'Accept': 'application/json',
     'User-Agent': 'codex-cli',
   };
   if (accountId) headers['ChatGPT-Account-Id'] = accountId;
-
-  const res = await fetch(url, { headers });
-  if (!res.ok) {
-    return `live usage fetch failed: ${res.status}`;
+  let res: Response;
+  try {
+    res = await fetch(url, { headers });
+  } catch {
+    return { status: 0, payload: null };
   }
-  const payload: any = await res.json();
+  if (!res.ok) return { status: res.status, payload: null };
+  return { status: res.status, payload: await res.json().catch(() => null) };
+}
+
+async function fetchAndFormatCodexUsage(
+  token: string,
+  accountId: string | undefined,
+  originalDataForPlan: any,
+  accountName?: string,
+): Promise<string> {
+  const { status, payload } = await fetchCodexUsagePayload(token, accountId);
+  if (!payload) {
+    return `live usage fetch failed: ${status}`;
+  }
 
   const rl = payload?.rate_limit || payload?.rate_limits || {};
   const primary = rl.primary_window || rl.primary;
@@ -118,23 +183,22 @@ async function fetchAndFormatCodexUsage(
 
   const parts: string[] = [];
   if (planType) parts.push(`plan=${planType}`);
-  const suffix = accountName ? ` for ${accountName}` : '';
+  if (rl.limit_reached === true) parts.push('(limit reached)');
 
-  let output = parts.length ? parts.join(' ') + suffix : `subscription-based (5h reasoning windows)${suffix}`;
+  let output = parts.length ? parts.join(' ') : 'subscription-based quota';
 
+  const nowMs = Date.now();
   if (primary && typeof primary.used_percent === 'number') {
-    const used5 = primary.used_percent;
-    const rem5 = Math.max(0, 100 - used5);
-    const bar5 = renderBar(rem5);
+    const used = primary.used_percent;
     const r = codexReset(primary);
-    output += `\n  5h: ${bar5} ${rem5.toFixed(1)}% / ${used5.toFixed(1)}%${r ? ` — ${r}` : ''}`;
+    const elapsed = codexWindowElapsed(primary, nowMs);
+    output += `\n  ${codexWindowLabel(primary, '5h')}: ${renderUsageBar(used, elapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`;
   }
   if (secondary && typeof secondary.used_percent === 'number') {
-    const used7 = secondary.used_percent;
-    const rem7 = Math.max(0, 100 - used7);
-    const bar7 = renderBar(rem7);
+    const used = secondary.used_percent;
     const r = codexReset(secondary);
-    output += `\n  7d: ${bar7} ${rem7.toFixed(1)}% / ${used7.toFixed(1)}%${r ? ` — ${r}` : ''}`;
+    const elapsed = codexWindowElapsed(secondary, nowMs);
+    output += `\n  ${codexWindowLabel(secondary, '7d')}: ${renderUsageBar(used, elapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`;
   }
 
   return output;
@@ -185,9 +249,8 @@ export const codexAdapter: ProviderAdapter = {
       let token = data?.tokens?.access_token;
       if (!token) {
         const plan = data?.tokens?.id_token ? extractPlanFromIdToken(data.tokens.id_token) : null;
-        const suffix = accountName ? ` for ${accountName}` : '';
         if (plan) return `plan=${plan.planType || 'unknown'} active_until=${plan.activeUntil || 'unknown'}`;
-        return `subscription-based (5h reasoning windows)${suffix}`;
+        return 'subscription-based quota';
       }
 
       const accountId = data?.tokens?.account_id || data?.account_id;
@@ -239,6 +302,35 @@ export const codexAdapter: ProviderAdapter = {
       return `Unable to fetch live usage: ${e.message || e}`;
     }
   },
+
+  async getQuotas(accountName: string) {
+    const loadToken = async (): Promise<{ token: string; accountId: string | undefined } | null> => {
+      const raw = await getSecret(P, accountName).catch(() => null);
+      if (!raw) return null;
+      try {
+        const data = JSON.parse(raw);
+        const token = data?.tokens?.access_token;
+        if (!token) return null;
+        return { token, accountId: data?.tokens?.account_id || data?.account_id };
+      } catch {
+        return null;
+      }
+    };
+    const creds = await loadToken();
+    if (!creds) return [];
+    let fetched = await fetchCodexUsagePayload(creds.token, creds.accountId);
+    if (!fetched.payload) {
+      // Mirror getUsage: one native-refresh retry on auth failure.
+      const did = await attemptCodexNativeRefresh(accountName).catch(() => false);
+      if (!did) return [];
+      const retry = await loadToken();
+      if (!retry) return [];
+      fetched = await fetchCodexUsagePayload(retry.token, retry.accountId);
+      if (!fetched.payload) return [];
+    }
+    return mapCodexQuotas(fetched.payload);
+  },
+
   async getCurrentEmail() {
     const cur = readCodexAuth();
     return cur ? extractCodexEmail(cur) : undefined;

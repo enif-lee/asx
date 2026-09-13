@@ -1,6 +1,29 @@
 import { execInVault } from './container.js';
 import type { VaultUser } from './types.js';
 
+/** Image/system accounts that must never be reused as vault POSIX users. */
+const RESERVED_VAULT_USERS = new Set([
+  'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail',
+  'news', 'uucp', 'proxy', 'www-data', 'backup', 'list', 'irc', 'gnats',
+  'nobody', 'node', 'ubuntu', 'admin', 'sshd', 'systemd-network', 'messagebus',
+]);
+
+/**
+ * One Linux user per asx account. Do not use the `personal` prefix of
+ * `personal.cursor` / `personal.codex` — those would share /home/personal.
+ */
+export function vaultUsernameForAccount(accountName: string): string {
+  let u = accountName.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+  u = u.replace(/^[._-]+/, '').replace(/[._-]+$/, '') || 'asx';
+  if (/^[0-9]/.test(u)) u = `u_${u}`;
+  if (RESERVED_VAULT_USERS.has(u)) u = `asx_${u}`;
+  if (u.length > 32) {
+    u = u.slice(0, 32).replace(/[._-]+$/, '') || u.slice(0, 32);
+    if (RESERVED_VAULT_USERS.has(u)) u = `asx_${u}`.slice(0, 32);
+  }
+  return u;
+}
+
 export async function ensureVaultUser(username: string): Promise<VaultUser> {
   // Validate username format (safe linux username)
   if (!/^[a-zA-Z0-9._-]+$/.test(username)) {
@@ -19,7 +42,7 @@ export async function ensureVaultUser(username: string): Promise<VaultUser> {
     // Set up default agent config directories
     await execInVault([
       'bash', '-c',
-      `mkdir -p /home/${username}/.claude /home/${username}/.codex /home/${username}/.gemini /home/${username}/.cursor /home/${username}/.grok && chown -R ${username}:${username} /home/${username}`
+      `mkdir -p /home/${username}/.claude /home/${username}/.codex /home/${username}/.gemini /home/${username}/.cursor /home/${username}/.config/cursor /home/${username}/.grok && chown -R ${username}:${username} /home/${username}`
     ]);
   }
 
@@ -90,7 +113,7 @@ export async function inspectUserCredentials(username: string): Promise<VaultUse
     [ -f /home/${username}/.grok/credentials.json ] && echo "1" || echo "0"
 
     echo -n "cursor:"
-    ([ -f /home/${username}/.cursor/auth.json ] || [ -f /home/${username}/.cursor/settings.json ]) && echo "1" || echo "0"
+    ([ -f /home/${username}/.config/cursor/auth.json ] || [ -f /home/${username}/.cursor/auth.json ]) && echo "1" || echo "0"
   `;
 
   const res = await execInVault(['bash', '-c', checkCmd], { user: username });

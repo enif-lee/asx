@@ -27,6 +27,8 @@ RUN node dist/engine/ensure-harnesses.js
 ENV ASX_IN_CONTAINER=1
 ENV ASX_GATEWAY_HOST=0.0.0.0
 ENV ASX_GATEWAY_PORT=8080
+ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+ENV AGENT_CLI_CREDENTIAL_STORE=file
 
 EXPOSE 8080
 

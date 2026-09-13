@@ -5,6 +5,8 @@ import {
   publishedPortFromBindings,
   bindsIncludeConfigMount,
   imageStaleVsHostDist,
+  vaultUserExecEnv,
+  vaultHasBinary,
   CONTAINER_CONFIG_MOUNT,
   DEFAULT_VAULT_VOLUME,
 } from './container.js';
@@ -20,6 +22,16 @@ describe('vault container run plan', () => {
     expect(args).toContain('127.0.0.1:8080:8080');
     expect(args).toContain('XDG_CONFIG_HOME=/root/.config');
     expect(CONTAINER_CONFIG_MOUNT).toBe('/root/.config/asx');
+  });
+
+  it('overrides inherited /root XDG paths when execing as a vault user', () => {
+    const env = vaultUserExecEnv('personal', { AGENT_CLI_CREDENTIAL_STORE: 'file' });
+    expect(env.HOME).toBe('/home/personal');
+    expect(env.USER).toBe('personal');
+    expect(env.XDG_CONFIG_HOME).toBe('/home/personal/.config');
+    expect(env.XDG_CACHE_HOME).toBe('/home/personal/.cache');
+    expect(env.AGENT_CLI_CREDENTIAL_STORE).toBe('file');
+    expect(env.XDG_CONFIG_HOME).not.toBe('/root/.config');
   });
 
   it('recreates when the published port does not match the requested port', () => {
@@ -99,5 +111,15 @@ describe('vault container run plan', () => {
       hostDir,
     )).toBe(true);
     expect(bindsIncludeConfigMount(['asx-vault-home:/home'], hostDir)).toBe(false);
+  });
+
+  it('vaultHasBinary resolves bins via the container shell', async () => {
+    const ok = async () => ({ code: 0, stdout: '/usr/local/bin/grok\n', stderr: '' });
+    const missing = async () => ({ code: 1, stdout: '', stderr: '' });
+    const throwing = async () => { throw new Error('docker down'); };
+    await expect(vaultHasBinary('grok', ok)).resolves.toBe(true);
+    await expect(vaultHasBinary('grok', missing)).resolves.toBe(false);
+    await expect(vaultHasBinary('grok', throwing)).resolves.toBe(false);
+    await expect(vaultHasBinary('grok; evil', ok)).resolves.toBe(false);
   });
 });

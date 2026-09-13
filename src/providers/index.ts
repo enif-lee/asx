@@ -5,6 +5,7 @@ import { codexAdapter } from './codex.js';
 import { cursorAdapter } from './cursor.js';
 import { piAdapter } from './pi.js';
 import { agyAdapter } from './agy.js';
+import { devinAdapter } from './devin.js';
 
 // Registry
 const adapters: Record<string, ProviderAdapter> = {
@@ -17,6 +18,7 @@ const adapters: Record<string, ProviderAdapter> = {
   'pi': piAdapter,
   'agy': agyAdapter,
   'gemini': agyAdapter, // alias
+  'devin': devinAdapter,
 };
 
 export function getAdapter(name: string): ProviderAdapter {
@@ -31,7 +33,7 @@ export function listKnownProviders(): string[] {
 }
 
 // For proxy target resolution and cross detection
-export const KNOWN_TARGET_PROVIDERS = ['claude', 'codex', 'grok', 'zai', 'xai', 'openai', 'pi', 'agy'] as const;
+export const KNOWN_TARGET_PROVIDERS = ['claude', 'codex', 'grok', 'zai', 'xai', 'openai', 'pi', 'agy', 'cursor'] as const;
 export type KnownTarget = typeof KNOWN_TARGET_PROVIDERS[number];
 
 export function normalizeProvider(p: string | undefined): string | undefined {

@@ -311,6 +311,23 @@ export interface ExecVaultOptions {
   interactive?: boolean;
 }
 
+/**
+ * docker run sets XDG_CONFIG_HOME=/root/.config for the gateway.
+ * `docker exec -u <user>` inherits that, so CLIs write into /root and EACCES.
+ */
+export function vaultUserExecEnv(username: string, extra: Record<string, string> = {}): Record<string, string> {
+  const home = `/home/${username}`;
+  return {
+    HOME: home,
+    USER: username,
+    LOGNAME: username,
+    XDG_CONFIG_HOME: `${home}/.config`,
+    XDG_CACHE_HOME: `${home}/.cache`,
+    XDG_DATA_HOME: `${home}/.local/share`,
+    ...extra,
+  };
+}
+
 export async function execInVault(
   command: string[],
   opts: ExecVaultOptions = {},
@@ -320,8 +337,11 @@ export async function execInVault(
   if (opts.interactive) args.push('-it');
   if (opts.user) args.push('-u', opts.user);
   if (opts.cwd) args.push('-w', opts.cwd);
-  if (opts.env) {
-    for (const [k, v] of Object.entries(opts.env)) {
+  const env = opts.user && opts.user !== 'root'
+    ? vaultUserExecEnv(opts.user, opts.env)
+    : opts.env;
+  if (env) {
+    for (const [k, v] of Object.entries(env)) {
       args.push('-e', `${k}=${v}`);
     }
   }
@@ -346,5 +366,26 @@ export async function execInVault(
       stdout: err.stdout ?? '',
       stderr: err.stderr ?? err.message ?? '',
     };
+  }
+}
+
+export type VaultExecFn = (
+  command: string[],
+  opts?: ExecVaultOptions,
+  containerName?: string,
+) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+/** True when `bin` resolves on PATH inside the running vault container. */
+export async function vaultHasBinary(
+  bin: string,
+  exec: VaultExecFn = execInVault,
+  containerName = DEFAULT_VAULT_CONTAINER,
+): Promise<boolean> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(bin)) return false;
+  try {
+    const res = await exec(['sh', '-c', `command -v ${bin}`], {}, containerName);
+    return res.code === 0 && res.stdout.trim().length > 0;
+  } catch {
+    return false;
   }
 }

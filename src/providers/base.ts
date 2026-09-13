@@ -14,6 +14,18 @@ export interface ProviderAdapter {
   // Optional usage info string for terminal
   getUsage?(accountName?: string): Promise<string>;
 
+  // Structured quotas for the dashboard (preferred over parsing getUsage text
+  // when available): one entry per quota window, real windowStart enables
+  // correct pace/elapsed shading. Empty array when unknowable (gateway falls
+  // back to text parsing only when this method is absent).
+  getQuotas?(accountName: string): Promise<Array<{
+    label?: string;
+    used: number;
+    limit: number;
+    resetsAt?: string;
+    windowStart?: string;
+  }>>;
+
   // Clear the *local* provider session (keychain entry or file) without revoking server tokens.
   // Used by `asx login` to prepare for a fresh native login flow after saving the current one.
   clearCurrent?(): Promise<void>;

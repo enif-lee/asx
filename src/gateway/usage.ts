@@ -1,5 +1,6 @@
 import type { AccountUsageStats, QuotaWindow } from './types.js';
-import { formatResetRemaining, projectPace, type PaceProjection } from './pace.js';
+import { projectPace } from './pace.js';
+import { formatReset } from '../utils/bar.js';
 
 export interface UsageAccount {
   accountName: string;
@@ -9,6 +10,14 @@ export interface UsageAccount {
   label?: string;
 }
 
+export interface UsageWindowView {
+  label: string;
+  usedPct: number;
+  elapsedPct: number | null;
+  resetLabel: string;
+  note: string;
+}
+
 export interface UsageRow {
   accountName: string;
   provider: string;
@@ -16,15 +25,13 @@ export interface UsageRow {
   hasToken?: boolean;
   label?: string;
   requestCount: number;
-  quota: QuotaWindow | null;
-  pace: PaceProjection | null;
-  resetLabel: string;
-  barPct: number;
+  windows: UsageWindowView[];
   na: boolean;
 }
 
 /**
- * Build per-account usage rows. Token/request counters are never treated as a quota limit.
+ * Build per-account usage rows with one view per quota window.
+ * Token/request counters are never treated as a quota limit.
  */
 export function buildUsageRows(
   accounts: UsageAccount[],
@@ -34,16 +41,23 @@ export function buildUsageRows(
   const byName = new Map(stats.map((s) => [s.accountName, s]));
   return accounts.map((a) => {
     const s = byName.get(a.accountName);
-    const quota = s?.quota && s.quota.limit > 0 ? s.quota : null;
-    const pace = quota
-      ? projectPace({
-          used: quota.used,
-          limit: quota.limit,
-          resetsAt: quota.resetsAt,
-          windowStart: quota.windowStart,
-          now,
-        })
-      : null;
+    const quotas: QuotaWindow[] = (s?.quotas || []).filter((q) => q && q.limit > 0);
+    const windows: UsageWindowView[] = quotas.map((q) => {
+      const pace = projectPace({
+        used: q.used,
+        limit: q.limit,
+        resetsAt: q.resetsAt,
+        windowStart: q.windowStart,
+        now,
+      });
+      return {
+        label: q.label || '',
+        usedPct: Math.min(100, pace.utilization * 100),
+        elapsedPct: pace.evenPacePct ?? null,
+        resetLabel: q.resetsAt ? formatReset(q.resetsAt) : '',
+        note: pace.note,
+      };
+    });
     return {
       accountName: a.accountName,
       provider: a.provider,
@@ -51,11 +65,8 @@ export function buildUsageRows(
       hasToken: a.hasToken,
       label: a.label,
       requestCount: s?.requestCount ?? 0,
-      quota,
-      pace,
-      resetLabel: quota?.resetsAt ? formatResetRemaining(quota.resetsAt, now) : '',
-      barPct: pace ? Math.min(100, pace.utilization * 100) : 0,
-      na: !quota,
+      windows,
+      na: windows.length === 0,
     };
   });
 }
