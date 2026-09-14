@@ -12,9 +12,6 @@ import { isInVaultContainer } from '../utils/in-container.js';
 
 export { isInVaultContainer };
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_VAULT_CONTAINER = 'asx-vault';
@@ -75,14 +72,26 @@ async function imageHasGatewayLabel(imageName: string): Promise<boolean> {
 }
 
 function dockerBuildContext(): { dockerfilePath: string; projectRoot: string } {
+  const root = vaultProjectRoot();
   return {
-    dockerfilePath: path.resolve(__dirname, '../../docker/Dockerfile'),
-    projectRoot: path.resolve(__dirname, '../../'),
+    dockerfilePath: path.join(root, 'docker/Dockerfile'),
+    projectRoot: root,
   };
 }
 
 export function vaultProjectRoot(): string {
-  return dockerBuildContext().projectRoot;
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 8; i++) {
+    if (fs.existsSync(path.join(dir, GATEWAY_BUNDLE_FILE))) return path.dirname(dir);
+    if (
+      fs.existsSync(path.join(dir, 'package.json'))
+      && fs.existsSync(path.join(dir, 'dist', GATEWAY_BUNDLE_FILE))
+    ) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return process.cwd();
 }
 
 export function vaultImageInputPaths(projectRoot = vaultProjectRoot()): string[] {

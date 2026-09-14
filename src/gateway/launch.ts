@@ -76,10 +76,13 @@ const PRIVATE_INFERENCE_BINS = [
   'Contents/Resources/agent-local',
 ];
 
-/** Resolve Cursor Agent Local (`agent-local`). Stock `cursor-agent` cannot use a custom base-url. */
+/** Resolve Cursor Agent Local (`agent-local`). Stock `cursor-agent` (vault login) cannot use a custom base-url. */
 export function resolveCursorAgentLocal(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const override = (env.ASX_CURSOR_AGENT_LOCAL || '').trim();
-  if (override && fs.existsSync(override)) return override;
+  // ASX override, then cursor-local-acp's AGENT_LOCAL_COMMAND, then PATH names.
+  for (const key of ['ASX_CURSOR_AGENT_LOCAL', 'AGENT_LOCAL_COMMAND']) {
+    const override = (env[key] || '').trim();
+    if (override && fs.existsSync(override)) return override;
+  }
   for (const name of ['agent-local', 'cursor-agent-local']) {
     const found = whichFile(name, env.PATH);
     if (found) return found;

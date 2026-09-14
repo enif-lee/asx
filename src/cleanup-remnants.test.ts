@@ -82,7 +82,7 @@ describe('removed exec/sharing remnants', () => {
     const files = [
       path.join(repoRoot, 'README.md'),
       path.join(repoRoot, 'ARCHITECTURE.md'),
-      path.join(srcRoot, 'gateway', 'dashboard-html.ts'),
+      path.join(repoRoot, 'dashboard', 'src', 'App.tsx'),
     ];
     const banned = [
       'Per-profile sharing control',

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { assignChipLabels, filterModelGroups, groupModelsByRealId, modelGroupMatchesQuery } from './dashboard-models.js';
-import { generateDashboardHtml } from './dashboard-html.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defaultRoutePriority } from './route-priority.js';
 
 describe('groupModelsByRealId', () => {
@@ -159,20 +161,22 @@ describe('filterModelGroups', () => {
 });
 
 describe('dashboard models tab', () => {
-  const html = generateDashboardHtml(8080);
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+  const app = fs.readFileSync(path.join(root, 'dashboard/src/App.tsx'), 'utf8');
+  const api = fs.readFileSync(path.join(root, 'dashboard/src/lib/api.ts'), 'utf8');
+  const card = fs.readFileSync(path.join(root, 'dashboard/src/components/ModelCard.tsx'), 'utf8');
 
   it('renders a model card with name, id, and account chips', () => {
-    expect(html).toContain('model-card');
-    expect(html).toContain('model-chips');
-    expect(html).toContain('/api/model-groups');
-    expect(html).toContain('Search models, accounts, providers');
-    expect(html).toContain('model-search-count');
-    expect(html).toContain('clearModelSearch');
+    expect(card).toContain('model-card');
+    expect(card).toContain('model-chips');
+    expect(api).toContain('/api/model-groups');
+    expect(app).toContain('Search models, accounts, providers');
+    expect(app).toContain('model-search');
   });
 
   it('exposes backend-priority controls', () => {
-    expect(html).toContain('prio-enabled');
-    expect(html).toContain('/api/route-priority');
-    expect(html).toContain('chip-preferred');
+    expect(app).toContain('prio-enabled');
+    expect(api).toContain('/api/route-priority');
+    expect(card).toContain('preferred');
   });
 });

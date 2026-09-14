@@ -22,6 +22,7 @@ describe('Gateway Proxy Environment Launcher', () => {
     process.env.ASX_CURSOR_AGENT_LOCAL = dummy;
     try {
       expect(resolveCursorAgentLocal({ ASX_CURSOR_AGENT_LOCAL: dummy })).toBe(dummy);
+      expect(resolveCursorAgentLocal({ AGENT_LOCAL_COMMAND: dummy })).toBe(dummy);
       const plan = await planHostAgentLaunch('personal.codex', 'cursor', [], {
         gatewayUrl: 'http://127.0.0.1:8080',
       });
@@ -45,14 +46,17 @@ describe('Gateway Proxy Environment Launcher', () => {
   });
 
   it('errors clearly when agent-local is missing', async () => {
-    const prev = process.env.ASX_CURSOR_AGENT_LOCAL;
+    const prevAsx = process.env.ASX_CURSOR_AGENT_LOCAL;
+    const prevCmd = process.env.AGENT_LOCAL_COMMAND;
     delete process.env.ASX_CURSOR_AGENT_LOCAL;
+    delete process.env.AGENT_LOCAL_COMMAND;
     try {
       await expect(planHostAgentLaunch('personal.codex', 'cursor', [], {
         gatewayUrl: 'http://127.0.0.1:8080',
       })).rejects.toThrow(CURSOR_AGENT_LOCAL_HINT);
     } finally {
-      if (prev != null) process.env.ASX_CURSOR_AGENT_LOCAL = prev;
+      if (prevAsx != null) process.env.ASX_CURSOR_AGENT_LOCAL = prevAsx;
+      if (prevCmd != null) process.env.AGENT_LOCAL_COMMAND = prevCmd;
     }
   });
 

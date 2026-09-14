@@ -1,3 +1,6 @@
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { startGatewayServer, type GatewayHandle } from './server.js';
 
@@ -5,6 +8,10 @@ describe('Central Gateway Server', () => {
   let gateway: GatewayHandle;
 
   beforeAll(async () => {
+    const index = path.resolve('dist/dashboard/index.html');
+    if (!fs.existsSync(index)) {
+      execSync('./node_modules/.bin/vite build --config dashboard/vite.config.ts', { stdio: 'inherit' });
+    }
     gateway = await startGatewayServer({ port: 9988, host: '127.0.0.1' });
   });
 
@@ -51,23 +58,41 @@ describe('Central Gateway Server', () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html.toLowerCase()).toContain('asx gateway');
-    expect(html).toContain('Accounts');
+    expect(html).toContain('id="root"');
     expect(html).not.toContain('tab-btn-usage');
-    expect(html).toContain('usage-bar-track');
     expect(html).not.toContain('id="tab-usage"');
-    expect(html).toMatch(/\.status\s*\{[^}]*color:\s*var\(--ok\)/);
-    expect(html).toMatch(/\.status\.off\s*\{[^}]*color:\s*var\(--danger\)/);
+    expect(html).toMatch(/\/dashboard\/assets\//);
   });
 
-  it('serves dashboard html twice with the same usage bar structure', async () => {
+  it('serves dashboard assets that include Accounts and usage-bar markup', async () => {
+    const page = await fetch(`${gateway.url}/dashboard`);
+    const html = await page.text();
+    const jsMatch = html.match(/src="(\/dashboard\/assets\/[^"]+\.js)"/);
+    expect(jsMatch).toBeTruthy();
+    const jsRes = await fetch(`${gateway.url}${jsMatch![1]}`);
+    expect(jsRes.status).toBe(200);
+    const js = await jsRes.text();
+    expect(js).toContain('Accounts');
+    expect(js).toContain('Virtual Models');
+    expect(js).toContain('usage-bar-track');
+    expect(js).toContain('usage-bar-fill');
+    expect(js).toContain('/api/usage');
+    expect(js).toContain('/api/model-groups');
+    expect(js).toContain('/healthz');
+    const root = await fetch(`${gateway.url}/`);
+    expect(root.status).toBe(200);
+    expect(await root.text()).toContain('id="root"');
+  });
+
+  it('serves dashboard html twice with the same React shell', async () => {
     const a = await fetch(`${gateway.url}/dashboard`);
     const b = await fetch(`${gateway.url}/dashboard`);
     const ha = await a.text();
     const hb = await b.text();
     expect(a.status).toBe(200);
     expect(b.status).toBe(200);
-    expect(ha).toContain('usage-bar-fill');
-    expect(hb).toContain('usage-bar-fill');
+    expect(ha).toContain('id="root"');
+    expect(hb).toContain('id="root"');
     expect(ha).toBe(hb);
   });
 
