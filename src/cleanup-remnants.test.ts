@@ -19,6 +19,22 @@ function walkFiles(dir: string, acc: string[] = []): string[] {
 }
 
 describe('removed exec/sharing remnants', () => {
+  it('does not bake OAuth harnesses or npm ci into the vault image', () => {
+    const df = fs.readFileSync(path.join(repoRoot, 'docker', 'Dockerfile'), 'utf8');
+    expect(df).not.toMatch(/ensure-harnesses/);
+    expect(df).not.toMatch(/npm ci/);
+    expect(df).toContain('asx-gateway.mjs');
+    const bundler = fs.readFileSync(path.join(repoRoot, 'scripts', 'bundle-gateway.mjs'), 'utf8');
+    expect(bundler).toContain('vite');
+    expect(bundler).not.toContain('esbuild');
+    expect(bundler).not.toContain('@rspack/core');
+    const vite = fs.readFileSync(path.join(repoRoot, 'vite.config.ts'), 'utf8');
+    expect(vite).toContain('asx-gateway.mjs');
+    expect(vite).toContain("ssr: true");
+    const bin = fs.readFileSync(path.join(srcRoot, 'gateway', 'bin.ts'), 'utf8');
+    expect(bin).not.toMatch(/ensureOAuthHarnesses/);
+  });
+
   it('does not ship exec-args, share-symlink, or agent-home modules', () => {
     expect(fs.existsSync(path.join(srcRoot, 'exec-args.ts'))).toBe(false);
     expect(fs.existsSync(path.join(srcRoot, 'exec-args.test.ts'))).toBe(false);

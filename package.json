@@ -20,9 +20,10 @@
   },
   "scripts": {
     "test": "vitest run",
-    "build": "tsc --build && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "build": "tsc --noEmit && node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && vite build --mode cli && vite build --mode gateway && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "build:gateway": "vite build --mode gateway",
     "build:desktop": "swiftc -O -framework Cocoa -framework WebKit desktop/main.swift -o desktop/asx-menubar",
-    "dev": "tsx src/cli.ts",
+    "dev": "vite-node src/cli.ts",
     "prepare": "npm run build",
     "start": "node dist/cli.js"
   },
@@ -49,8 +50,9 @@
     "@types/fs-extra": "^11.0.4",
     "@types/node": "^26.0.1",
     "fs-extra": "^11.3.5",
-    "tsx": "^4.22.4",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.9"
+    "vite": "^8.3.0",
+    "vite-node": "^6.0.0",
+    "vitest": "^5.0.0"
   }
 }

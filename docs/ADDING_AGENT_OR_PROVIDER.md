@@ -78,7 +78,7 @@ Launched harnesses run on the host pointed at the gateway; only `asx login` (vau
 
 ## Native Agent Configuration
 
-If ASX launches a new native CLI through the gateway, register its harness id in `src/cli-surface.ts` (`HARNESS_IDS`), add launch support in `src/gateway/launch.ts`, and ensure its login binary is available in the vault image (`src/engine/harness-install.ts` recipes + `docker/Dockerfile`):
+If ASX launches a new native CLI through the gateway, register its harness id in `src/cli-surface.ts` (`HARNESS_IDS`), add launch support in `src/gateway/launch.ts`, and add a lazy vault install recipe in `src/engine/harness-install.ts` (installed on `asx login`, not baked into the Docker image):
 
 Checklist:
 
@@ -195,7 +195,7 @@ npm run build
 - Provider is registered.
 - Native agent target is normalized if users can type it.
 - Profile credentials are stored through `secure-store.ts`.
-- Vault login works: `resolveVaultLoginPlan()` mapping, container credential path, and a harness installer recipe (npm package, curl installer, or install script) so `asx login` succeeds in the vault image.
+- Vault login works: `resolveVaultLoginPlan()` mapping, container credential path, and a lazy harness installer recipe (npm package, curl installer, or install script) so `asx login` installs the CLI into `/opt/asx-harnesses` on first use.
 - Native config writes stay inside the vault; the gateway serves credentials to host harnesses.
 - Proxy adapter is registered for each supported role: agent, backend, or both.
 - Model choices appear through `/models` and `/v1/models`.

@@ -1,7 +1,3 @@
-# Build context is only the files the Dockerfile copies. Sending node_modules
-# (~90MB+) and src/ on every `docker build` is why rebuilds felt stuck.
+# Image copies only the bundled gateway. Everything else stays on the host.
 *
-!package.json
-!package-lock.json
-!dist
-!dist/**
+!dist/asx-gateway.mjs

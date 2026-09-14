@@ -3,6 +3,21 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+/** Persistent prefix inside the vault container. Empty on the host. */
+export function harnessPrefix(): string {
+  return (process.env.ASX_HARNESS_PREFIX || '').trim();
+}
+
+export function harnessBinDir(): string {
+  const prefix = harnessPrefix();
+  return prefix ? `${prefix}/bin` : '/usr/local/bin';
+}
+
+export function harnessShareDir(): string {
+  const prefix = harnessPrefix();
+  return prefix ? `${prefix}/share` : '/usr/local/share';
+}
+
 /** Canonical OAuth auth-CLI ids that must be ensurable inside the vault container. */
 export const OAUTH_HARNESS_IDS = ['claude', 'codex', 'grok', 'agy', 'pi', 'cursor', 'devin'] as const;
 export type OAuthHarnessId = (typeof OAUTH_HARNESS_IDS)[number];
@@ -75,6 +90,15 @@ export interface HarnessEnsureResult {
   installed?: boolean;
 }
 
+export type HarnessEnsureEvent =
+  | { type: 'check'; id: string; bin: string }
+  | { type: 'present'; id: string; bin: string; path: string }
+  | { type: 'install'; id: string; bin: string; method: 'npm' | 'curl'; detail: string }
+  | { type: 'installed'; id: string; bin: string; path?: string }
+  | { type: 'failed'; id: string; bin: string; error: string };
+
+export type HarnessEnsureReporter = (event: HarnessEnsureEvent) => void;
+
 const SAFE_BIN = /^[a-zA-Z0-9._-]+$/;
 
 async function defaultWhich(bin: string): Promise<string | null> {
@@ -89,7 +113,15 @@ async function defaultWhich(bin: string): Promise<string | null> {
 }
 
 async function defaultNpmInstall(pkg: string): Promise<void> {
-  await execFileAsync('npm', ['install', '-g', pkg], { timeout: 180_000 });
+  const prefix = harnessPrefix();
+  const args = prefix
+    ? ['install', '-g', '--prefix', prefix, pkg]
+    : ['install', '-g', pkg];
+  if (prefix) {
+    const fs = await import('node:fs');
+    fs.mkdirSync(`${prefix}/bin`, { recursive: true });
+  }
+  await execFileAsync('npm', args, { timeout: 180_000 });
 }
 
 /** Official installer: ~/.local/bin/{agent,cursor-agent}. Copy into /usr/local so vault users can exec it. */
@@ -102,7 +134,7 @@ export async function installCursorCli(): Promise<void> {
   const path = await import('node:path');
   const home = process.env.HOME || '/root';
   const srcShare = path.join(home, '.local', 'share', 'cursor-agent');
-  const destShare = '/usr/local/share/cursor-agent';
+  const destShare = `${harnessShareDir()}/cursor-agent`;
   let bin = path.join(home, '.local', 'bin', 'cursor-agent');
   try {
     if (fs.existsSync(srcShare) && fs.existsSync('/usr/local/share')) {
@@ -118,7 +150,7 @@ export async function installCursorCli(): Promise<void> {
     if (!fs.existsSync(bin)) return;
     try { fs.chmodSync(path.dirname(bin), 0o755); } catch {}
     for (const name of ['cursor-agent', 'agent']) {
-      const dest = path.join('/usr/local/bin', name);
+      const dest = path.join(harnessBinDir(), name);
       try {
         fs.rmSync(dest, { force: true });
         fs.symlinkSync(bin, dest);
@@ -157,7 +189,7 @@ export async function installDevinCli(): Promise<void> {
     return;
   }
   try {
-    const dest = path.join('/usr/local/bin', 'devin');
+    const dest = path.join(harnessBinDir(), 'devin');
     fs.copyFileSync(bin, dest);
     try { fs.chmodSync(dest, 0o755); } catch {}
   } catch { /* non-root tests */ }
@@ -190,9 +222,11 @@ export async function normalizeGrokBinaries(
 
 export async function installGrokCli(
   runInstaller: () => Promise<void> = async () => {
+    const fs = await import('node:fs');
+    fs.mkdirSync(harnessBinDir(), { recursive: true });
     await execFileAsync('bash', ['-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'], {
       timeout: 300_000,
-      env: { ...process.env, GROK_BIN_DIR: '/usr/local/bin' },
+      env: { ...process.env, GROK_BIN_DIR: harnessBinDir() },
     });
   },
 ): Promise<void> {
@@ -204,8 +238,8 @@ export async function installGrokCli(
   }
 
   const fs = await import('node:fs');
-  const bin = '/usr/local/bin/grok';
-  const alias = '/usr/local/bin/agent';
+  const bin = `${harnessBinDir()}/grok`;
+  const alias = `${harnessBinDir()}/agent`;
   try {
     await normalizeGrokBinaries(bin, alias);
   } catch (copyError) {
@@ -245,7 +279,7 @@ export async function installAgyCli(): Promise<void> {
     return;
   }
   try {
-    const dest = path.join('/usr/local/bin', 'agy');
+    const dest = path.join(harnessBinDir(), 'agy');
     fs.copyFileSync(bin, dest);
     try { fs.chmodSync(dest, 0o755); } catch {}
   } catch { /* non-root tests */ }
@@ -263,7 +297,11 @@ async function defaultRunScript(script: string): Promise<void> {
  * Ensure a single backend's auth CLI. API-token and unknown backends are skipped
  * without invoking which/npm.
  */
-export async function ensureHarness(backend: string, io: HarnessIO = defaultHarnessIO()): Promise<HarnessEnsureResult> {
+export async function ensureHarness(
+  backend: string,
+  io: HarnessIO = defaultHarnessIO(),
+  report?: HarnessEnsureReporter,
+): Promise<HarnessEnsureResult> {
   const recipe = resolveHarnessRecipe(backend);
   if (!recipe || recipe.kind !== 'oauth') {
     return {
@@ -274,82 +312,70 @@ export async function ensureHarness(backend: string, io: HarnessIO = defaultHarn
     };
   }
 
+  report?.({ type: 'check', id: recipe.id, bin: recipe.bin });
   const existing = await io.which(recipe.bin);
   if (existing) {
+    report?.({ type: 'present', id: recipe.id, bin: recipe.bin, path: existing });
     return { id: recipe.id, bin: recipe.bin, skipped: false, path: existing, installed: false };
   }
 
-  if (recipe.npmPackage) {
-    await io.npmInstall(recipe.npmPackage);
-    const installed = await io.which(recipe.bin);
+  const finish = async (installed: boolean): Promise<HarnessEnsureResult> => {
+    const path = await io.which(recipe.bin);
+    if (installed) report?.({ type: 'installed', id: recipe.id, bin: recipe.bin, path: path || undefined });
     return {
       id: recipe.id,
       bin: recipe.bin,
       skipped: false,
-      path: installed || undefined,
-      installed: true,
+      path: path || undefined,
+      installed,
     };
-  }
+  };
 
-  if (recipe.installer === 'cursor-cli' && io.installCursorCli) {
-    await io.installCursorCli();
-    const installed = await io.which(recipe.bin);
-    return {
-      id: recipe.id,
-      bin: recipe.bin,
-      skipped: false,
-      path: installed || undefined,
-      installed: true,
-    };
-  }
+  const fail = (err: unknown): never => {
+    const error = err instanceof Error ? err.message : String(err);
+    report?.({ type: 'failed', id: recipe.id, bin: recipe.bin, error });
+    throw err;
+  };
 
-  if (recipe.installer === 'devin-cli' && io.installDevinCli) {
-    await io.installDevinCli();
-    const installed = await io.which(recipe.bin);
-    return {
-      id: recipe.id,
-      bin: recipe.bin,
-      skipped: false,
-      path: installed || undefined,
-      installed: true,
-    };
-  }
+  try {
+    if (recipe.npmPackage) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'npm', detail: recipe.npmPackage });
+      await io.npmInstall(recipe.npmPackage);
+      return await finish(true);
+    }
 
-  if (recipe.installer === 'grok-cli' && io.installGrokCli) {
-    await io.installGrokCli();
-    const installed = await io.which(recipe.bin);
-    return {
-      id: recipe.id,
-      bin: recipe.bin,
-      skipped: false,
-      path: installed || undefined,
-      installed: true,
-    };
-  }
+    if (recipe.installer === 'cursor-cli' && io.installCursorCli) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'curl', detail: 'cursor.com/install' });
+      await io.installCursorCli();
+      return await finish(true);
+    }
 
-  if (recipe.installer === 'agy-cli' && io.installAgyCli) {
-    await io.installAgyCli();
-    const installed = await io.which(recipe.bin);
-    return {
-      id: recipe.id,
-      bin: recipe.bin,
-      skipped: false,
-      path: installed || undefined,
-      installed: true,
-    };
-  }
+    if (recipe.installer === 'devin-cli' && io.installDevinCli) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'curl', detail: 'cli.devin.ai/install.sh' });
+      await io.installDevinCli();
+      return await finish(true);
+    }
 
-  // Generic script fallback (e.g. per-user vault installs via runScript).
-  if (recipe.installScript && io.runScript) {
-    await io.runScript(recipe.installScript);
-    const installed = await io.which(recipe.bin);
-    return {
-      id: recipe.id,
-      bin: recipe.bin,
-      skipped: false,
-      path: installed || undefined,
-      installed: true,
-    };
+    if (recipe.installer === 'grok-cli' && io.installGrokCli) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'curl', detail: 'x.ai/cli/install.sh' });
+      await io.installGrokCli();
+      return await finish(true);
+    }
+
+    if (recipe.installer === 'agy-cli' && io.installAgyCli) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'curl', detail: 'antigravity.google/cli/install.sh' });
+      await io.installAgyCli();
+      return await finish(true);
+    }
+
+    // Generic script fallback (e.g. per-user vault installs via runScript).
+    if (recipe.installScript && io.runScript) {
+      report?.({ type: 'install', id: recipe.id, bin: recipe.bin, method: 'curl', detail: recipe.installScript });
+      await io.runScript(recipe.installScript);
+      return await finish(true);
+    }
+  } catch (err) {
+    fail(err);
   }
 
   return { id: recipe.id, bin: recipe.bin, skipped: false, reason: 'binary-missing-no-recipe' };

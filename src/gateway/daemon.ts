@@ -26,7 +26,7 @@ async function containerGatewayReady(port: number): Promise<boolean> {
 /**
  * Start the gateway by ensuring the vault container is running.
  * Success requires the vault container to own the published port — a leftover
- * host `node dist/gateway/bin.js` answering /healthz is not enough.
+ * host `node dist/asx-gateway.mjs` answering /healthz is not enough.
  */
 export async function startGatewayDaemon(port = 8080): Promise<boolean> {
   await killHostGatewayListeners(port);

@@ -197,8 +197,70 @@ describe('performVaultLogin — shipped command path', () => {
 
   it('exposes a PATH that includes the image npm global bin', () => {
     expect(VAULT_LOGIN_PATH.split(':')).toContain('/usr/local/bin');
+    expect(VAULT_LOGIN_PATH.split(':')).toContain('/opt/asx-harnesses/bin');
     expect(resolveHarnessRecipe('grok')).toMatchObject({ bin: 'grok', installer: 'grok-cli' });
   });
+});
+
+describe('performVaultLogin harness progress', () => {
+  it('always ensure()s so install/present events can be reported', async () => {
+    const events: string[] = [];
+    let ensured = false;
+    const mock = io({
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      which: async (bin) => `/opt/asx-harnesses/bin/${bin}`,
+      ensure: async () => {
+        ensured = true;
+        return { id: 'claude', bin: 'claude', skipped: false, path: '/opt/asx-harnesses/bin/claude', installed: false };
+      },
+    });
+    await performVaultLogin('claude', { vaultUser: 'alice', io: mock, onEnsure: (e) => events.push(e.type) });
+    expect(ensured).toBe(true);
+    // custom io.ensure is used as-is; reporter is for the default IO path
+    expect(events).toEqual([]);
+  });
+});
+
+describe('harness volume persistence (optional live docker)', () => {
+  it('keeps /opt/asx-harnesses across docker restart', async () => {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    try {
+      await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], { timeout: 4000 });
+    } catch {
+      return;
+    }
+    let status = '';
+    try {
+      const { stdout } = await execFileAsync('docker', ['inspect', '--format', '{{.State.Status}}', 'asx-vault'], { timeout: 4000 });
+      status = stdout.trim();
+    } catch {
+      return;
+    }
+    if (status !== 'running') return;
+
+    const { stdout: mounts } = await execFileAsync('docker', ['inspect', '--format', '{{json .Mounts}}', 'asx-vault'], { timeout: 4000 });
+    expect(mounts).toContain('/opt/asx-harnesses');
+    expect(mounts).toContain('asx-vault-harnesses');
+
+    const marker = `/opt/asx-harnesses/.asx-persist-${Date.now()}`;
+    const write = await execFileAsync('docker', ['exec', 'asx-vault', 'sh', '-c', `echo persist > ${marker}`], { timeout: 8000 });
+    expect(write.stderr || '').toBe('');
+
+    await execFileAsync('docker', ['restart', '-t', '2', 'asx-vault'], { timeout: 20_000 });
+    for (let i = 0; i < 20; i++) {
+      try {
+        const { stdout } = await execFileAsync('docker', ['inspect', '--format', '{{.State.Running}}', 'asx-vault'], { timeout: 4000 });
+        if (stdout.trim() === 'true') break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    const { stdout: cat } = await execFileAsync('docker', ['exec', 'asx-vault', 'cat', marker], { timeout: 8000 });
+    expect(cat.trim()).toBe('persist');
+    await execFileAsync('docker', ['exec', 'asx-vault', 'rm', '-f', marker], { timeout: 8000 }).catch(() => {});
+  }, 30_000);
 });
 
 describe('vault PATH inside a running container (optional)', () => {

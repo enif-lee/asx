@@ -28,6 +28,7 @@ import {
   writeVaultCredential,
 } from './docker/index.js';
 import { performVaultLogin, resolveVaultLoginPlan } from './docker/vault-login.js';
+import { reportHarnessEnsure } from './utils/progress.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
@@ -365,7 +366,11 @@ async function runVaultLoginFlow(
       console.log(chalk.cyan(`[asx vault] Launching login for ${vaultUser} in container...`));
       console.log(chalk.gray(`Command: docker exec -it -u ${vaultUser} -e PATH=... asx-vault ${plan.argv.join(' ')}`));
 
-      const res = await performVaultLogin(provider, { name: targetName, vaultUser });
+      const res = await performVaultLogin(provider, {
+        name: targetName,
+        vaultUser,
+        onEnsure: reportHarnessEnsure,
+      });
       if (res.error && /not installed|command not found/i.test(res.error)) {
         console.error(chalk.red(res.error));
         return null;

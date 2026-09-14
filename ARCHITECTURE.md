@@ -283,10 +283,12 @@ Cursor changes its schema — verify a cursor-backed run before relying on it.
 `asx start` brings up the Docker vault container, which hosts the ASX gateway
 (`src/gateway/server.ts`) on 127.0.0.1:8080. The gateway serves the dashboard,
 per-account quota (`/api/usage`), virtual models (`/v1/models`), and proxied
-inference for launched harnesses. The vault image caches OS packages and auth
-CLIs; host `dist/` is bind-mounted so JS edits restart the gateway instead of
-rebuilding the image. Image rebuilds only when the Dockerfile, npm lockfile, or
-harness installer recipes change.
+inference for launched harnesses. The vault image is OS + Node + a single
+Vite/Rolldown bundle (`dist/asx-gateway.mjs`); OAuth CLIs are installed lazily
+on `asx login` into the `/opt/asx-harnesses` volume. Host `dist/` is
+bind-mounted so JS edits restart the gateway instead of rebuilding the image.
+Image rebuilds only when the Dockerfile changes. Production builds go through
+Vite 8 (Rolldown), not tsc emit, rspack, or esbuild.
 
 `asx [harness]` (claude, codex, agy, grok, pi) ensures the gateway is running,
 injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),

@@ -15,6 +15,7 @@ describe('gateway port ownership helpers', () => {
   it('marks leftover host node gateway listeners for replacement', () => {
     expect(shouldKillHostGatewayListener('node')).toBe(true);
     expect(shouldKillHostGatewayListener('node dist/gateway/bin.js')).toBe(true);
+    expect(shouldKillHostGatewayListener('node dist/asx-gateway.mjs')).toBe(true);
   });
 
   it('parses lsof -F pc listen table used to find host squatters', () => {

@@ -2,6 +2,8 @@ FROM node:20-bookworm-slim
 
 LABEL asx.gateway="1"
 
+# OS tools only. OAuth CLIs (claude/codex/grok/…) install lazily on `asx login`
+# into the /opt/asx-harnesses volume — they are not baked into this image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
@@ -12,28 +14,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN echo "%sudo ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+RUN echo "%sudo ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+    && mkdir -p /opt/asx-harnesses/bin /opt/asx-harnesses/.local/bin /app/dist
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts
-
-# Harness CLIs are the expensive layer (~minutes, gigabytes). Copy only the
-# installer so a JS-only app change does not reinstall claude/codex/grok/….
-COPY dist/engine/harness-install.js dist/engine/ensure-harnesses.js ./dist/engine/
-RUN node dist/engine/ensure-harnesses.js
-
-# App JS. `asx start` bind-mounts host dist over this so local edits skip rebuild.
-COPY dist ./dist
+COPY dist/asx-gateway.mjs /app/dist/asx-gateway.mjs
 
 ENV ASX_IN_CONTAINER=1
 ENV ASX_GATEWAY_HOST=0.0.0.0
 ENV ASX_GATEWAY_PORT=8080
-ENV PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+ENV ASX_HARNESS_PREFIX=/opt/asx-harnesses
+ENV PATH="/opt/asx-harnesses/bin:/opt/asx-harnesses/.local/bin:/usr/local/bin:/root/.local/bin:${PATH}"
 ENV AGENT_CLI_CREDENTIAL_STORE=file
 
 EXPOSE 8080
 
-# Gateway HTTP server is PID 1.
-CMD ["node", "dist/gateway/bin.js"]
+# Single bundled gateway. `asx start` bind-mounts host dist over /app/dist.
+CMD ["node", "/app/dist/asx-gateway.mjs"]

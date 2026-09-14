@@ -8,6 +8,7 @@ import {
   publishedPortFromBindings,
   bindsIncludeConfigMount,
   bindsIncludeDistMount,
+  bindsIncludeHarnessMount,
   hashImageInputs,
   imageInputsStale,
   shouldRebuildVaultImage,
@@ -23,12 +24,16 @@ import {
 import { getAsxConfigDir } from '../utils/platform.js';
 
 describe('vault container run plan', () => {
-  it('keeps docker build context to package files and dist', () => {
+  it('keeps docker build context to the single gateway bundle', () => {
     const ignore = fs.readFileSync(path.resolve(__dirname, '../../.dockerignore'), 'utf8');
     expect(ignore).toMatch(/^\*\s*$/m);
-    expect(ignore).toContain('!dist');
-    expect(ignore).toContain('!package.json');
+    expect(ignore).toContain('!dist/asx-gateway.mjs');
+    expect(ignore).not.toContain('!package.json');
     expect(ignore).not.toContain('!node_modules');
+    const df = fs.readFileSync(path.resolve(__dirname, '../../docker/Dockerfile'), 'utf8');
+    expect(df).toContain('asx-gateway.mjs');
+    expect(df).not.toMatch(/ensure-harnesses|npm ci/);
+    expect(df).toContain('ASX_HARNESS_PREFIX=/opt/asx-harnesses');
   });
 
   it('bind-mounts the host ASX config dir at the Linux path the gateway reads', () => {
@@ -37,11 +42,14 @@ describe('vault container run plan', () => {
     expect(args).toContain('-v');
     expect(args).toContain(`${hostDir}:${CONTAINER_CONFIG_MOUNT}`);
     expect(args.some((a) => a.includes(`${CONTAINER_DIST_MOUNT}:ro`))).toBe(true);
+    expect(args.some((a) => a.includes('asx-vault-harnesses:/opt/asx-harnesses'))).toBe(true);
+    expect(bindsIncludeHarnessMount(args.filter((a) => a.includes(':/opt/asx-harnesses')))).toBe(true);
     expect(args).toContain(`${DEFAULT_VAULT_VOLUME}:/home`);
     expect(args).toContain('127.0.0.1:8080:8080');
     expect(args).toContain('XDG_CONFIG_HOME=/root/.config');
     expect(CONTAINER_CONFIG_MOUNT).toBe('/root/.config/asx');
     expect(VAULT_DEFAULT_PATH.split(':')).toContain('/usr/local/bin');
+    expect(VAULT_DEFAULT_PATH.split(':')).toContain('/opt/asx-harnesses/bin');
   });
 
   it('overrides inherited /root XDG paths when execing as a vault user', () => {
@@ -51,6 +59,7 @@ describe('vault container run plan', () => {
     expect(env.XDG_CONFIG_HOME).toBe('/home/personal/.config');
     expect(env.XDG_CACHE_HOME).toBe('/home/personal/.cache');
     expect(env.AGENT_CLI_CREDENTIAL_STORE).toBe('file');
+    expect(env.PATH).toContain('/opt/asx-harnesses/bin');
     expect(env.XDG_CONFIG_HOME).not.toBe('/root/.config');
   });
 
@@ -118,6 +127,19 @@ describe('vault container run plan', () => {
     })).toBe('restart');
   });
 
+  it('recreates a running container that is missing the harness volume', () => {
+    expect(planVaultContainerAction({
+      exists: true,
+      status: 'running',
+      labeled: true,
+      publishedPort: 8080,
+      hasConfigMount: true,
+      hasDistMount: true,
+      hasHarnessMount: false,
+      requestedPort: 8080,
+    })).toBe('recreate');
+  });
+
   it('recreates a running container that is missing the dist bind-mount', () => {
     expect(planVaultContainerAction({
       exists: true,
@@ -173,17 +195,14 @@ describe('vault container run plan', () => {
     expect(bindsIncludeDistMount(['asx-vault-home:/home'], distDir)).toBe(false);
   });
 
-  it('latestDistJsMtimeMs walks nested js files', () => {
+  it('latestDistJsMtimeMs uses the gateway bundle mtime only', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-dist-mtime-'));
     fs.mkdirSync(path.join(dir, 'gateway'), { recursive: true });
-    const older = path.join(dir, 'gateway', 'bin.js');
-    const newer = path.join(dir, 'gateway', 'dashboard-html.js');
-    fs.writeFileSync(older, '1');
-    fs.writeFileSync(newer, '2');
-    const t0 = Date.now() - 60_000;
-    fs.utimesSync(older, t0 / 1000, t0 / 1000);
+    fs.writeFileSync(path.join(dir, 'gateway', 'bin.js'), 'old');
+    const bundle = path.join(dir, 'asx-gateway.mjs');
+    fs.writeFileSync(bundle, 'bundle');
     const t1 = Date.now();
-    fs.utimesSync(newer, t1 / 1000, t1 / 1000);
+    fs.utimesSync(bundle, t1 / 1000, t1 / 1000);
     expect(latestDistJsMtimeMs(dir)).toBeGreaterThanOrEqual(t1 - 2000);
     fs.rmSync(dir, { recursive: true, force: true });
   });

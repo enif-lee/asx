@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   ensureHarness,
   ensureOAuthHarnesses,
+  harnessBinDir,
+  harnessPrefix,
   normalizeGrokBinaries,
   oauthHarnessIds,
   shouldEnsureHarness,
@@ -10,6 +12,18 @@ import {
 } from './harness-install.js';
 
 describe('harness install policy', () => {
+  it('points vault installs at ASX_HARNESS_PREFIX when set', () => {
+    const prev = process.env.ASX_HARNESS_PREFIX;
+    delete process.env.ASX_HARNESS_PREFIX;
+    expect(harnessPrefix()).toBe('');
+    expect(harnessBinDir()).toBe('/usr/local/bin');
+    process.env.ASX_HARNESS_PREFIX = '/opt/asx-harnesses';
+    expect(harnessPrefix()).toBe('/opt/asx-harnesses');
+    expect(harnessBinDir()).toBe('/opt/asx-harnesses/bin');
+    if (prev === undefined) delete process.env.ASX_HARNESS_PREFIX;
+    else process.env.ASX_HARNESS_PREFIX = prev;
+  });
+
   it('treats claude, codex, grok, agy, pi, cursor, and devin as OAuth ensure-targets', () => {
     expect(oauthHarnessIds()).toEqual(['claude', 'codex', 'grok', 'agy', 'pi', 'cursor', 'devin']);
     for (const id of oauthHarnessIds()) {
@@ -29,6 +43,31 @@ describe('harness install policy', () => {
     expect(shouldEnsureHarness('zai')).toBe(false);
     expect(resolveHarnessRecipe('zai')?.kind).toBe('api-token');
     expect(oauthHarnessIds()).not.toContain('zai');
+  });
+
+  it('reports check/present when the binary already exists', async () => {
+    const events: string[] = [];
+    const io: HarnessIO = {
+      which: async () => '/opt/asx-harnesses/bin/claude',
+      npmInstall: async () => { throw new Error('should not install'); },
+    };
+    const result = await ensureHarness('claude', io, (e) => events.push(e.type));
+    expect(result.installed).toBe(false);
+    expect(result.path).toBe('/opt/asx-harnesses/bin/claude');
+    expect(events).toEqual(['check', 'present']);
+  });
+
+  it('reports install/installed for a missing npm harness', async () => {
+    const events: Array<{ type: string; detail?: string }> = [];
+    let have = false;
+    const io: HarnessIO = {
+      which: async () => (have ? '/opt/asx-harnesses/bin/codex' : null),
+      npmInstall: async () => { have = true; },
+    };
+    const result = await ensureHarness('codex', io, (e) => events.push({ type: e.type, detail: e.type === 'install' ? e.detail : undefined }));
+    expect(result.installed).toBe(true);
+    expect(events.map((e) => e.type)).toEqual(['check', 'install', 'installed']);
+    expect(events[1].detail).toBe('@openai/codex');
   });
 
   it('ensureHarness skips zai without invoking which or npm', async () => {

@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import type { VaultStatus, VaultInfo, DockerExecResult } from './types.js';
 import { getAsxConfigDir } from '../utils/platform.js';
 import { killHostGatewayListeners } from './port-lock.js';
+import { isInVaultContainer } from '../utils/in-container.js';
+
+export { isInVaultContainer };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,29 +20,24 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_VAULT_CONTAINER = 'asx-vault';
 export const DEFAULT_VAULT_IMAGE = 'asx-vault:latest';
 export const DEFAULT_VAULT_VOLUME = 'asx-vault-home';
+/** Persistent prefix for lazy-installed OAuth CLIs (survives image rebuilds). */
+export const DEFAULT_VAULT_HARNESS_VOLUME = 'asx-vault-harnesses';
+export const VAULT_HARNESS_PREFIX = '/opt/asx-harnesses';
+export const GATEWAY_BUNDLE_FILE = 'asx-gateway.mjs';
 
 export const GATEWAY_IMAGE_LABEL = 'asx.gateway';
 export const GATEWAY_IMAGE_LABEL_VALUE = '1';
-/** Content hash of Dockerfile + lockfile + harness installer. Image rebuilds only when this changes. */
+/** Content hash of the Dockerfile. Image rebuilds only when the image recipe changes. */
 export const IMAGE_INPUTS_LABEL = 'asx.image-inputs';
 
 /** Linux path where the in-container gateway expects ASX config (accounts.json, profiles). */
 export const CONTAINER_CONFIG_MOUNT = '/root/.config/asx';
-/** Host `dist/` overlay so JS edits do not rebuild the harness layer. */
+/** Host `dist/` overlay so JS edits do not rebuild the image. */
 export const CONTAINER_DIST_MOUNT = '/app/dist';
+export const CONTAINER_HARNESS_MOUNT = VAULT_HARNESS_PREFIX;
 
 export function getHostVaultDir(): string {
   return path.join(os.homedir(), '.asx', 'docker-vault');
-}
-
-/** True when this process is the vault container (gateway PID 1 / auth engine). */
-export function isInVaultContainer(): boolean {
-  if (process.env.ASX_IN_CONTAINER === '1') return true;
-  try {
-    return fs.existsSync('/.dockerenv');
-  } catch {
-    return false;
-  }
 }
 
 export async function isDockerAvailable(): Promise<boolean> {
@@ -88,13 +86,7 @@ export function vaultProjectRoot(): string {
 }
 
 export function vaultImageInputPaths(projectRoot = vaultProjectRoot()): string[] {
-  return [
-    path.join(projectRoot, 'docker/Dockerfile'),
-    path.join(projectRoot, 'package.json'),
-    path.join(projectRoot, 'package-lock.json'),
-    path.join(projectRoot, 'dist/engine/harness-install.js'),
-    path.join(projectRoot, 'dist/engine/ensure-harnesses.js'),
-  ];
+  return [path.join(projectRoot, 'docker/Dockerfile')];
 }
 
 export function hashImageInputs(paths: string[]): string {
@@ -146,23 +138,11 @@ function writeImageStamp(hash: string): void {
 }
 
 export function latestDistJsMtimeMs(distDir: string): number {
-  let max = 0;
-  const walk = (dir: string) => {
-    let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of entries) {
-      const p = path.join(dir, ent.name);
-      if (ent.isDirectory()) walk(p);
-      else if (ent.name.endsWith('.js')) {
-        try {
-          const t = fs.statSync(p).mtimeMs;
-          if (t > max) max = t;
-        } catch {}
-      }
-    }
-  };
-  walk(distDir);
-  return max;
+  try {
+    return fs.statSync(path.join(distDir, GATEWAY_BUNDLE_FILE)).mtimeMs;
+  } catch {
+    return 0;
+  }
 }
 
 export function vaultCodeStampPath(): string {
@@ -248,9 +228,7 @@ async function dockerImageId(imageName: string): Promise<string | undefined> {
 export async function ensureVaultImage(imageName = DEFAULT_VAULT_IMAGE): Promise<void> {
   const { dockerfilePath, projectRoot } = dockerBuildContext();
   const artifacts = [
-    path.join(projectRoot, 'dist/gateway/bin.js'),
-    path.join(projectRoot, 'dist/engine/ensure-harnesses.js'),
-    path.join(projectRoot, 'dist/engine/harness-install.js'),
+    path.join(projectRoot, 'dist', GATEWAY_BUNDLE_FILE),
     dockerfilePath,
   ];
   const missing = artifacts.find((p) => !fs.existsSync(p));
@@ -268,7 +246,7 @@ export async function ensureVaultImage(imageName = DEFAULT_VAULT_IMAGE): Promise
     return;
   }
 
-  console.log('Rebuilding vault image (Dockerfile, npm deps, or harness recipes changed)...');
+  console.log('Rebuilding vault image (Dockerfile changed)...');
   await runDockerBuild([
     'build',
     '-t', imageName,
@@ -295,6 +273,7 @@ export function planVaultContainerAction(state: {
   publishedPort?: number;
   hasConfigMount: boolean;
   hasDistMount?: boolean;
+  hasHarnessMount?: boolean;
   requestedPort: number;
   imageMatches?: boolean;
   codeStale?: boolean;
@@ -304,6 +283,7 @@ export function planVaultContainerAction(state: {
   if (state.publishedPort !== state.requestedPort) return 'recreate';
   if (!state.hasConfigMount) return 'recreate';
   if (state.hasDistMount === false) return 'recreate';
+  if (state.hasHarnessMount === false) return 'recreate';
   if (state.status === 'running') return state.codeStale ? 'restart' : 'reuse';
   if (state.status === 'stopped') return 'start';
   return 'recreate';
@@ -342,6 +322,11 @@ export function bindsIncludeDistMount(binds: string[] | null | undefined, hostDi
   return binds.some((b) => b.includes(`:${CONTAINER_DIST_MOUNT}`));
 }
 
+export function bindsIncludeHarnessMount(binds: string[] | null | undefined): boolean {
+  if (!binds) return false;
+  return binds.some((b) => b.includes(`:${CONTAINER_HARNESS_MOUNT}`));
+}
+
 export interface VaultRunOptions {
   port?: number;
   containerName?: string;
@@ -349,6 +334,7 @@ export interface VaultRunOptions {
   volumeName?: string;
   hostConfigDir?: string;
   hostDistDir?: string;
+  harnessVolume?: string;
 }
 
 /** docker run argv for the vault gateway container (no `docker` binary prefix). */
@@ -359,6 +345,7 @@ export function buildVaultRunArgs(opts: VaultRunOptions = {}): string[] {
   const volumeName = opts.volumeName ?? DEFAULT_VAULT_VOLUME;
   const hostConfigDir = opts.hostConfigDir ?? getAsxConfigDir();
   const hostDistDir = opts.hostDistDir ?? path.join(vaultProjectRoot(), 'dist');
+  const harnessVolume = opts.harnessVolume ?? DEFAULT_VAULT_HARNESS_VOLUME;
   fs.mkdirSync(hostConfigDir, { recursive: true });
   return [
     'run', '-d',
@@ -367,9 +354,11 @@ export function buildVaultRunArgs(opts: VaultRunOptions = {}): string[] {
     '-e', 'ASX_IN_CONTAINER=1',
     '-e', 'ASX_GATEWAY_HOST=0.0.0.0',
     '-e', `ASX_GATEWAY_PORT=${String(port)}`,
+    '-e', `ASX_HARNESS_PREFIX=${VAULT_HARNESS_PREFIX}`,
     '-e', 'XDG_CONFIG_HOME=/root/.config',
     '-p', `127.0.0.1:${port}:${port}`,
     '-v', `${volumeName}:/home`,
+    '-v', `${harnessVolume}:${CONTAINER_HARNESS_MOUNT}`,
     '-v', `${hostConfigDir}:${CONTAINER_CONFIG_MOUNT}`,
     '-v', `${hostDistDir}:${CONTAINER_DIST_MOUNT}:ro`,
     imageName,
@@ -428,6 +417,7 @@ export async function ensureVaultRunning(
     publishedPort: publishedPortFromBindings(info?.HostConfig?.PortBindings),
     hasConfigMount: bindsIncludeConfigMount(info?.HostConfig?.Binds, hostConfigDir),
     hasDistMount: bindsIncludeDistMount(info?.HostConfig?.Binds, hostDistDir),
+    hasHarnessMount: bindsIncludeHarnessMount(info?.HostConfig?.Binds),
     requestedPort,
     imageMatches: !latestImage || !containerImage || latestImage === containerImage,
     codeStale: shouldReloadGatewayCode({
@@ -459,6 +449,9 @@ export async function ensureVaultRunning(
   try {
     await execFileAsync('docker', ['volume', 'create', volumeName], { timeout: 5000 });
   } catch {}
+  try {
+    await execFileAsync('docker', ['volume', 'create', DEFAULT_VAULT_HARNESS_VOLUME], { timeout: 5000 });
+  } catch {}
 
   await execFileAsync('docker', buildVaultRunArgs({
     port: requestedPort,
@@ -478,13 +471,17 @@ export async function stopVault(containerName = DEFAULT_VAULT_CONTAINER): Promis
   }
 }
 
-export const VAULT_DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+export const VAULT_DEFAULT_PATH = `${VAULT_HARNESS_PREFIX}/bin:${VAULT_HARNESS_PREFIX}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
 
 export interface ExecVaultOptions {
   user?: string;
   cwd?: string;
   env?: Record<string, string>;
   interactive?: boolean;
+  /** Allocate a TTY so npm/curl can draw their own progress (no stdin). */
+  tty?: boolean;
+  /** Kill the exec after this many ms. Default 60s; installs should pass 300s. */
+  timeout?: number;
 }
 
 /**
@@ -497,6 +494,7 @@ export function vaultUserExecEnv(username: string, extra: Record<string, string>
     HOME: home,
     USER: username,
     LOGNAME: username,
+    PATH: VAULT_DEFAULT_PATH,
     XDG_CONFIG_HOME: `${home}/.config`,
     XDG_CACHE_HOME: `${home}/.cache`,
     XDG_DATA_HOME: `${home}/.local/share`,
@@ -511,6 +509,7 @@ export async function execInVault(
 ): Promise<DockerExecResult> {
   const args = ['exec'];
   if (opts.interactive) args.push('-it');
+  else if (opts.tty) args.push('-t');
   if (opts.user) args.push('-u', opts.user);
   if (opts.cwd) args.push('-w', opts.cwd);
   const env = opts.user && opts.user !== 'root'
@@ -523,29 +522,34 @@ export async function execInVault(
   }
   args.push(containerName, ...command);
 
-  if (opts.interactive) {
-    return new Promise((resolve, reject) => {
-      const child = spawn('docker', args, { stdio: 'inherit' });
-      child.on('error', reject);
-      child.on('close', (code) => {
-        resolve({ code: code ?? 0, stdout: '', stderr: '' });
-      });
+  const inherit = !!(opts.interactive || opts.tty);
+  const timeoutMs = opts.timeout ?? 60_000;
+  return new Promise((resolve, reject) => {
+    const child = spawn('docker', args, {
+      stdio: inherit ? 'inherit' : ['ignore', 'pipe', 'pipe'],
     });
-  }
-
-  try {
-    const { stdout, stderr } = await execFileAsync('docker', args, { timeout: 60_000 });
-    return { code: 0, stdout, stderr };
-  } catch (err: any) {
-    const code = typeof err.code === 'number' ? err.code
-      : typeof err.status === 'number' ? err.status
-      : 1;
-    return {
-      code,
-      stdout: err.stdout ?? '',
-      stderr: err.stderr ?? err.message ?? '',
-    };
-  }
+    let stdout = '';
+    let stderr = '';
+    if (!inherit) {
+      child.stdout?.on('data', (buf: Buffer) => { stdout += buf.toString(); });
+      child.stderr?.on('data', (buf: Buffer) => { stderr += buf.toString(); });
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (signal === 'SIGTERM' && !inherit) {
+        resolve({ code: 124, stdout, stderr: stderr || `docker exec timed out after ${timeoutMs}ms` });
+        return;
+      }
+      resolve({ code: code ?? 0, stdout, stderr });
+    });
+  });
 }
 
 export type VaultExecFn = (

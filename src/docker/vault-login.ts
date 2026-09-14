@@ -1,11 +1,17 @@
 import { getAdapter } from '../providers/index.js';
-import { ensureHarness, resolveHarnessRecipe, type HarnessEnsureResult, type HarnessIO } from '../engine/harness-install.js';
-import { execInVault, type ExecVaultOptions } from './container.js';
+import {
+  ensureHarness,
+  resolveHarnessRecipe,
+  type HarnessEnsureReporter,
+  type HarnessEnsureResult,
+  type HarnessIO,
+} from '../engine/harness-install.js';
+import { execInVault, VAULT_DEFAULT_PATH, VAULT_HARNESS_PREFIX, type ExecVaultOptions } from './container.js';
 import type { DockerExecResult } from './types.js';
 import { dlog } from '../utils/log.js';
 
-/** PATH that includes the image's global npm prefix so vault users can exec OAuth CLIs. */
-export const VAULT_LOGIN_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+/** PATH that includes lazy-installed harness bins so vault users can exec OAuth CLIs. */
+export const VAULT_LOGIN_PATH = VAULT_DEFAULT_PATH;
 
 export type VaultLoginPlan =
   | { kind: 'oauth'; argv: string[]; bin: string; env?: Record<string, string> }
@@ -29,7 +35,7 @@ export interface VaultLoginIO {
 }
 
 export function missingBinaryError(bin: string): string {
-  return `Vault login binary '${bin}' is not installed in the container (command not found). Rebuild the vault image (asx start) or install the harness inside asx-vault.`;
+  return `Vault login binary '${bin}' is not installed (command not found). asx login installs it on first use; check network and retry.`;
 }
 
 function canonicalVaultProvider(provider: string): string {
@@ -102,15 +108,20 @@ export async function defaultWhichInVault(bin: string, user?: string): Promise<s
  * as root, then copy the resolved binary over that symlink. This avoids the
  * root-home traversal failure shown to vault users as "Permission denied".
  */
+const INSTALL_TIMEOUT_MS = 300_000;
+
 async function installGrokCliForVaultUser(_user: string): Promise<void> {
+  await execInVault(['mkdir', '-p', `${VAULT_HARNESS_PREFIX}/bin`]);
   const install = await execInVault(
     ['bash', '-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'],
     {
       env: {
         PATH: VAULT_LOGIN_PATH,
         HOME: '/root',
-        GROK_BIN_DIR: '/usr/local/bin',
+        GROK_BIN_DIR: `${VAULT_HARNESS_PREFIX}/bin`,
       },
+      tty: true,
+      timeout: INSTALL_TIMEOUT_MS,
     },
   );
   if (install.code !== 0) {
@@ -119,18 +130,25 @@ async function installGrokCliForVaultUser(_user: string): Promise<void> {
   const normalize = await execInVault([
     'bash',
     '-lc',
-    'set -e; bin=/usr/local/bin/grok; target=$(readlink -f "$bin"); tmp="${bin}.asx-copy"; rm -f "$tmp"; cp "$target" "$tmp"; chmod 755 "$tmp"; mv -f "$tmp" "$bin"; chmod 755 "$bin"',
+    `set -e; mkdir -p ${VAULT_HARNESS_PREFIX}/bin; bin=${VAULT_HARNESS_PREFIX}/bin/grok; target=$(readlink -f "$bin"); tmp="\${bin}.asx-copy"; rm -f "$tmp"; cp "$target" "$tmp"; chmod 755 "$tmp"; mv -f "$tmp" "$bin"; chmod 755 "$bin"`,
   ]);
   if (normalize.code !== 0) {
     throw new Error(normalize.stderr || normalize.stdout || 'failed to make grok executable by vault users');
   }
 }
 
-export function defaultVaultLoginIO(): VaultLoginIO {
+export function defaultVaultLoginIO(report?: HarnessEnsureReporter): VaultLoginIO {
   const harnessIoFor = (user?: string): HarnessIO => ({
     which: (bin) => defaultWhichInVault(bin, user),
     npmInstall: async (pkg) => {
-      const r = await execInVault(['npm', 'install', '-g', pkg], { env: { PATH: VAULT_LOGIN_PATH } });
+      const mkdir = await execInVault(['mkdir', '-p', `${VAULT_HARNESS_PREFIX}/bin`], { env: { PATH: VAULT_LOGIN_PATH } });
+      if (mkdir.code !== 0) {
+        throw new Error(mkdir.stderr || mkdir.stdout || `mkdir ${VAULT_HARNESS_PREFIX} failed`);
+      }
+      const r = await execInVault(
+        ['npm', 'install', '-g', '--prefix', VAULT_HARNESS_PREFIX, pkg],
+        { env: { PATH: VAULT_LOGIN_PATH, npm_config_progress: 'true', npm_config_fund: 'false' }, tty: true, timeout: INSTALL_TIMEOUT_MS },
+      );
       if (r.code !== 0) {
         throw new Error(r.stderr || r.stdout || `npm install -g ${pkg} failed`);
       }
@@ -147,6 +165,8 @@ export function defaultVaultLoginIO(): VaultLoginIO {
       const r = await execInVault(['sh', '-c', script], {
         ...(user ? { user } : {}),
         env: { PATH: VAULT_LOGIN_PATH, ...(home ? { HOME: home } : {}) },
+        tty: true,
+        timeout: INSTALL_TIMEOUT_MS,
       });
       if (r.code !== 0) {
         throw new Error(r.stderr || r.stdout || 'harness install script failed');
@@ -159,7 +179,7 @@ export function defaultVaultLoginIO(): VaultLoginIO {
       env: { PATH: VAULT_LOGIN_PATH, ...(opts?.env || {}) },
     }),
     which: defaultWhichInVault,
-    ensure: (backend, user) => ensureHarness(backend, harnessIoFor(user)),
+    ensure: (backend, user) => ensureHarness(backend, harnessIoFor(user), report),
   };
 }
 
@@ -169,10 +189,10 @@ export function defaultVaultLoginIO(): VaultLoginIO {
  */
 export async function performVaultLogin(
   provider: string,
-  opts: { name?: string; vaultUser?: string; io?: VaultLoginIO } = {},
+  opts: { name?: string; vaultUser?: string; io?: VaultLoginIO; onEnsure?: HarnessEnsureReporter } = {},
 ): Promise<VaultLoginResult> {
   const plan = resolveVaultLoginPlan(provider);
-  const io = opts.io || defaultVaultLoginIO();
+  const io = opts.io || defaultVaultLoginIO(opts.onEnsure);
 
   if (plan.kind === 'unsupported') {
     return { ok: false, code: 1, error: plan.message, skippedExec: true };
@@ -189,15 +209,12 @@ export async function performVaultLogin(
     return { ok: true, code: 0, skippedExec: true };
   }
 
-  let pathToBin = await io.which(plan.bin, opts.vaultUser);
-  if (!pathToBin) {
-    try {
-      await io.ensure(canonicalVaultProvider(provider), opts.vaultUser);
-    } catch (e: any) {
-      dlog(`[asx vault] ensure ${plan.bin}: ${e?.message || e}`);
-    }
-    pathToBin = await io.which(plan.bin, opts.vaultUser);
+  try {
+    await io.ensure(canonicalVaultProvider(provider), opts.vaultUser);
+  } catch (e: any) {
+    dlog(`[asx vault] ensure ${plan.bin}: ${e?.message || e}`);
   }
+  const pathToBin = await io.which(plan.bin, opts.vaultUser);
   if (!pathToBin) {
     return { ok: false, code: 1, argv: plan.argv, error: missingBinaryError(plan.bin) };
   }

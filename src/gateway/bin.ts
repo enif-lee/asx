@@ -1,6 +1,5 @@
 import { startGatewayServer } from './server.js';
-import { ensureOAuthHarnesses } from '../engine/harness-install.js';
-import { isInVaultContainer } from '../docker/container.js';
+import { isInVaultContainer } from '../utils/in-container.js';
 
 const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
 const host = process.env.ASX_GATEWAY_HOST
@@ -8,7 +7,6 @@ const host = process.env.ASX_GATEWAY_HOST
 
 (async () => {
   try {
-    await ensureOAuthHarnesses();
     const handle = await startGatewayServer({ port, host });
     console.log(`ASX Central Gateway running at ${handle.url}`);
 
