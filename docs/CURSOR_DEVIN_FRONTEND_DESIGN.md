@@ -50,11 +50,34 @@ agent-local --authless \
 `agent-local`은 공개 npm/`cursor.com/install`에 없음. 해결 순서:
 
 1. `ASX_CURSOR_AGENT_LOCAL` env로 사용자가 바이너리 경로 직접 지정 (최우선 — 명시적)
-2. PATH에서 `agent-local`, `cursor-agent-local` 순서로 탐색
-3. Cursor Private Inference 데스크톱 설치 내부에서 추출된 CLI 경로 탐색 (macOS: `…/Cursor Private Inference.app/Contents/Resources/…` — 정확한 경로는 PoC에서 확정)
-4. 없으면 명확한 에러: "`agent-local` 바이너리가 필요합니다. `ASX_CURSOR_AGENT_LOCAL=<path>` 또는 PATH에 설치"
+2. PATH에서 `agent-local`, `cursor-agent-local` 순서로 탐색 (`AGENT_LOCAL_COMMAND`도 절대경로면 인정 — cursor-local-acp 관례)
+3. 공식 설치 위치 `~/.local/bin/{agent-local,cursor-agent-local}`
+4. Cursor Private Inference 데스크톱 설치 내부에서 추출된 CLI 경로 탐색 (macOS: `…/Cursor Private Inference.app/Contents/Resources/…`)
+5. 없으면 호스트에서 공식 installer 실행 (vault `cursor-agent` 레시피와 별개):
+   `curl -fsSL 'https://cursor.com/internal-local-install?darwin=true&channel=prod' | bash`
+   (linux/win32는 OS 쿼리만 다름. Windows는 `irm '…?win32=true&channel=prod' | iex`)
+6. 그래도 없으면 에러.
 
 주의: `getAgentBinary('cursor')`가 `'cursor-agent'`가 아니라 **`agent-local`**을 반환해야 함 — stock cursor-agent로 실행하면 즉시 실패.
+
+#### 배포·갱신 (2026-09 조사)
+
+두 개의 서로 다른 파이프라인이다.
+
+| | 공개 CLI (`asx login cursor` / vault) | Agent Local (`asx cursor` / 호스트) |
+|---|---|---|
+| 부트스트랩 | `https://cursor.com/install` | `https://cursor.com/internal-local-install` |
+| 패키지 | `agent-cli-package.tar.gz` | `agent-cli-local-package.tar.gz` (win: `.zip`) |
+| 설치 위치 | `~/.local/share/cursor-agent` + `agent`/`cursor-agent` | `~/.local/share/cursor-agent-local` + `agent-local`/`cursor-agent-local` |
+| 공식 문서 | `cursor.com/docs/cli/installation` | 없음 (internal 라우트) |
+
+- 부트스트랩 URL의 경로는 **버전이 아니다.** Vercel이 `cache-control: max-age=0`으로 요청마다 스크립트를 만들고, 본문의 `VERSION=` / `URL_PREFIX=`만 바꾼다. `x-matched-path`는 `/internal-local-install`.
+- `?channel=prod` (기본, asx가 사용) vs `?channel=lab` — 같은 경로에서 다른 빌드를 박는다. 예: prod `2026.09.10-fd3934a`, lab `2026.09.14-ff4bd86`. 버전 형식은 `YYYY.MM.DD-<git short sha>`.
+- 실제 바이너리: `https://downloads.cursor.com/lab/{version}/{os}/{arch}/agent-cli-local-package.tar.gz`. CDN의 `/lab/`은 채널이 아니라 CLI 아티팩트 네임스페이스. 공개 CLI도 같은 트리의 `agent-cli-package.tar.gz`.
+- `?darwin=true` / `?linux=true` / `?win32=true`는 스크립트 종류(.sh vs .ps1)만 고른다. bash 스크립트는 `uname`으로 OS/arch를 다시 판별한다.
+- `/internal-local-install-<slug>`는 같은 스크립트의 unguessable 별칭이다. 슬러그는 버전과 무관하고 로테이션 증거 없음. asx는 슬러그 없는 안정 경로만 쓴다. 틀린 슬러그는 `/[handle]` 마케팅 페이지로 떨어진다.
+- 설치 이후 업데이트는 이 URL을 다시 치지 않는다. `agent-local update` / auto-update가 `dashboardClient.getCliDownloadUrl({channel})`을 호출한다. product `agent-cli-local`이면 channel `lab` → `agent-cli-local-lab`, 그 외 → `agent-cli-local-prod`. 오버라이드 env: `AGENT_CLI_UPDATE_CHECK_URL` (`{channel}` placeholder).
+- `konsumer/cursor-agent-acp`는 stock `cursor-agent`를 ACP로 감싼다 (커스텀 base-url 불가). BYOK/로컬 endpoint는 `fat-huhu/cursor-local-acp` + `agent-local` 경로.
 
 ### 1.3 `injectCursorProxy()` (신규)
 
@@ -189,7 +212,8 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
 ### Phase 1 — `asx cursor` (agent-local 경로, wire 변경 없음)
 
 - [x] `HARNESS_IDS += 'cursor'` (+ `HARNESS_ALIASES['cursor-agent']='cursor'`)
-- [x] `getAgentBinary('cursor')` → `agent-local` + `ASX_CURSOR_AGENT_LOCAL` override + PATH 탐색
+- [x] `getAgentBinary('cursor')` → `agent-local` + `ASX_CURSOR_AGENT_LOCAL` override + PATH / `~/.local/bin` 탐색
+- [x] 호스트에 없으면 `cursor.com/internal-local-install`로 `agent-local` 설치 (vault `cursor-agent`와 별개)
 - [x] `injectCursorProxy()` 구현 (§1.3)
 - [x] `--model` 주입 + `AGENT_LOCAL_MODELS` 주입
 - [x] `inject.test.ts`에 cursor 케이스 추가
@@ -216,7 +240,7 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
 
 | 리스크 | 심각도 | 대응 |
 |---|---|---|
-| `agent-local` 바이너리 미배포/획득 불가 | 높음 | 사용자 제공 경로 + 없으면 미지원 유지; Path B(AgentService 서버)는 비용 대비 보류 |
+| `agent-local` 바이너리 미배포/획득 불가 | 중간 | 호스트 first-launch에서 공식 Agent Local installer 실행; 실패 시 경로 안내. Path B(AgentService 서버)는 보류 |
 | agent-local wire 상세 (모델 목록, tool call 스키마, 컨텍스트 관리) | 중간 | PoC echo 서버로 관찰 후 조정 |
 | devin proto 스키마 RE 작업량 | 높음 | cursor-proto codec 재사용으로 절감; lenient decode로 최소 필드만 |
 | devin CLI 버전 게이팅 (`cli_allowed_version_constraint`) | 중간 | synthetic TeamConfig에서 미설정/허용 값 |

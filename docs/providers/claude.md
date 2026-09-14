@@ -1,0 +1,73 @@
+# Claude (`claude`, alias `claude-code`)
+
+Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth 구독 추론, usage/profile API, vault npm 설치.
+
+## 왜 이렇게 구현했나
+
+- Claude Code CLI가 이미 `ANTHROPIC_BASE_URL`을 받는다. 게이트웨이를 그 URL로 주면 **공식 Messages 스키마**를 그대로 쓸 수 있다. 전용 RPC를 만들 이유가 없다.
+- 백엔드는 개인 API key가 아니라 **Claude Code OAuth 구독**이다. `claude auth login`이 남기는 `claudeAiOauth`를 Bearer로 보내고 `anthropic-beta: claude-code-20250219,oauth-2025-04-20`를 붙여야 구독 엔드포인트가 연다. 일반 `x-api-key` 경로와 섞지 않는다.
+- 교차 와이어에서 extended thinking을 켜면, 에이전트가 Anthropic thinking block + signature를 저장하지 못해 다음 턴에 **hard 400** (`thinking blocks cannot be modified`)이 난다. 그래서 cross-family는 thinking을 끈다. same-family(claude→claude)는 passthrough로 서명 블록을 그대로 파이프한다.
+- 첫 system 블록은 Claude Code identity 문자열이어야 한다. 없으면 구독 추론이 거부하거나 다른 제품으로 취급한다.
+- Opus 4.7/4.8·Fable 5는 `temperature`/`top_p`/`top_k`를 400으로 거절한다. 백엔드는 이 필드를 보내지 않는다. Fable은 thinking disable도 거부하므로 필드를 생략한다.
+
+## Credential / login
+
+| | |
+|---|---|
+| 소스 | **vault-only**: 컨테이너 `/home/<u>/.claude/.credentials.json` (fallback `.claude.json`). host Keychain/파일은 읽지 않음 |
+| 저장 형태 | `{ claudeAiOauth: { accessToken, refreshToken, expiresAt, rateLimitTier, subscriptionType } }` |
+| 대안 | `asx login claude --long-lived` → `{ type: 'claude-code-oauth-token', token }` |
+| 로그인 | `claude auth login` |
+| Refresh | `POST https://console.anthropic.com/v1/oauth/token` (refresh_token grant, Claude Code client_id). 회전된 credential은 vault에만 기록 |
+| Usage | `GET https://api.anthropic.com/api/oauth/usage` → `five_hour` / `seven_day` |
+| Profile | `GET https://api.anthropic.com/api/oauth/profile` + 로컬 `.claude.json` `oauthAccount` |
+
+구현: `src/providers/claude-code.ts`.
+
+## Vault
+
+| | |
+|---|---|
+| 설치 | npm `@anthropic-ai/claude-code` → `/opt/asx-harnesses` (`harness-install.ts`) |
+| exec | `claude auth login` |
+| credential 경로 | `/home/<u>/.claude.json` (fallback `/home/<u>/.claude/credentials.json`) |
+
+## Inference wire
+
+**Agent (호스트 `asx claude`)**
+
+- 감지: `POST /v1/messages` (`detectSourceProvider`, `wireFamilyForPath` → `messages`)
+- Injection: `ANTHROPIC_BASE_URL=<gw>`, dummy `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, 슬롯 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL*`
+- `count_tokens`: same-family면 upstream `/v1/messages/count_tokens`로 전달
+
+**Backend**
+
+```text
+POST https://api.anthropic.com/v1/messages?beta=true
+Authorization: Bearer <oauth accessToken>
+anthropic-version: 2023-06-01
+anthropic-beta: claude-code-20250219,oauth-2025-04-20
+```
+
+요청 tools: function은 `{name, description, input_schema}`. builtin은 `{type: 'web_search_20250305'|'bash_20250124'|…, name}`.  
+어시스턴트 호출: `content: [{type:'tool_use', id, name, input}]`.  
+툴 결과: user `tool_result` (`tool_use_id`, `is_error`).  
+스트림: `content_block_start` → `content_block_delta` (`text_delta` / `input_json_delta` / `thinking_delta`) → `message_delta.stop_reason`.
+
+thinking 블록: `{type:'thinking', thinking, signature}` 또는 `{type:'redacted_thinking', data}` → COMMON `parts` (`opaque: true`는 교차 경로에서 drop).
+
+## COMMON / passthrough
+
+- 패밀리 `messages`. claude→claude는 passthrough (auth + model만 교체, thinking/이미지/native tool 보존).
+- 교차 시 `sourceFamily !== 'messages'`이면 `thinking: {type:'disabled'}`.
+- native kinds: `web_search` → `web_search_20250305`, `anthropic_builtin` → raw replay. 모르는 builtin은 drop (가짜 function 금지).
+
+## Models
+
+`GET https://api.anthropic.com/v1/models` (같은 OAuth 헤더). 기본값: `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001`. 오버라이드 `ASX_CLAUDE_MODELS`.
+
+## 파일
+
+- `src/providers/claude-code.ts`
+- `src/proxy/adapters/claude.ts`
+- `docs/CLAUDE_CREDENTIAL_SECURITY.md` (키체인/홈 해시)

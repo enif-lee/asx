@@ -4,6 +4,16 @@ import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from
 
 export const ZAI_URL = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
 
+function chatDeltaText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => {
+    if (typeof part === 'string') return part;
+    if (part && typeof part === 'object' && typeof (part as any).text === 'string') return (part as any).text;
+    return '';
+  }).join('');
+}
+
 // z.ai signals transient overload/rate limits with these codes — sometimes on a 200 body
 // ({"error":{"code":"1305","message":"...temporarily overloaded..."}}), which generic 5xx/429
 // retry would miss. Kept here (not the server) so overload semantics live with the provider.
@@ -29,10 +39,10 @@ export const zaiBackend: BackendAdapter = {
       temperature: req.temperature,
     };
     // GLM reasoning control. z.ai's coding endpoint takes `thinking: {type}` (not OpenAI's
-    // reasoning_effort). ponytail: high/max collapse to "enabled" — swap to reasoning_effort
-    // if z.ai confirms it accepts graded effort. No effort (e.g. glm-4.5-air) -> model default.
+    // reasoning_effort). Cross-family agents cannot store GLM thinking blocks, so default off.
     const effort = req.reasoningEffort || choice.effort;
-    if (req.thinking === 'disabled') body.thinking = { type: 'disabled' };
+    const crossFamily = req.sourceFamily != null && req.sourceFamily !== 'chat-completions';
+    if (req.thinking === 'disabled' || (crossFamily && req.thinking !== 'enabled')) body.thinking = { type: 'disabled' };
     else if (req.thinking === 'enabled') body.thinking = { type: 'enabled' };
     else if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
     const tools = chatToolsFromCommon(req.tools);
@@ -56,8 +66,10 @@ export const zaiBackend: BackendAdapter = {
       if (!payload || payload === '[DONE]') continue;
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
       const ch = j.choices?.[0];
-      const text = ch?.delta?.content ?? ch?.message?.content;
-      if (typeof text === 'string' && text) out.push({ type: 'text', text });
+      const reasoning = ch?.delta?.reasoning_content ?? ch?.message?.reasoning_content;
+      if (typeof reasoning === 'string' && reasoning) out.push({ type: 'thinking_delta', text: reasoning });
+      const text = chatDeltaText(ch?.delta?.content ?? ch?.message?.content);
+      if (text) out.push({ type: 'text', text });
       const toolCalls = ch?.delta?.tool_calls ?? ch?.message?.tool_calls;
       if (Array.isArray(toolCalls)) out.push(...parseChatToolDeltas(toolCalls));
       if (ch?.finish_reason) out.push({ type: 'done', finishReason: ch.finish_reason });

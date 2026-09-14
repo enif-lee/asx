@@ -88,6 +88,15 @@ export class GatewayStatsManager {
     this.stats.clear();
     this.save();
   }
+
+  /** Drop quota windows (e.g. the account no longer has a readable credential) while keeping counters. */
+  clearQuotas(accountName: string): void {
+    const current = this.stats.get(accountName);
+    if (!current || !current.quotas?.length) return;
+    current.quotas = [];
+    this.stats.set(accountName, current);
+    this.save();
+  }
 }
 
 export const defaultStatsManager = new GatewayStatsManager();

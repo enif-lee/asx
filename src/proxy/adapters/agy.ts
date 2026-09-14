@@ -330,8 +330,10 @@ export const AGY_API_BASE = 'https://generativelanguage.googleapis.com';
 export function agyAuthHeaders(cred: string): Record<string, string> {
   try {
     const json = JSON.parse(cred);
-    if (json.access_token) return { Authorization: `Bearer ${json.access_token}` };
-    if (json.key) return { 'x-goog-api-key': json.key };
+    const token = json.token?.access_token || json.access_token;
+    if (token) return { Authorization: `Bearer ${token}` };
+    const key = json.key || json.api_key || json.apiKey;
+    if (key) return { 'x-goog-api-key': key };
   } catch {}
   return { 'x-goog-api-key': cred };
 }

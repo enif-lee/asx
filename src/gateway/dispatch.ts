@@ -38,7 +38,7 @@ export async function runCommonInference(opts: {
         tools.push(ev);
         return;
       }
-      if (ev.type === 'done') {
+      if (ev.type === 'done' || ev.type === 'error') {
         for (const t of tools.list()) opts.onEvent(t);
         tools.clear();
         sawDone = true;

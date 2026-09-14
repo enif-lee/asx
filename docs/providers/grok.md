@@ -1,0 +1,76 @@
+# Grok / xAI (`grok`, alias `xai`)
+
+Frontend + backend. 한 제공자에 **OIDC 구독**과 **API key** 두 업스트림이 있다.
+
+## 왜 이렇게 구현했나
+
+- Grok CLI는 `GROK_HOME/config.toml`의 모델별 `base_url` + `api_key`로 커스텀 엔드포인트를 받는다. Chat Completions라 Pi와 같은 에이전트 어댑터를 쓸 수 있다.
+- 구독 로그인은 `grok login` → `~/.grok/auth.json`의 issuer-keyed JWT. 이 JWT를 `api.x.ai`에 보내면 Cloudflare/권한에 막힌다. CLI가 쓰는 호스트는 **`cli-chat-proxy.grok.com`** 이고, 헤더 세트(`X-XAI-Token-Auth`, `x-grok-client-version`, `User-Agent: grok-shell/…`, `x-grok-model-override`)가 없으면 거부한다.
+- `xai-…` 키는 공개 `https://api.x.ai/v1/chat/completions`로 보낸다. credential이 `ey…`로 시작하면 OIDC, 아니면 key — 어댑터가 분기한다.
+- OIDC refresh는 `POST <oidc_issuer>/oauth2/token`. **grok-cli와 같은 헤더가 없으면 Cloudflare가 막는다.**
+- 스트림만 안정적이다. grok-build는 `reasoning_content` 델타를 `content`보다 먼저 보낸다 → COMMON `thinking_delta`.
+- Chat Completions function tool만 전달한다. native builtin은 이 와이어에 없어 drop.
+
+## Credential / login
+
+| | |
+|---|---|
+| 소스 | **vault-only**: 컨테이너 `/home/<u>/.grok/credentials.json` (fallback `auth.json`)의 issuer-keyed JWT. host `~/.grok`/env는 읽지 않음 |
+| OIDC 형태 | `{ "<issuer>::<uuid>": { key, refresh_token, oidc_issuer, oidc_client_id, expires_at, email? } }` |
+| 로그인 | `grok login` |
+| Refresh | issuer token endpoint + grok-cli 헤더. 회전된 credential은 vault에만 기록 |
+| Usage (OIDC) | `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` — 주간 풀, 제품별 7d, 월간 $, prepaid |
+| Usage (key) | `GET https://api.x.ai/v1/api-key` + models rate-limit 헤더 |
+
+구현: `src/providers/key-adapter.ts` (`createKeyAdapter('grok')`).
+
+## Vault
+
+| | |
+|---|---|
+| 설치 | `curl -fsSL https://x.ai/cli/install.sh \| bash` (`GROK_BIN_DIR=/opt/asx-harnesses/bin`). 인스톨러가 `/usr/local/bin/grok` → root 0700 홈 심볼릭 링크를 만들어 vault 유저가 실행 못 하므로 **바이너리를 복사해 정규화** |
+| exec | 항상 `grok login` (어댑터 커맨드 무시) |
+| credential | `/home/<u>/.grok/credentials.json` (fallback `auth.json`) |
+
+## Inference wire
+
+**Agent (`asx grok`)**
+
+- 감지: `POST /v1/chat/completions` (UA에 `codex` 없으면 grok)
+- Injection: `GROK_HOME/config.toml`에 모델별 `[model."<id>"]` (`base_url=<gw>/v1`, dummy key) + `permission_mode="always-approve"`
+- 패밀리 `chat-completions` — Pi·ZAI와 같음
+
+**Backend OIDC**
+
+```text
+POST https://cli-chat-proxy.grok.com/v1/chat/completions
+Authorization: Bearer <JWT>
+X-XAI-Token-Auth: xai-grok-cli
+x-grok-client-version: <cli version>
+x-grok-client-identifier: grok-shell
+User-Agent: grok-shell/<ver> (macos; aarch64)
+x-grok-model-override: <model>
+```
+
+**Backend API key**
+
+```text
+POST https://api.x.ai/v1/chat/completions
+Authorization: Bearer xai-…
+```
+
+바디: 표준 Chat Completions + `reasoning_effort`. `stream: true`.  
+SSE: `delta.content`, `delta.reasoning_content`, `delta.tool_calls[]`, `data: [DONE]`.
+
+## COMMON / passthrough
+
+grok/pi/zai는 같은 패밀리. `asx grok` → grok/zai 계정은 passthrough. `asx grok` → claude/codex는 COMMON.
+
+## Models
+
+OIDC: `GET https://cli-chat-proxy.grok.com/v1/models`. Key: `GET https://api.x.ai/v1/models`. 기본값 `grok-build`. `ASX_GROK_MODELS`.
+
+## 파일
+
+- `src/providers/key-adapter.ts`
+- `src/proxy/adapters/grok.ts`

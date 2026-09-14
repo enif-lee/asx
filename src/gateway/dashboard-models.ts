@@ -10,6 +10,7 @@ import {
   type RouteFamily,
   type RoutePriorityPolicy,
 } from './route-priority.js';
+import { isModelEnabled } from './model-catalog.js';
 
 export interface DashboardModelEntry {
   id: string;
@@ -34,6 +35,7 @@ export interface DashboardModelGroup {
   modelId: string;
   label: string;
   family: RouteFamily;
+  enabled: boolean;
   accounts: DashboardModelAccount[];
 }
 
@@ -93,6 +95,7 @@ export function groupModelsByRealId(
         modelId,
         label: humanModelName(modelId) || prettyLabel(m, accountName, rawId),
         family: detectFamily(modelId),
+        enabled: isModelEnabled(policy, modelId),
         accounts: [],
       };
       groups.set(modelId, g);

@@ -27,13 +27,15 @@ describe('renderUsageBar', () => {
     expect(strip(renderUsageBar(20, Number.NaN))).not.toContain('▒');
   });
 
-  it('dims used cells past elapsed (over pace)', () => {
+  it('dims the estimate and keeps the excess bright when over pace', () => {
     const prev = chalk.level;
     chalk.level = 3; // force ANSI so dim codes are observable
     try {
       const dimCount = (s: string) => s.split('\u001b[2m').length - 1;
-      // used 80, elapsed 50%: 6 over-pace █ + 4 future ░ are dim
-      expect(dimCount(renderUsageBar(80, 0.5))).toBe(10);
+      // used 80, elapsed 50%: 10 estimate █ + 4 future ░ are dim, 6 excess █ stay bright
+      expect(dimCount(renderUsageBar(80, 0.5))).toBe(14);
+      // the 6 excess cells are undimmed bright red: color opens straight onto █ (dimmed cells interleave a 2m code)
+      expect(renderUsageBar(80, 0.5).split('91m█').length - 1).toBe(6);
       // no elapsed info: only the 4 future ░ are dim
       expect(dimCount(renderUsageBar(80))).toBe(4);
       // elapsed band is dim gray: used 20, elapsed 50% → 6 ▒ + 10 ░ are dim
@@ -85,7 +87,7 @@ describe('elapsed helpers', () => {
 describe('formatReset', () => {
   it('renders only compact remaining time in days, hours, and minutes', () => {
     const now = Date.UTC(2026, 8, 14, 12, 0, 0);
-    expect(formatReset(now + ((3 * 24 + 2) * 60 + 30) * 60_000, now)).toBe('3d 2h 30m left');
+    expect(formatReset(now + ((3 * 24 + 2) * 60 + 30) * 60_000, now)).toBe('3d 2h left');
     expect(formatReset(now + (2 * 60 + 5) * 60_000, now)).toBe('2h 5m left');
     expect(formatReset(now + 5 * 60_000, now)).toBe('5m left');
     expect(formatReset(now - 60_000, now)).toBe('resets now');

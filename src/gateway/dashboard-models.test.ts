@@ -86,6 +86,12 @@ describe('groupModelsByRealId', () => {
     expect(sol?.accounts.filter((a) => a.preferred)).toHaveLength(1);
   });
 
+  it('honors catalog overrides for the model-card toggle', () => {
+    const off = groupModelsByRealId(entries, { ...defaultRoutePriority(), catalog: { 'gpt-5.6-sol': false } });
+    expect(off.find((g) => g.modelId === 'gpt-5.6-sol')?.enabled).toBe(false);
+    expect(off.find((g) => g.modelId === 'glm-5.3')?.enabled).toBeDefined();
+  });
+
   it('does not mark a preferred chip when priority is off', () => {
     const groups = groupModelsByRealId(entries, { ...defaultRoutePriority(), enabled: false });
     const sol = groups.find((g) => g.modelId === 'gpt-5.6-sol');
@@ -178,5 +184,6 @@ describe('dashboard models tab', () => {
     expect(app).toContain('prio-enabled');
     expect(api).toContain('/api/route-priority');
     expect(card).toContain('preferred');
+    expect(card).toContain('model-enabled');
   });
 });

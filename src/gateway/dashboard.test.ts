@@ -54,15 +54,40 @@ describe('React dashboard surface', () => {
     expect(card).toContain('model-card');
     expect(card).toContain('model-chips');
     expect(card).toContain('chip');
+    expect(card).toContain('onToggle');
+    expect(card).toContain('model-enabled');
+    expect(card).toContain('onEnabledChange');
+    expect(read('lib/priority.ts')).toContain('toggleModelBackend');
+    expect(read('components/FamiliesPanel.tsx')).toContain('onPointerDown');
+    expect(read('components/FamiliesPanel.tsx')).not.toContain('draggable');
+    expect(read('components/FamiliesPanel.tsx')).not.toContain('↑');
   });
 
-  it('uses Tailwind and shadcn primitives', () => {
+  it('uses Tailwind and compact rows instead of padded KPI cards', () => {
     const css = read('index.css');
+    const app = read('App.tsx');
     expect(css).toContain('@import "tailwindcss"');
+    expect(css).toContain('.compact-row');
     expect(fs.existsSync(path.join(dashSrc, 'components/ui/card.tsx'))).toBe(true);
     expect(fs.existsSync(path.join(dashSrc, 'components/ui/tabs.tsx'))).toBe(true);
     expect(fs.existsSync(path.join(dashSrc, 'components/ui/badge.tsx'))).toBe(true);
-    expect(read('App.tsx')).toContain('@/components/ui/card');
-    expect(read('App.tsx')).toContain('@/components/ui/tabs');
+    expect(app).not.toContain('@/components/ui/card');
+    expect(app).not.toContain('@/components/ui/input');
+    expect(app).toContain('@/components/ui/tabs');
+    expect(read('components/AccountCard.tsx')).toContain('compact-row');
+    expect(read('components/ModelCard.tsx')).toContain('compact-row');
+  });
+
+  it('hydrates the last dashboard snapshot instead of an empty boot list', () => {
+    const app = read('App.tsx');
+    const snap = read('lib/snapshot.ts');
+    const api = read('lib/api.ts');
+    expect(snap).toContain('localStorage');
+    expect(snap).toContain('asx.dashboard.v1');
+    expect(app).toContain('loadSnapshot');
+    expect(app).toContain('saveSnapshot');
+    expect(app).toContain('__asxRefresh');
+    expect(api).toContain('/api/usage?refresh=1');
+    expect(api).toContain('/api/model-groups?refresh=1');
   });
 });

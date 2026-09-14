@@ -198,6 +198,20 @@ describe('geminiBackend (COMMON -> Upstream Gemini API)', () => {
     expect(headers.Authorization).toBe('Bearer ya29.test-token');
   });
 
+  it('reads Antigravity nested token.access_token instead of sending raw JSON as an API key', () => {
+    const cred = JSON.stringify({
+      token: { access_token: 'ya29.nested', token_type: 'Bearer', refresh_token: 'rt', expiry: '2099-01-01' },
+      auth_method: 'oauth',
+    });
+    const { headers } = geminiBackend.buildRequest({
+      model: 'gemini-2.5-pro',
+      messages: [{ role: 'user' as const, content: 'test' }],
+      stream: true,
+    } as any, cred);
+    expect(headers.Authorization).toBe('Bearer ya29.nested');
+    expect(headers['x-goog-api-key']).toBeUndefined();
+  });
+
   it('parses SSE chunk with text and functionCall', () => {
     const sseChunk = [
       'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Thinking..."}]}}]}',

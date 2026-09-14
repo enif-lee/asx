@@ -1,22 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
-  saved: {} as Record<string, string>,
   accounts: {} as Record<string, any>,
   active: {} as Record<string, string>,
-  agyHome: '',
-}));
-
-vi.mock('../storage/secure-store.js', () => ({
-  setSecret: vi.fn(async (provider: string, name: string, value: string) => {
-    state.saved[`${provider}/${name}`] = value;
-  }),
-  getSecret: vi.fn(async (provider: string, name: string) => {
-    return state.saved[`${provider}/${name}`] || null;
-  }),
+  vaultUser: null as string | null,
+  vaultRead: null as string | null,
 }));
 
 vi.mock('../storage/account-store.js', () => ({
@@ -26,97 +14,68 @@ vi.mock('../storage/account-store.js', () => ({
   setActive: vi.fn((provider: string, name: string) => {
     state.active[provider] = name;
   }),
-  getAccount: vi.fn((provider: string, name: string) => {
-    return state.accounts[`${provider}/${name}`] || null;
-  }),
-  getActive: vi.fn((provider: string) => {
-    return state.active[provider] || null;
+  getAccountByName: vi.fn((_name: string) => (
+    state.vaultUser
+      ? { provider: 'agy', name: _name, profileType: 'vault', vaultUser: state.vaultUser }
+      : null
+  )),
+}));
+
+const vaultWrites = vi.hoisted(() => [] as Array<{ user: string; provider: string; content: string }>);
+
+vi.mock('../docker/credentials.js', () => ({
+  readVaultCredential: vi.fn(async () => state.vaultRead),
+  writeVaultCredential: vi.fn(async (user: string, provider: string, content: string) => {
+    vaultWrites.push({ user, provider, content });
   }),
 }));
 
-vi.mock('../utils/platform.js', async (importOriginal) => {
-  const mod: any = await importOriginal();
-  return {
-    ...mod,
-    getAgyHome: () => state.agyHome,
-    getAgyAuthPath: () => path.join(state.agyHome, 'oauth_creds.json'),
-    getAgyAccountsPath: () => path.join(state.agyHome, 'google_accounts.json'),
-    getGeminiHome: () => state.agyHome,
-    getGeminiAuthPath: () => path.join(state.agyHome, 'oauth_creds.json'),
-    getGeminiAccountsPath: () => path.join(state.agyHome, 'google_accounts.json'),
-  };
-});
-
 import { agyAdapter } from './agy.js';
 
-describe('agyAdapter', () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-agy-test-'));
-    state.agyHome = path.join(tmpDir, '.gemini');
-    fs.mkdirSync(state.agyHome, { recursive: true });
-    state.saved = {};
+describe('agyAdapter (vault-only)', () => {
+  afterEach(() => {
     state.accounts = {};
     state.active = {};
+    state.vaultUser = null;
+    state.vaultRead = null;
+    vaultWrites.length = 0;
   });
 
-  afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  it('loadCurrent loads from ~/.gemini/oauth_creds.json and google_accounts.json', async () => {
-    const cred = {
-      access_token: 'test-token',
-      refresh_token: 'test-refresh',
-      expiry_date: Date.now() + 3600 * 1000,
-    };
-    fs.writeFileSync(path.join(state.agyHome, 'oauth_creds.json'), JSON.stringify(cred), { mode: 0o600 });
-    fs.writeFileSync(path.join(state.agyHome, 'google_accounts.json'), JSON.stringify({ active: 'test@example.com' }), { mode: 0o600 });
-
-    await agyAdapter.loadCurrent('work');
-
-    const acct = state.accounts['agy/work'];
-    expect(acct).toBeDefined();
-    expect(acct?.email).toBe('test@example.com');
-    expect(acct?.profileType).not.toBe('isolated');
-
-    const secret = state.saved['agy/work'];
-    expect(secret).toContain('test-token');
-  });
-
-  it('reports agy is not expired (delegated to native binary refresh)', async () => {
+  it('reports agy is not expired', async () => {
     expect(await agyAdapter.isExpired!('any')).toBe(false);
   });
 
-  it('formats usage with email and OAuth exp', async () => {
-    const cred = {
-      token: {
-        access_token: 'token',
-        expiry: '2026-09-04T12:00:00Z',
-      },
-    };
-    state.saved['agy/test'] = JSON.stringify(cred);
-    const usage = await agyAdapter.getUsage('test');
+  it('reads usage from the vault container credential', async () => {
+    state.vaultUser = 'work-agy';
+    state.vaultRead = JSON.stringify({
+      token: { access_token: 'token', expiry: '2026-09-04T12:00:00Z' },
+    });
+
+    const usage = await agyAdapter.getUsage('work');
     expect(usage).toContain('Google OAuth');
   });
 
-  it('handles concurrent getCurrentEmail and getUsage calls safely', async () => {
-    const cred = {
-      access_token: 'ya29.test',
-      expiry_date: Date.now() + 3600000,
-    };
-    fs.writeFileSync(path.join(state.agyHome, 'oauth_creds.json'), JSON.stringify(cred), { mode: 0o600 });
-    fs.writeFileSync(path.join(state.agyHome, 'google_accounts.json'), JSON.stringify({ active: 'test@example.com' }), { mode: 0o600 });
+  it('masks API keys from the vault', async () => {
+    state.vaultUser = 'work-agy';
+    state.vaultRead = 'AIzaSyDdEeFfGgHh';
 
-    const results = await Promise.all([
-      agyAdapter.getCurrentEmail(),
-      agyAdapter.getUsage(),
-      agyAdapter.getCurrentCredential(),
-    ]);
+    const usage = await agyAdapter.getUsage('work');
+    expect(usage).toContain('API Key (AIza...GgHh)');
+  });
 
-    expect(results[0]).toBe('test@example.com');
-    expect(results[1]).toContain('test@example.com');
-    expect(results[2]).toContain('ya29.test');
+  it('reports no credential when the vault has none', async () => {
+    state.vaultUser = 'work-agy';
+    state.vaultRead = null;
+    expect(await agyAdapter.getUsage('work')).toBe('No credential');
+    state.vaultUser = null;
+    expect(await agyAdapter.getUsage('work')).toBe('No credential');
+    expect(await agyAdapter.getUsage()).toBe('No credential');
+  });
+
+  it('exposes no host snapshot APIs', () => {
+    expect(agyAdapter.loadCurrent).toBeUndefined();
+    expect(agyAdapter.getCurrentCredential).toBeUndefined();
+    expect(agyAdapter.getCurrentEmail).toBeUndefined();
+    expect(agyAdapter.clearCurrent).toBeUndefined();
   });
 });

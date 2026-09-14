@@ -197,6 +197,23 @@ describe('zai backend (OpenAI chat completions)', () => {
       { model: 'glm-4.5-air', messages: [{ role: 'user', content: 'hi' }], stream: true } as any, 'k',
     ).body);
     expect(air.thinking).toBeUndefined();
+
+    const cross = JSON.parse(zaiBackend.buildRequest(
+      { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true, sourceFamily: 'messages', reasoningEffort: 'high' } as any, 'k',
+    ).body);
+    expect(cross.thinking).toEqual({ type: 'disabled' });
+  });
+
+  it('parses GLM reasoning_content and array content parts', () => {
+    const evs = zaiBackend.parseStreamChunk([
+      'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}',
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":"pong"}]},"finish_reason":"stop"}]}',
+    ].join('\n'));
+    expect(evs).toEqual([
+      { type: 'thinking_delta', text: 'think' },
+      { type: 'text', text: 'pong' },
+      { type: 'done', finishReason: 'stop' },
+    ]);
   });
 
   it('flags z.ai overload codes/messages as retryable', () => {

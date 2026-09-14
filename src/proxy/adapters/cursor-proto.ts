@@ -643,7 +643,9 @@ export class CursorRunParser {
   }
 
   flush(): Array<{ type: 'done' }> {
-    return [];
+    if (this.done) return [];
+    this.done = true;
+    return [{ type: 'done' }];
   }
 }
 

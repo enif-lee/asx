@@ -174,7 +174,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done') { flush(); sawDone = true; }
+            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
             res.write(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
           flush(); // stream may end without an explicit 'done'

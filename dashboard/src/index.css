@@ -54,14 +54,19 @@
   --usage-danger: #f87171;
 }
 
+html {
+  color-scheme: dark;
+  background: #111111;
+}
+
 html, body, #root {
   height: 100%;
   margin: 0;
   overflow: hidden;
+  background: #111111;
 }
 
 body {
-  background: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans);
   user-select: none;
@@ -69,4 +74,15 @@ body {
 
 input, textarea {
   user-select: text;
+}
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 2px; }
+
+.compact-row {
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 5px;
+  padding: 8px 10px;
 }

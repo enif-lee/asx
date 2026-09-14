@@ -9,21 +9,30 @@ function clamp01(n: number): number {
 // saturation). Elapsed window
 // time is shaded (dim ▒, same hue as terminal fg) denser than the faint
 // future ░ so pace reads directly without washing out the table:
-//   - used cells past the shaded region = burning faster than the pace
-//   - ▒ band after the fill = elapsed but unspent (under pace)
-// Cell styles: used → colored █ (dimmed past elapsed); elapsed & unspent →
-// dim ▒; future → faint ░. No elapsed info → plain used-fill bar.
+//   - used at/below the estimate: bright fill, then a dim ▒ band for the
+//     elapsed-but-unspent remainder (under pace)
+//   - used past the estimate (over pace): the estimate itself goes dim and
+//     the excess used cells stay bright, so the overage draws the eye
+// Cell styles: under pace → used bright █, elapsed & unspent dim ▒, future
+// faint ░. Over pace → estimate dim █, excess bright █, future faint ░.
+// No elapsed info → plain used-fill bar.
 export function renderUsageBar(usedPct: number, elapsedFrac?: number | null, width = 20): string {
   const used = Math.max(0, Math.min(100, Number.isFinite(usedPct) ? usedPct : 0));
   const filled = Math.round((used / 100) * width);
   const color = used <= 10 ? chalk.greenBright : used <= 30 ? chalk.yellowBright : chalk.redBright;
   const hasElapsed = elapsedFrac != null && Number.isFinite(elapsedFrac);
   const elapsedCells = hasElapsed ? Math.round(clamp01(elapsedFrac as number) * width) : 0;
+  // Over pace: the estimate is fully consumed, so dim it and keep the excess bright.
+  const overPace = hasElapsed && filled > elapsedCells;
   const chars: string[] = [];
   for (let i = 0; i < width; i++) {
     if (i < filled) {
-      // Used: full color inside elapsed time, dimmed past it (over pace).
-      chars.push(hasElapsed && i >= elapsedCells ? color.dim('█') : color('█'));
+      if (overPace) {
+        chars.push(i < elapsedCells ? color.dim('█') : color('█'));
+      } else {
+        // At or under the estimate: the whole fill stays bright.
+        chars.push(color('█'));
+      }
     } else if (hasElapsed && i < elapsedCells) {
       // Elapsed but unspent: dim only (keep terminal fg hue, no gray tint).
       chars.push(chalk.dim('▒'));
@@ -76,7 +85,8 @@ export function elapsedFromEndAndWindow(
   return clamp01(1 - (e - nowMs) / (windowSecs * 1000));
 }
 
-// Format the time left before a reset, e.g. "3d 2h 30m left" / "30m left".
+// Format the time left before a reset, e.g. "3d 2h left" / "2h 5m left" / "30m left".
+// At most two units: days drop the minutes so CLI rows and dashboard labels stay compact.
 // The absolute reset date is intentionally omitted so CLI rows stay compact.
 // Accepts a Date, ms epoch, or ISO string. Returns '' on bad input.
 export function formatReset(when: Date | number | string, nowMs = Date.now()): string {
@@ -89,7 +99,7 @@ export function formatReset(when: Date | number | string, nowMs = Date.now()): s
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
   const minutes = totalMinutes % 60;
-  const parts = days > 0 ? [`${days}d`, `${hours}h`, `${minutes}m`]
+  const parts = days > 0 ? [`${days}d`, `${hours}h`]
     : hours > 0 ? [`${hours}h`, `${minutes}m`]
     : [`${minutes}m`];
   return `${parts.join(' ')} left`;

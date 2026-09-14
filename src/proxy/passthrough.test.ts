@@ -195,10 +195,20 @@ describe('same-schema passthrough (Phase 1)', () => {
       expect(captured!.body.input[0].content[1].type).toBe('input_image');
       expect(captured!.headers.Authorization).toBe('Bearer at-1');
       expect(captured!.headers['chatgpt-account-id']).toBe('acct-9');
+      expect(captured!.body.stream).toBe(true);
     } finally {
       proxy.stop();
       restore();
     }
+  });
+
+  it('drops Codex passthrough when the agent asked for a non-stream response', () => {
+    expect(rewritePassthrough('codex', {
+      path: '/v1/responses',
+      body: { model: 'gpt-5.6-luna', input: 'hi', stream: false },
+      cred: JSON.stringify({ tokens: { access_token: 'at', account_id: 'acct' } }),
+      model: 'gpt-5.6-luna',
+    })).toBeUndefined();
   });
 
   it('agy -> agy rewrites the model in the URL path and preserves inlineData', async () => {

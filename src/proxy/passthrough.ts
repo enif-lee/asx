@@ -77,7 +77,10 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
 }
 
 // --- ChatGPT Responses --------------------------------------------------------
-function rewriteCodex({ body, cred, model, agentHeaders }: RewriteInput): PassthroughRequest {
+function rewriteCodex({ body, cred, model, agentHeaders }: RewriteInput): PassthroughRequest | undefined {
+  // ChatGPT Codex only streams. Non-stream clients fall back to COMMON (forces
+  // stream:true upstream and accumulates a JSON response).
+  if (body?.stream === false) return undefined;
   const { token, account } = codexAuthFromCred(cred);
   return {
     url: CODEX_URL,
@@ -90,8 +93,8 @@ function rewriteCodex({ body, cred, model, agentHeaders }: RewriteInput): Passth
       accept: String(agentHeaders?.['accept'] || 'text/event-stream'),
       session_id: String(agentHeaders?.['session_id'] || randomUUID()),
     },
-    // Subscription endpoint requires store:false; keep everything else as sent.
-    body: JSON.stringify({ ...body, model, store: false }),
+    // Subscription endpoint requires store:false + stream:true.
+    body: JSON.stringify({ ...body, model, store: false, stream: true }),
   };
 }
 

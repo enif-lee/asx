@@ -9,7 +9,6 @@ const sample: ListRowInput[] = [
     vaultUser: 'ed-codex',
     vaultLabel: 'vault:ed-codex',
     active: true,
-    live: true,
     usage: '5h: used 10.0%',
   },
   {
@@ -19,7 +18,6 @@ const sample: ListRowInput[] = [
     vaultUser: 'yano2413-zai',
     vaultLabel: 'vault:yano2413-zai',
     active: false,
-    live: false,
     usage: '',
   },
 ];
@@ -30,7 +28,7 @@ function dump(flags: Parameters<typeof presentList>[1]) {
 }
 
 describe('asx list presentation flags', () => {
-  it('omits vault text and Active/System markers without -v/-s', () => {
+  it('omits vault text and Active markers without -v/-s', () => {
     const { headers, cells } = presentList(sample, {});
     expect(headers).toEqual(['Provider', 'Account', 'Email']);
     const text = dump({});
@@ -41,7 +39,6 @@ describe('asx list presentation flags', () => {
     expect(headers).not.toContain('Active');
     expect(headers).not.toContain('System');
     expect(text).not.toContain('*');
-    expect(text).not.toContain('●');
     expect(cells[0][1]).toBe('ed.codex');
   });
 
@@ -57,16 +54,16 @@ describe('asx list presentation flags', () => {
     expect(vaultCell(sample[0])).toBe('ed-codex');
   });
 
-  it('shows Active/System columns and markers only with -s', () => {
+  it('shows Active column only with -s (no host-native System marker)', () => {
     const { headers, cells } = presentList(sample, { system: true });
-    expect(headers).toEqual(['Provider', 'Account', 'Email', 'Active', 'System']);
+    expect(headers).toEqual(['Provider', 'Account', 'Email', 'Active']);
     expect(cells[0][3]).toBe('*');
-    expect(cells[0][4]).toBe('●');
     expect(cells[1][3]).toBe('');
-    expect(cells[1][4]).toBe('');
     const text = dump({ system: true });
     expect(text).not.toMatch(/vault:/);
     expect(text).not.toContain('ed-codex');
+    expect(headers).not.toContain('System');
+    expect(text).not.toContain('●');
   });
 
   it('never prints share-category text (sessions/skills/agents/hooks/settings)', () => {
@@ -85,8 +82,8 @@ describe('asx list presentation flags', () => {
     expect(headers).toEqual(['Provider', 'Account', 'Email', 'Usage']);
     expect(cells[0][3]).toBe('5h: used 10.0%');
     const both = presentList(sample, { vault: true, system: true, usage: true });
-    expect(both.headers).toEqual(['Provider', 'Account', 'Email', 'Vault', 'Active', 'System', 'Usage']);
+    expect(both.headers).toEqual(['Provider', 'Account', 'Email', 'Vault', 'Active', 'Usage']);
     expect(both.cells[0][3]).toBe('ed-codex');
-    expect(both.cells[0][6]).toBe('5h: used 10.0%');
+    expect(both.cells[0][5]).toBe('5h: used 10.0%');
   });
 });

@@ -1,7 +1,7 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
 import chalk from 'chalk';
 import { ensureGatewayRunning } from './daemon.js';
 import { dlog } from '../utils/log.js';
@@ -56,7 +56,44 @@ export async function setupAgentProxyEnv(
 }
 
 export const CURSOR_AGENT_LOCAL_HINT =
-  '`agent-local` 바이너리가 필요합니다. `ASX_CURSOR_AGENT_LOCAL=<path>` 또는 PATH에 설치';
+  '`agent-local` 설치에 실패했습니다. `ASX_CURSOR_AGENT_LOCAL=<path>` 또는 https://cursor.com/internal-local-install';
+
+/** Official Cursor Agent Local installer (not `cursor.com/install` / vault `cursor-agent`). */
+export function cursorAgentLocalInstallUrl(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    return 'https://cursor.com/internal-local-install?win32=true&channel=prod';
+  }
+  const osId = platform === 'linux' ? 'linux' : 'darwin';
+  return `https://cursor.com/internal-local-install?${osId}=true&channel=prod`;
+}
+
+function runInherited(command: string, args: string[], timeoutMs = 300_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env: process.env, stdio: 'inherit' });
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('agent-local install timed out'));
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`installer exited ${code ?? 'null'}`));
+    });
+  });
+}
+
+export async function installCursorAgentLocal(): Promise<void> {
+  const url = cursorAgentLocalInstallUrl();
+  if (process.platform === 'win32') {
+    await runInherited('powershell', ['-NoProfile', '-Command', `irm '${url}' | iex`]);
+    return;
+  }
+  await runInherited('bash', ['-lc', `curl -fsSL '${url}' | bash`]);
+}
 
 function whichFile(cmd: string, pathEnv?: string): string | undefined {
   for (const dir of (pathEnv || '').split(path.delimiter)) {
@@ -76,6 +113,24 @@ const PRIVATE_INFERENCE_BINS = [
   'Contents/Resources/agent-local',
 ];
 
+function wellKnownCursorAgentLocal(env: NodeJS.ProcessEnv): string | undefined {
+  const home = (env.HOME || os.homedir()).trim();
+  for (const name of ['agent-local', 'cursor-agent-local']) {
+    const candidate = path.join(home, '.local', 'bin', name);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
+function prependLocalBin(env: NodeJS.ProcessEnv): void {
+  const home = (env.HOME || os.homedir()).trim();
+  const localBin = path.join(home, '.local', 'bin');
+  const parts = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (!parts.includes(localBin)) env.PATH = [localBin, ...parts].join(path.delimiter);
+}
+
 /** Resolve Cursor Agent Local (`agent-local`). Stock `cursor-agent` (vault login) cannot use a custom base-url. */
 export function resolveCursorAgentLocal(env: NodeJS.ProcessEnv = process.env): string | undefined {
   // ASX override, then cursor-local-acp's AGENT_LOCAL_COMMAND, then PATH names.
@@ -87,6 +142,8 @@ export function resolveCursorAgentLocal(env: NodeJS.ProcessEnv = process.env): s
     const found = whichFile(name, env.PATH);
     if (found) return found;
   }
+  const local = wellKnownCursorAgentLocal(env);
+  if (local) return local;
   const apps = [
     '/Applications/Cursor Private Inference.app',
     path.join(os.homedir(), 'Applications/Cursor Private Inference.app'),
@@ -130,17 +187,36 @@ export interface HostAgentLaunchPlan {
   cleanup: () => void;
 }
 
+/** `false` skips the official installer (tests). A function may return the installed path. */
+export type InstallCursorAgentLocal = false | (() => Promise<string | void>);
+
 /** Build the host-side spawn plan (env + binary). Does not touch Docker. */
 export async function planHostAgentLaunch(
   backend: string,
   frontend: string,
   args: string[],
-  opts: LaunchGatewayOptions & { gatewayUrl: string }
+  opts: LaunchGatewayOptions & {
+    gatewayUrl: string;
+    installCursorAgentLocal?: InstallCursorAgentLocal;
+  }
 ): Promise<HostAgentLaunchPlan> {
   const { env, cleanup } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
   if (isCursorFrontend(frontend) && !resolveCursorAgentLocal(env)) {
-    cleanup();
-    throw new Error(CURSOR_AGENT_LOCAL_HINT);
+    try {
+      if (opts.installCursorAgentLocal !== false) {
+        console.error(chalk.cyan('Installing agent-local via cursor.com/internal-local-install…'));
+        const installed = await (opts.installCursorAgentLocal ?? installCursorAgentLocal)();
+        if (installed) env.ASX_CURSOR_AGENT_LOCAL = installed;
+        prependLocalBin(env);
+      }
+    } catch (e: any) {
+      cleanup();
+      throw new Error(`${CURSOR_AGENT_LOCAL_HINT} (${e?.message || e})`);
+    }
+    if (!resolveCursorAgentLocal(env)) {
+      cleanup();
+      throw new Error(CURSOR_AGENT_LOCAL_HINT);
+    }
   }
   const command = (env.ASX_AGY_WRAPPER as string | undefined) || getAgentBinary(frontend, env);
   const spawnArgs = [...args];

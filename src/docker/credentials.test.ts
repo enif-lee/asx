@@ -45,6 +45,32 @@ describe('in-container vault credential files', () => {
     expect(roundTrip).toBe(payload);
   });
 
+  it('prefers the real Claude OAuth file over CLI state', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    const oauth = JSON.stringify({ claudeAiOauth: { accessToken: 'tok' } });
+    fs.mkdirSync(path.join(tmp, 'carol', '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'carol', '.claude', '.credentials.json'), oauth);
+    fs.writeFileSync(path.join(tmp, 'carol', '.claude.json'), JSON.stringify({ oauthAccount: {} }));
+
+    expect(await readVaultCredential('carol', 'claude')).toBe(oauth);
+  });
+
+  it('falls back to Claude CLI state when no OAuth file exists', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    fs.mkdirSync(path.join(tmp, 'dave'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'dave', '.claude.json'), JSON.stringify({ oauthAccount: {} }));
+
+    expect(await readVaultCredential('dave', 'claude')).toBe(JSON.stringify({ oauthAccount: {} }));
+  });
+
   it('stores cursor CLI auth under ~/.config/cursor/auth.json in the vault', () => {
     snapshotEnv();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));

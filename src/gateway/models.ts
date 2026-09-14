@@ -1,9 +1,10 @@
 import { listAccounts, getActive } from '../storage/account-store.js';
-import { getSecret } from '../storage/secure-store.js';
 import { readVaultCredential } from '../docker/credentials.js';
 import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId } from '../proxy/models.js';
 import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
+import { isModelEnabled } from './model-catalog.js';
+import { loadRoutePriority, type RoutePriorityPolicy } from './route-priority.js';
 
 const ACRONYMS = new Set(['gpt', 'glm', 'o1', 'o3', 'o4', 'swe', 'tpu', 'api']);
 
@@ -71,9 +72,16 @@ export function getProviderChoices(provider: string): Array<{ id: string; name?:
   }));
 }
 
+export function visibleVirtualModels(
+  models: VirtualModelInfo[],
+  policy: RoutePriorityPolicy = loadRoutePriority(),
+): VirtualModelInfo[] {
+  return models.filter((m) => isModelEnabled(policy, m.realModel));
+}
+
 /** Virtual model ids to inject into a harness picker. Union of every stored account; named account first. */
 export function virtualModelIdsForLaunch(accountName?: string): string[] {
-  const all = buildVirtualModels();
+  const all = visibleVirtualModels(buildVirtualModels());
   if (!accountName) return all.map((m) => m.id);
   const mine = all.filter((m) => m.accountName === accountName);
   const rest = all.filter((m) => m.accountName !== accountName);
@@ -94,6 +102,8 @@ export function buildVirtualModelsFrom(
   const models: VirtualModelInfo[] = [];
   const used = new Set<string>();
   for (const acct of accounts) {
+    // Pi (and any other frontend-only account) has no inference upstream.
+    if (acct.provider.toLowerCase() === 'pi') continue;
     const choices = choicesFor(acct.provider);
     for (const c of choices) {
       const realModel = c.id;
@@ -133,10 +143,9 @@ export async function refreshAndBuildVirtualModels(
     try {
       const cred = opts.getCredential
         ? await opts.getCredential(acct.provider, acct.name, acct.vaultUser)
-        : await (acct.vaultUser
-          ? readVaultCredential(acct.vaultUser, acct.provider).catch(() => null)
-          : Promise.resolve(null))
-            .then((vaultCred) => vaultCred || getSecret(acct.provider, acct.name));
+        : acct.vaultUser
+          ? await readVaultCredential(acct.vaultUser, acct.provider).catch(() => null)
+          : null;
       await refreshBackendChoices(p, {
         credential: cred || undefined,
         fetchImpl: opts.fetchImpl,

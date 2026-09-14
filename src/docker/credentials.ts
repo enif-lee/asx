@@ -44,15 +44,33 @@ async function readLocalFile(filePath: string): Promise<string | null> {
   }
 }
 
+/**
+ * Candidate credential files, best first. Claude's real OAuth tokens live in
+ * `.claude/.credentials.json`; `.claude.json` is CLI state (no tokens) and the
+ * undotted `credentials.json` fallback predates the real path.
+ */
+function claudeCredCandidates(username: string): string[] {
+  const home = path.join(vaultHomeRoot(), username);
+  return [
+    path.join(home, '.claude', '.credentials.json'),
+    path.join(home, '.claude.json'),
+    path.join(home, '.claude', 'credentials.json'),
+  ];
+}
+
 export async function readVaultCredential(username: string, provider: string): Promise<string | null> {
   const filePath = getProviderCredPath(username, provider);
 
   if (isInVaultContainer()) {
+    if (provider.toLowerCase() === 'claude') {
+      for (const cand of claudeCredCandidates(username)) {
+        const hit = await readLocalFile(cand);
+        if (hit) return hit;
+      }
+      return null;
+    }
     const direct = await readLocalFile(filePath);
     if (direct) return direct;
-    if (provider.toLowerCase() === 'claude') {
-      return readLocalFile(path.join(vaultHomeRoot(), username, '.claude', 'credentials.json'));
-    }
     if (provider.toLowerCase() === 'grok') {
       return readLocalFile(path.join(vaultHomeRoot(), username, '.grok', 'auth.json'));
     }
@@ -62,17 +80,19 @@ export async function readVaultCredential(username: string, provider: string): P
     return null;
   }
 
+  if (provider.toLowerCase() === 'claude') {
+    for (const cand of ['.claude/.credentials.json', '.claude.json', '.claude/credentials.json']) {
+      const fRes = await execInVault(['cat', path.posix.join('/home', username, cand)], { user: username });
+      if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
+        return fRes.stdout.trim();
+      }
+    }
+    return null;
+  }
+
   const res = await execInVault(['cat', filePath], { user: username });
   if (res.code === 0 && res.stdout.trim().length > 0) {
     return res.stdout.trim();
-  }
-
-  if (provider.toLowerCase() === 'claude') {
-    const fallbackPath = path.posix.join('/home', username, '.claude', 'credentials.json');
-    const fRes = await execInVault(['cat', fallbackPath], { user: username });
-    if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
-      return fRes.stdout.trim();
-    }
   }
 
   if (provider.toLowerCase() === 'grok') {

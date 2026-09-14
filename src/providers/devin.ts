@@ -10,13 +10,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { addAccount, setActive } from '../storage/account-store.js';
-import { getSecret, setSecret } from '../storage/secure-store.js';
-import { ensureDirFor, getAsxConfigDir, getDevinCredentialsPath } from '../utils/platform.js';
+import { getAsxConfigDir } from '../utils/platform.js';
 import { elapsedFromEndAndWindow, formatReset, renderUsageBar } from '../utils/bar.js';
 import type { ProviderAdapter } from './base.js';
 import { stripEffortRouting } from '../proxy/model-id.js';
+import { readVaultAccountCredential } from './vault-credential.js';
 
 
 const P = 'devin';
@@ -59,16 +57,6 @@ export function devinServerUrlFromCred(cred?: string | null): string {
   const raw = (cred || '').trim();
   const url = raw.includes('=') ? (parseDevinCredentialsToml(raw).api_server_url || '').trim() : '';
   return (url || DEVIN_DEFAULT_SERVER).replace(/\/+$/, '');
-}
-
-function readNativeCredentialsFile(filePath = getDevinCredentialsPath()): string | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    return raw.trim() ? raw : null;
-  } catch {
-    return null;
-  }
 }
 
 export interface DevinQuotaWindow {
@@ -360,10 +348,8 @@ export function formatDevinUsageSummary(snap: DevinQuotaSnapshot, nowMs = Date.n
   return lines.join('\n');
 }
 
-async function loadDevinSnapshot(accountName?: string): Promise<DevinQuotaSnapshot | null> {
-  const cred = accountName
-    ? await getSecret(P, accountName).catch(() => null)
-    : readNativeCredentialsFile();
+async function loadDevinSnapshot(accountName: string): Promise<DevinQuotaSnapshot | null> {
+  const { raw: cred } = await readVaultAccountCredential(P, accountName);
   const key = devinApiKeyFromCred(cred);
   if (!key) return null;
   try {
@@ -375,52 +361,15 @@ async function loadDevinSnapshot(accountName?: string): Promise<DevinQuotaSnapsh
   }
 }
 
-async function storeDevinAccount(name: string, fileRaw: string, label?: string): Promise<void> {
-  await setSecret(P, name, fileRaw);
-  let email: string | undefined;
-  try {
-    const key = devinApiKeyFromCred(fileRaw);
-    if (key) {
-      const { body } = await fetchDevinUserStatus(key, devinServerUrlFromCred(fileRaw));
-      email = body ? parseDevinUserStatus(body).email : undefined;
-    }
-  } catch {}
-  addAccount({ provider: P, name, label: label || name, email });
-  setActive(P, name);
-}
-
 export const devinAdapter: ProviderAdapter = {
   name: P,
 
-  async loadCurrent(name: string, label?: string) {
-    const raw = readNativeCredentialsFile();
-    if (!raw || !devinApiKeyFromCred(raw)) {
-      throw new Error('No active Devin credential found. Run `devin auth login` first, then `asx login devin <name>`.');
-    }
-    await storeDevinAccount(name, raw, label);
-  },
-
-  async getCurrentEmail() {
-    try {
-      const raw = readNativeCredentialsFile();
-      const key = devinApiKeyFromCred(raw);
-      if (!key) return undefined;
-      const { body } = await fetchDevinUserStatus(key, devinServerUrlFromCred(raw));
-      return body ? parseDevinUserStatus(body).email : undefined;
-    } catch {
-      return undefined;
-    }
-  },
-
   async getUsage(accountName?: string) {
-    const cred = accountName
-      ? await getSecret(P, accountName).catch(() => null)
-      : readNativeCredentialsFile();
+    if (!accountName) return 'No stored credential for this account.';
+    const { raw: cred } = await readVaultAccountCredential(P, accountName);
     const key = devinApiKeyFromCred(cred);
     if (!key) {
-      return accountName
-        ? 'No stored credential for this account.'
-        : 'No active Devin credential. Run `devin auth login` (or `asx login devin`).';
+      return 'No stored credential for this account.';
     }
     let status = 0;
     let body: any = null;
@@ -463,16 +412,6 @@ export const devinAdapter: ProviderAdapter = {
     return out;
   },
 
-  async getCurrentCredential() {
-    return readNativeCredentialsFile();
-  },
-
-  async clearCurrent() {
-    try {
-      fs.rmSync(getDevinCredentialsPath(), { force: true });
-    } catch {}
-  },
-
   getLoginCommand() {
     return ['devin', 'auth', 'login'];
   },
@@ -480,7 +419,7 @@ export const devinAdapter: ProviderAdapter = {
   async isExpired(accountName?: string) {
     // Opaque session keys carry no readable expiry — probe liveness instead.
     // Only 401/403 means expired; network/other errors must not trigger refresh.
-    const cred = await getSecret(P, accountName || '').catch(() => null);
+    const { raw: cred } = await readVaultAccountCredential(P, accountName);
     const key = devinApiKeyFromCred(cred);
     if (!key) return false;
     try {
@@ -493,54 +432,43 @@ export const devinAdapter: ProviderAdapter = {
 
   async refresh(accountName?: string) {
     const name = accountName || '';
-    const rawCred = (await getSecret(P, name).catch(() => null)) || '';
+    const { raw: rawCred, vaultUser } = await readVaultAccountCredential(P, name);
     const key = devinApiKeyFromCred(rawCred);
     if (!key) return { ok: false, message: 'no stored credential' };
+    if (!vaultUser) return { ok: false, message: 'no vault user for this account', needsRelogin: true };
     const serverUrl = devinServerUrlFromCred(rawCred);
-    // Stage the stored credential into an isolated XDG home so the CLI trigger
-    // validates THIS account (never the host-live session).
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-refresh-'));
+    // CLI trigger inside the vault container: `devin auth status` runs as the
+    // vault user (its own isolated home), so a rotated session lands in the
+    // container credential — never on the host. Exit code is advisory; the
+    // direct probe below decides.
     try {
-      const stagedDir = path.join(tmpHome, 'devin');
-      fs.mkdirSync(stagedDir, { recursive: true, mode: 0o700 });
-      const stagedFile = path.join(stagedDir, 'credentials.toml');
-      fs.writeFileSync(stagedFile, rawCred.endsWith('\n') ? rawCred : rawCred + '\n', { mode: 0o600 });
-      // CLI-native trigger: `devin auth status` validates (and would surface)
-      // the staged session. Exit code is advisory — the direct probe below decides.
-      try {
-        execFileSync('devin', ['auth', 'status'], {
-          env: { ...process.env, XDG_DATA_HOME: tmpHome, XDG_CONFIG_HOME: tmpHome },
-          stdio: 'ignore',
-          timeout: 20000,
-        });
-      } catch {}
-      // Adopt a rotated key if the CLI wrote one back.
-      let effectiveKey = key;
-      try {
-        const rotated = devinApiKeyFromCred(fs.readFileSync(stagedFile, 'utf8'));
-        if (rotated && rotated !== key) {
-          await setSecret(P, name, fs.readFileSync(stagedFile, 'utf8'));
-          effectiveKey = rotated;
-        }
-      } catch {}
-      // Ground truth: direct status probe.
-      try {
-        const { status } = await fetchDevinUserStatus(effectiveKey, serverUrl);
-        if (status >= 200 && status < 300) {
-          return {
-            ok: true,
-            message: effectiveKey !== key ? 'adopted rotated devin session' : 'devin session alive (no rotation needed)',
-          };
-        }
-        if (status === 401 || status === 403) {
-          return { ok: false, message: 'devin session disconnected — run `devin auth login` then `asx login devin`', needsRelogin: true };
-        }
-        return { ok: false, message: `devin session check failed (HTTP ${status})` };
-      } catch (e: any) {
-        return { ok: false, message: `devin session check error: ${e?.message || e}` };
+      const { execInVault } = await import('../docker/container.js');
+      await execInVault(['devin', 'auth', 'status'], { user: vaultUser });
+    } catch {}
+    // Adopt a rotated key if the in-vault CLI wrote one back.
+    let effectiveKey = key;
+    try {
+      const rotatedRaw = (await readVaultAccountCredential(P, name)).raw || '';
+      const rotated = devinApiKeyFromCred(rotatedRaw);
+      if (rotated && rotated !== key) {
+        effectiveKey = rotated;
       }
-    } finally {
-      try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
+    } catch {}
+    // Ground truth: direct status probe.
+    try {
+      const { status } = await fetchDevinUserStatus(effectiveKey, serverUrl);
+      if (status >= 200 && status < 300) {
+        return {
+          ok: true,
+          message: effectiveKey !== key ? 'adopted rotated devin session [vault synced]' : 'devin session alive (no rotation needed)',
+        };
+      }
+      if (status === 401 || status === 403) {
+        return { ok: false, message: 'devin session disconnected — run `asx login devin`', needsRelogin: true };
+      }
+      return { ok: false, message: `devin session check failed (HTTP ${status})` };
+    } catch (e: any) {
+      return { ok: false, message: `devin session check error: ${e?.message || e}` };
     }
   },
 };

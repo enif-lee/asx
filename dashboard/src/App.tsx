@@ -2,9 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCwIcon, SearchIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
-import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AccountCard } from '@/components/AccountCard';
@@ -20,42 +18,68 @@ import {
   type RoutePriorityPolicy,
   type UsageRow,
 } from '@/lib/api';
+import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
+import { loadSnapshot, saveSnapshot } from '@/lib/snapshot';
 import { filterModelGroups } from '@/lib/search';
 
+const emptyPolicy: RoutePriorityPolicy = { enabled: true, families: {}, models: {}, catalog: {} };
+
 export function App() {
+  const [cached] = useState(loadSnapshot);
   const [online, setOnline] = useState(false);
-  const [rows, setRows] = useState<UsageRow[]>([]);
-  const [groups, setGroups] = useState<DashboardModelGroup[]>([]);
-  const [policy, setPolicy] = useState<RoutePriorityPolicy>({ enabled: true, families: {}, models: {} });
-  const [familyLabels, setFamilyLabels] = useState<Record<string, string>>({});
+  const [rows, setRows] = useState<UsageRow[]>(cached?.rows ?? []);
+  const [groups, setGroups] = useState<DashboardModelGroup[]>(cached?.groups ?? []);
+  const [policy, setPolicy] = useState<RoutePriorityPolicy>(cached?.policy ?? emptyPolicy);
+  const [familyLabels, setFamilyLabels] = useState<Record<string, string>>(cached?.familyLabels ?? {});
   const [tab, setTab] = useState('accounts');
   const [query, setQuery] = useState('');
   const [familiesOpen, setFamiliesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [booting, setBooting] = useState(!cached);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     const ok = await fetchHealth();
     setOnline(ok);
     if (!ok) {
       setError('Gateway unreachable. Start Docker, then asx start.');
+      setBooting(false);
       return;
     }
     setError(null);
-    try {
-      const [usage, models] = await Promise.all([fetchUsage(), fetchModelGroups()]);
+    const usageP = fetchUsage(force).then((usage) => {
       setRows(usage);
+      return usage;
+    });
+    const modelsP = fetchModelGroups(force).then((models) => {
       setGroups(models.groups);
       setPolicy(models.policy);
       setFamilyLabels(models.families);
+      return models;
+    });
+    try {
+      const [usage, models] = await Promise.all([usageP, modelsP]);
+      saveSnapshot({
+        rows: usage,
+        groups: models.groups,
+        policy: models.policy,
+        familyLabels: models.families,
+      });
     } catch (e) {
       console.error(e);
+    } finally {
+      setBooting(false);
     }
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const id = setInterval(() => void refresh(), 30_000);
+    void refresh(false);
+    const id = setInterval(() => void refresh(false), 30_000);
     return () => clearInterval(id);
+  }, [refresh]);
+
+  useEffect(() => {
+    window.__asxRefresh = () => { void refresh(false); };
+    return () => { delete window.__asxRefresh; };
   }, [refresh]);
 
   useEffect(() => {
@@ -96,9 +120,17 @@ export function App() {
     setFamilyLabels(models.families);
   }
 
+  function onToggle(modelId: string, provider: string, family?: string) {
+    void persistPolicy(toggleModelBackend(policy, modelId, provider, family));
+  }
+
+  function onEnabledChange(modelId: string, enabled: boolean) {
+    void persistPolicy(setModelEnabled(policy, modelId, enabled));
+  }
+
   return (
     <div className="flex h-full flex-col bg-background text-foreground">
-      <header className="flex shrink-0 items-center justify-between border-b border-border bg-card px-3.5 py-2.5">
+      <header className="flex shrink-0 items-center justify-between border-b border-border bg-card px-3.5 py-1.5">
         <div className="flex items-center gap-2">
           <div className="flex size-[22px] items-center justify-center rounded bg-primary text-[12px] font-bold text-primary-foreground">A</div>
           <h1 className="text-[13px] font-semibold tracking-wide">ASX Gateway</h1>
@@ -107,19 +139,19 @@ export function App() {
           <Badge
             id="gw-status"
             variant={online ? 'secondary' : 'destructive'}
-            className={online ? 'border-green-800 bg-green-950 text-green-400' : ''}
+            className={online ? 'rounded-full border-[#166534] bg-[#052e16] text-[#22c55e]' : 'rounded-full'}
             data-online={online ? 'true' : 'false'}
           >
             <i className={`size-1.5 rounded-full ${online ? 'bg-green-400' : 'bg-red-400'}`} />
             {online ? 'Online' : 'Offline'}
           </Badge>
-          <Button type="button" variant="ghost" size="icon-xs" onClick={() => void refresh()} title="Reload">
+          <Button type="button" variant="ghost" size="icon-xs" onClick={() => void refresh(true)} title="Reload">
             <RefreshCwIcon />
           </Button>
         </div>
       </header>
 
-      <div className="grid shrink-0 grid-cols-4 gap-1.5 border-b border-border bg-[#161616] px-3 py-1.5 text-center">
+      <div data-testid="stats-bar" className="flex h-[42px] shrink-0 items-center justify-between gap-3 border-b border-border bg-[#161616] px-3 text-[10px]">
         <Kpi label="REQS" value={String(totalReqs)} />
         <Kpi label="TOKENS" value="—" />
         <Kpi label="ACCOUNTS" value={String(rows.length)} />
@@ -127,20 +159,54 @@ export function App() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-0">
-        <TabsList className="w-full shrink-0 justify-start rounded-none border-b border-border bg-background px-3">
-          <TabsTrigger value="accounts">Accounts</TabsTrigger>
-          <TabsTrigger value="models">Virtual Models</TabsTrigger>
+        <TabsList data-testid="tab-bar" className="flex h-[42px] w-full shrink-0 rounded-none border-b border-border bg-background p-0">
+          <TabsTrigger value="accounts" className="h-full flex-1 rounded-none py-0">Accounts</TabsTrigger>
+          <TabsTrigger value="models" className="h-full flex-1 rounded-none py-0">Virtual Models</TabsTrigger>
         </TabsList>
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+        {tab === 'models' ? (
+          <div className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-3 text-[11px]">
+            <label className="flex shrink-0 items-center gap-1.5 text-foreground">
+              <Switch
+                id="prio-enabled"
+                checked={!!policy.enabled}
+                onCheckedChange={(checked) => void persistPolicy({ ...policy, enabled: checked })}
+              />
+              Backend priority
+            </label>
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 px-1.5" onClick={() => setFamiliesOpen((v) => !v)}>
+              Families
+            </Button>
+            <label className="flex min-w-0 flex-1 items-center gap-1.5">
+              <SearchIcon className="size-3 shrink-0 text-muted-foreground" />
+              <input
+                id="model-search"
+                className="h-6 w-full border-0 border-b border-[#2a2a2a] bg-transparent px-0 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-primary"
+                placeholder="Search models, accounts, providers"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Search virtual models"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {query ? (
+                <Button type="button" variant="ghost" size="xs" className="h-5 px-1" onClick={() => setQuery('')} title="Clear">×</Button>
+              ) : null}
+              <span className="shrink-0 text-[10px] text-muted-foreground">
+                {groups.length ? (query.trim() ? `${matched.length} / ${groups.length}` : String(groups.length)) : ''}
+              </span>
+            </label>
+          </div>
+        ) : null}
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
           <TabsContent value="accounts" className="mt-0 flex flex-col gap-1.5">
-            {error ? (
+            {error && !rows.length ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>Gateway unreachable</EmptyTitle>
                   <EmptyDescription>{error}</EmptyDescription>
                 </EmptyHeader>
               </Empty>
-            ) : !rows.length ? (
+            ) : booting && !rows.length ? null : !rows.length ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>No accounts configured</EmptyTitle>
@@ -151,56 +217,26 @@ export function App() {
               rows.map((row) => <AccountCard key={row.accountName} row={row} />)
             )}
           </TabsContent>
-          <TabsContent value="models" className="mt-0 flex flex-col gap-2">
-            <div className="flex items-center gap-2.5 text-[11px] text-muted-foreground">
-              <label className="flex items-center gap-1.5 text-foreground">
-                <Switch
-                  id="prio-enabled"
-                  checked={!!policy.enabled}
-                  onCheckedChange={(checked) => void persistPolicy({ ...policy, enabled: checked })}
-                />
-                Backend priority
-              </label>
-              <Button type="button" size="xs" variant="outline" className="h-6" onClick={() => setFamiliesOpen((v) => !v)}>
-                Families
-              </Button>
-            </div>
+          <TabsContent value="models" className="mt-0 flex flex-col gap-1.5">
             {familiesOpen ? (
               <FamiliesPanel policy={policy} familyLabels={familyLabels} onChange={(next) => void persistPolicy(next)} />
             ) : null}
-            <div className="sticky top-0 z-10 flex items-center gap-1.5 bg-background pb-2">
-              <SearchIcon className="size-3.5 text-muted-foreground" />
-              <Input
-                id="model-search"
-                className="h-7 text-xs"
-                placeholder="Search models, accounts, providers"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                aria-label="Search virtual models"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              {query ? (
-                <Button type="button" variant="ghost" size="xs" onClick={() => setQuery('')} title="Clear">×</Button>
-              ) : null}
-              <span className="shrink-0 text-[10px] text-muted-foreground">
-                {groups.length ? (query.trim() ? `${matched.length} / ${groups.length}` : String(groups.length)) : ''}
-              </span>
-            </div>
-            {!matched.length ? (
+            {booting && !matched.length ? null : !matched.length ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>No matching models found</EmptyTitle>
                 </EmptyHeader>
               </Empty>
             ) : (
-              matched.map((g) => <ModelCard key={g.modelId} group={g} onPrefer={onPrefer} />)
+              matched.map((g) => (
+                <ModelCard key={g.modelId} group={g} onToggle={onToggle} onPrefer={onPrefer} onEnabledChange={onEnabledChange} />
+              ))
             )}
           </TabsContent>
         </div>
       </Tabs>
 
-      <footer className="flex shrink-0 items-center justify-between border-t border-border bg-card px-3.5 py-2 text-[11px] text-muted-foreground">
+      <footer className="flex shrink-0 items-center justify-between border-t border-border bg-card px-3.5 py-1 text-[11px] text-muted-foreground">
         <span>asx &lt;harness&gt;</span>
         <span>pace from quota windows</span>
       </footer>
@@ -210,11 +246,9 @@ export function App() {
 
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
-    <Card className="gap-0 py-1">
-      <CardContent className="px-1 py-0.5">
-        <span className="block text-[10px] text-muted-foreground">{label}</span>
-        <strong className="text-[13px] text-primary">{value}</strong>
-      </CardContent>
-    </Card>
+    <div className="flex items-baseline gap-1">
+      <span className="text-muted-foreground">{label}</span>
+      <strong className="text-[12px] font-semibold text-[#60a5fa]">{value}</strong>
+    </div>
   );
 }

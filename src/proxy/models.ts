@@ -164,6 +164,8 @@ function defaults(provider: string): BackendChoice[] {
       { id: 'gpt-5-mini', model: 'gpt-5-mini' },
     ];
   }
+  // Pi is a frontend-only container of other providers' keys — no upstream.
+  if (p === 'pi') return [];
   return [{ id: 'asx-proxy', model: 'asx-proxy' }];
 }
 

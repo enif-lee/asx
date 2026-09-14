@@ -13,7 +13,6 @@ export interface ListRowInput {
   vaultUser?: string;
   vaultLabel?: string;
   active: boolean;
-  live: boolean;
   usage: string;
 }
 
@@ -34,20 +33,20 @@ export function vaultCell(row: ListRowInput): string {
 /**
  * Default: Provider / Account / Email only.
  * `-v`: add Vault.
- * `-s`: add Active / System.
+ * `-s`: add Active.
  * `-u`: add Usage (unchanged meaning).
  */
 export function presentList(rows: ListRowInput[], flags: ListFlags = {}): ListPresentation {
   const headers = ['Provider', 'Account', 'Email'];
   if (flags.vault) headers.push('Vault');
-  if (flags.system) headers.push('Active', 'System');
+  if (flags.system) headers.push('Active');
   if (flags.usage) headers.push('Usage');
 
   const cells = rows.map((r) => {
     const row = [r.provider, r.name, r.email];
     if (flags.vault) row.push(vaultCell(r));
     if (flags.system) {
-      row.push(r.active ? '*' : '', r.live ? '●' : '');
+      row.push(r.active ? '*' : '');
     }
     if (flags.usage) row.push(r.usage);
     return row;

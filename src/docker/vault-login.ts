@@ -50,7 +50,7 @@ function canonicalVaultProvider(provider: string): string {
 /**
  * Argv executed inside the vault for `asx login`.
  * OAuth harnesses use the same login command as the host adapter (with grok
- * forced to `grok login`, and a bare `codex` becoming `codex login`).
+ * forced to `grok login`, and a bare `codex` becoming `codex login --device-auth`).
  * API-key glm/zai never exec a `zai`/`glm` binary.
  */
 export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
@@ -70,8 +70,8 @@ export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
   if (p === 'grok') cmd = ['grok', 'login'];
   else if (p === 'claude') cmd = cmd?.length ? cmd : ['claude', 'auth', 'login'];
   else if (p === 'codex') {
-    if (!cmd?.length) cmd = ['codex', 'login'];
-    else if (cmd.length === 1) cmd = [cmd[0], 'login'];
+    if (!cmd?.length) cmd = ['codex', 'login', '--device-auth'];
+    else if (cmd.length === 1) cmd = [cmd[0], 'login', '--device-auth'];
   } else if (p === 'agy') cmd = cmd?.length ? cmd : ['agy', 'auth', 'login'];
   else if (p === 'cursor') cmd = cmd?.length ? cmd : ['cursor-agent', 'login'];
 
@@ -91,13 +91,18 @@ export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
   return { kind: 'oauth', argv: cmd, bin: cmd[0], ...(env ? { env } : {}) };
 }
 
+/** `bash -l` sources /etc/profile and drops /opt/asx-harnesses/bin from PATH. */
+export function vaultWhichArgv(bin: string): string[] {
+  return [
+    'bash',
+    '-c',
+    `command -v ${bin} || { test -x "${VAULT_HARNESS_PREFIX}/bin/${bin}" && echo "${VAULT_HARNESS_PREFIX}/bin/${bin}"; } || { test -x "$HOME/.local/bin/${bin}" && echo "$HOME/.local/bin/${bin}"; }`,
+  ];
+}
+
 export async function defaultWhichInVault(bin: string, user?: string): Promise<string | null> {
   if (!/^[a-zA-Z0-9._-]+$/.test(bin)) return null;
-  // Login shell for PATH, plus ~/.local/bin where script installers (cursor-agent) drop binaries.
-  const res = await execInVault(
-    ['bash', '-lc', `command -v ${bin} || { test -x "$HOME/.local/bin/${bin}" && echo "$HOME/.local/bin/${bin}"; }`],
-    { user, env: { PATH: VAULT_LOGIN_PATH } },
-  );
+  const res = await execInVault(vaultWhichArgv(bin), { user, env: { PATH: VAULT_LOGIN_PATH } });
   const p = (res.stdout || '').trim().split('\n').pop()?.trim();
   if (res.code === 0 && p) return p;
   return null;

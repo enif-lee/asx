@@ -40,5 +40,7 @@ describe('menubar status icon', () => {
     expect(swift).toContain('isTemplate');
     expect(swift).toContain('NSStatusItem.squareLength');
     expect(swift).toContain('loadDashboard');
+    expect(swift).toContain('__asxRefresh');
+    expect(swift).toContain('isDashboardLoaded');
   });
 });

@@ -20,18 +20,18 @@ export async function fetchHealth(): Promise<boolean> {
   }
 }
 
-export async function fetchUsage(): Promise<UsageRow[]> {
-  const r = await fetch('/api/usage');
+export async function fetchUsage(force = false): Promise<UsageRow[]> {
+  const r = await fetch(force ? '/api/usage?refresh=1' : '/api/usage');
   const j = await r.json();
   return Array.isArray(j) ? j : (j.rows || []);
 }
 
-export async function fetchModelGroups(): Promise<ModelGroupsResponse> {
-  const r = await fetch('/api/model-groups');
+export async function fetchModelGroups(force = false): Promise<ModelGroupsResponse> {
+  const r = await fetch(force ? '/api/model-groups?refresh=1' : '/api/model-groups');
   const j = await r.json();
   return {
     groups: j.groups || [],
-    policy: j.policy || { enabled: true, families: {}, models: {} },
+    policy: j.policy || { enabled: true, families: {}, models: {}, catalog: {} },
     families: j.families || {},
   };
 }

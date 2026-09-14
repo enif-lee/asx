@@ -210,6 +210,12 @@ describe('cursor run response', () => {
     expect(first).toEqual([{ type: 'tool_call_delta', index: 0, id: 'call_1', name: 't', argsDelta: '{}' }]);
     expect(second).toEqual([]);
   });
+
+  it('flushes a done event when the cursor stream closes without one', () => {
+    const parser = new CursorRunParser();
+    expect(parser.flush()).toEqual([{ type: 'done' }]);
+    expect(parser.flush()).toEqual([]);
+  });
 });
 
 describe('cursor bidi handshake', () => {

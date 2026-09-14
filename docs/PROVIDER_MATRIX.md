@@ -1,6 +1,8 @@
 # Provider Capability Matrix
 
-ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의:
+ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역분석 API·vault 경로**는 [`docs/providers/`](./providers/README.md). 새 제공자 체크리스트는 [`ADDING_AGENT_OR_PROVIDER.md`](./ADDING_AGENT_OR_PROVIDER.md).
+
+각 컬럼의 정의:
 
 | 컬럼 | 의미 |
 |---|---|
@@ -52,7 +54,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 
 - **소스(frontend) 감지** — `detectSourceProvider()`: `/messages`→claude, `/responses`→codex, `/generateContent`→gemini(agy), `/chat/completions`·`/completions`→grok (UA에 `codex` 포함 시 codex). 기본값 codex. `/exa.*`는 이 함수를 타지 않고 Devin Connect-RPC 핸들러로 분기.
 - **백엔드 계정 선택** — `parseModelRoute()`: 가상 모델 id(`<account> <PrettyModel>`), 레거시 `<account>--<model>`, `<account>:<model>` 합성 id, 또는 `x-asx-profile` / `x-profile` 헤더. 폴백 순서: `defaultProfile` → `personal.codex` → active codex → active claude → 첫 계정.
-- **Credential 해석** (`token-manager.ts`) — vault 유저 홈 파일 우선, 없으면 host secure store. `isExpired()` → `refresh()`를 single-flight로 수행하고 vault에 다시 씀. 60초 메모리 캐시.
+- **Credential 해석** (`token-manager.ts`) — vault 유저 홈 파일만 읽는다 (host fallback 없음). `isExpired()` → `refresh()`를 single-flight로 수행하고 vault에서 다시 읽는다. 60초 메모리 캐시.
 
 모델 카탈로그 해석 순서 (`src/proxy/models.ts`): env `ASX_<PROV>_MODELS` → `<config>/models.json` → 메모리 캐시 → 디스크 캐시(`model-cache.json`) → 리모트 API → 내장 기본값.
 
@@ -68,9 +70,9 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Backend | `POST https://api.anthropic.com/v1/messages?beta=true`. Bearer OAuth + `anthropic-beta: claude-code-20250219,oauth-2025-04-20`. system 첫 블록은 Claude Code identity 강제. cross-provider 실행 시 extended thinking 비활성(fable 제외), `temperature/top_p/top_k` 미전송 |
 | Models API | `GET https://api.anthropic.com/v1/models` (Bearer + oauth beta). 기본값: `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 | Usage | `GET https://api.anthropic.com/api/oauth/usage` → `five_hour`/`seven_day` utilization + `resets_at` → `5h`/`7d` 윈도우 |
-| User Info | `GET https://api.anthropic.com/api/oauth/profile` → `email_address`, `uuid`, `organization`(type/billing, `has_claude_max`). 로컬 `.claude.json` `oauthAccount`(email, orgUuid, accountUuid)와 소유자 검증 |
-| Credential | macOS Keychain `Claude Code-credentials-<sha256(home)[:8]>` (profile별) 또는 `~/.claude/.credentials.json`; `claudeAiOauth{accessToken, refreshToken, expiresAt, rateLimitTier, subscriptionType}`. `--long-lived`는 `{type:'claude-code-oauth-token'}` 저장. Vault 경로: `/home/<u>/.claude.json` (fallback `.claude/credentials.json`) |
-| Refresh | `POST https://console.anthropic.com/v1/oauth/token` (refresh_token grant, client_id `9d1c250a-…`). 동일 generation이면 native store에도 동기화 |
+| User Info | `GET https://api.anthropic.com/api/oauth/profile` → `email_address`, `uuid`, `organization`(type/billing, `has_claude_max`) |
+| Credential | **vault-only**: `/home/<u>/.claude/.credentials.json` (fallback `/home/<u>/.claude.json`); `claudeAiOauth{accessToken, refreshToken, expiresAt, rateLimitTier, subscriptionType}`. `--long-lived`는 `{type:'claude-code-oauth-token'}` 저장. host Keychain/파일은 읽지 않음 |
+| Refresh | `POST https://console.anthropic.com/v1/oauth/token` (refresh_token grant, client_id `9d1c250a-…`). 회전된 credential은 vault에만 기록 |
 | Vault login | `claude auth login` (npm `@anthropic-ai/claude-code`) |
 
 ### Codex (`codex`)
@@ -82,9 +84,9 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Models API | `GET https://chatgpt.com/backend-api/codex/models` (Bearer + `ChatGPT-Account-Id`). 기본값: `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5` |
 | Usage | `GET https://chatgpt.com/backend-api/wham/usage` → `rate_limit.primary_window`/`secondary_window` (`limit_window_seconds`: 18000→5h, 604800→7d; Pro는 7d만), `plan_type`, `limit_reached` |
 | User Info | `auth.json`의 `email` 또는 `id_token` JWT claims (`email`); plan은 `id_token`의 `https://api.openai.com/auth` claim → `chatgpt_plan_type`, `chatgpt_subscription_active_until` |
-| Credential | `~/.codex/auth.json` (`CODEX_HOME` 존중) `{tokens:{access_token,id_token,account_id,refresh_token}}`. Vault 경로: `/home/<u>/.codex/auth.json` |
-| Refresh | native `codex doctor --summary` → `codex login status` (profile home이 `CODEX_HOME`이 되어 in-place refresh) |
-| Vault login | `codex login` (npm `@openai/codex`) |
+| Credential | **vault-only**: `/home/<u>/.codex/auth.json` — `{tokens:{access_token,id_token,account_id,refresh_token}}`. host `~/.codex`는 읽지 않음 |
+| Refresh | 컨테이너 안에서 `codex doctor --summary` → `codex login status` (vault 유저 home의 auth.json을 in-place refresh) |
+| Vault login | `codex login --device-auth` (npm `@openai/codex`) |
 
 ### Grok / xAI (`grok`, alias `xai`)
 
@@ -93,10 +95,10 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Frontend | `asx grok`. Agent wire: OpenAI Chat Completions (`POST /v1/chat/completions`). Injection: `GROK_HOME/config.toml`에 모델별 `[model."<id>"]` 엔트리(`base_url=<gw>/v1`, dummy `api_key`) + `permission_mode="always-approve"` |
 | Backend | OIDC JWT(`ey…`) → `POST https://cli-chat-proxy.grok.com/v1/chat/completions` (grok-cli 헤더군 + `x-grok-model-override`). API key(`xai-…`) → `POST https://api.x.ai/v1/chat/completions`. `reasoning_effort` 지원. 스트림 전용 |
 | Models API | OIDC → `GET https://cli-chat-proxy.grok.com/v1/models`; API key → `GET https://api.x.ai/v1/models`. 기본값: `grok-build` |
-| Usage | OIDC → `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` → 주간 풀(`7d`), 제품별 breakdown(`7d/<product>`), 월간 allowance(`monthly`, $), prepaid balance, on-demand. API key → `GET https://api.x.ai/v1/api-key`(메타데이터) + `/v1/models`의 rate-limit 헤더 + `XAI_MANAGEMENT_KEY`+`XAI_TEAM_ID` 설정 시 `management-api.x.ai/v1/billing/teams/<team>/prepaid/balance` |
-| User Info | `auth.json` 엔트리의 `email`; JWT claims |
-| Credential | `~/.grok/auth.json` (`GROK_HOME` 존중) issuer-keyed wrapper `{"<issuer>::<uuid>":{key,refresh_token,oidc_issuer,oidc_client_id,expires_at}}`; `XAI_API_KEY` env. Vault 경로: `/home/<u>/.grok/credentials.json` (fallback `auth.json`) |
-| Refresh | `POST <oidc_issuer>/oauth2/token` (form-encoded refresh_token grant, grok-cli 헤더 필요 — 아니면 Cloudflare 거부). system 프로필이면 native `~/.grok/auth.json`에도 반영 |
+| Usage | OIDC → `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` → 주간 풀(`7d`), 제품별 breakdown(`7d/<product>`), 월간 allowance(`monthly`, $), prepaid balance, on-demand. API key → `GET https://api.x.ai/v1/api-key`(메타데이터) + `/v1/models`의 rate-limit 헤더 |
+| User Info | vault credential 엔트리의 `email`; JWT claims |
+| Credential | **vault-only**: `/home/<u>/.grok/credentials.json` (fallback `auth.json`) — issuer-keyed wrapper `{"<issuer>::<uuid>":{key,refresh_token,oidc_issuer,oidc_client_id,expires_at}}` 또는 API key. host `~/.grok`/env는 읽지 않음 |
+| Refresh | `POST <oidc_issuer>/oauth2/token` (form-encoded refresh_token grant, grok-cli 헤더 필요 — 아니면 Cloudflare 거부). 회전된 credential은 vault에만 기록 |
 | Vault login | `grok login` (`curl -fsSL https://x.ai/cli/install.sh | bash`, root 설치 후 바이너리 정규화) |
 
 ### Z.AI (`zai`, alias `glm`)
@@ -108,20 +110,20 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Models API | `GET https://api.z.ai/api/coding/paas/v4/models` — 로그인 시 key 검증에도 사용. 응답은 oldest-first라 flagship-first로 재정렬(`rankZaiModelId`). 기본값: `glm-5.2`, `glm-5.2[1m]`, `glm-4.5-air` |
 | Usage | `GET https://api.z.ai/api/monitor/usage/quota/limit` (Authorization: key 그대로) → `TOKENS_LIMIT`의 `percentage`(remaining → 사용량으로 반전) + `nextResetTime` → `5h` 윈도우 |
 | User Info | ❌ API key만 — 계정 레이블만 표시 |
-| Credential | `asx login zai` 프롬프트 또는 `ASX_ZAI_API_KEY`로 수집한 API key. vault 저장 + host mirror |
+| Credential | `asx login zai` 프롬프트 또는 `ASX_ZAI_API_KEY`로 수집한 API key. vault에만 저장 (host 미러 없음) |
 | Vault login | `api-token` kind (바이너리 exec 없음) |
 
 ### Cursor (`cursor`)
 
 | 항목 | 내용 |
 |---|---|
-| Frontend | ⚠️ `asx cursor` (alias `cursor-agent`). Stock `cursor-agent`는 커스텀 base-url을 거부하므로 **`agent-local`** 이 필요 (`ASX_CURSOR_AGENT_LOCAL` → PATH `agent-local`/`cursor-agent-local` → Cursor Private Inference.app). Injection: 격리 `CURSOR_CONFIG_DIR`, `CURSOR_ENABLE_AUTHLESS=1`, `CURSOR_LOCAL_AGENT_BASE_URL=<gw>/v1`, dummy `CURSOR_LOCAL_AGENT_API_KEY`, `AGENT_LOCAL_MODELS`, `CURSOR_LOCAL_AGENT_HEADERS: X-ASX-Profile`. Wire는 기존 `/v1/chat/completions`(grok) 또는 `/v1/messages`(claude) |
+| Frontend | ⚠️ `asx cursor` (alias `cursor-agent`). Stock `cursor-agent`는 커스텀 base-url을 거부하므로 **`agent-local`** 이 필요 (`ASX_CURSOR_AGENT_LOCAL` → PATH `agent-local`/`cursor-agent-local` → `~/.local/bin` → Cursor Private Inference.app; 없으면 호스트에서 `cursor.com/internal-local-install` 실행). Injection: 격리 `CURSOR_CONFIG_DIR`, `CURSOR_ENABLE_AUTHLESS=1`, `CURSOR_LOCAL_AGENT_BASE_URL=<gw>/v1`, dummy `CURSOR_LOCAL_AGENT_API_KEY`, `AGENT_LOCAL_MODELS`, `CURSOR_LOCAL_AGENT_HEADERS: X-ASX-Profile`. Wire는 기존 `/v1/chat/completions`(grok) 또는 `/v1/messages`(claude) |
 | Backend | ⚠️ experimental. `POST https://agentn.global.api5.cursor.sh/agent.v1.AgentService/Run` — Connect-RPC framed-protobuf, **HTTP/2 전용**(fetch 불가 → 커스텀 `executeRequest`), Jyh-cipher checksum. stateless 실행(전체 transcript를 한 턴에 inline), tool은 MCP def/call로 변환. `base[effort=high]` variant 문법 |
 | Models API | `POST https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels` (`application/proto`, Connect-JSON fallback). `supportsAgent` 모델만 picker에 노출. 기본값: `composer-2.5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `gpt-5-mini` |
 | Usage | `GET https://cursor.com/api/usage-summary` — synthesized `WorkosCursorSessionToken=<uid>%3A%3A<jwt>` 쿠키. → `total`/`auto`/`api` 퍼센트 + on-demand $ + `billingCycleStart/End`. 팀/엔터프라이즈는 display message 파싱 fallback |
-| User Info | `accessToken` JWT `sub`(마지막 `|` 뒤가 userID), `auth.json`/`cachedEmail`의 email |
-| Credential | WorkOS JWT `{accessToken,refreshToken,email}`. 소스: IDE `state.vscdb`(`cursorAuth/*`, 우선) → `~/.cursor/auth.json`. Vault 경로: `/home/<u>/.config/cursor/auth.json` |
-| Refresh | `POST <endpoint>/auth/exchange_user_api_key`(apiKey 보유 시) → 아니면 host live 세션 adopt(같은 `sub`, 더 최신 `exp`) |
+| User Info | `accessToken` JWT `sub`(마지막 `|` 뒤가 userID), vault `auth.json`의 email |
+| Credential | **vault-only**: `/home/<u>/.config/cursor/auth.json` — WorkOS JWT `{accessToken,refreshToken,email}`. host IDE/File은 읽지 않음 |
+| Refresh | `POST <endpoint>/auth/exchange_user_api_key`(vault에 저장된 apiKey 보유 시). host live 세션 adopt 없음 |
 | Vault login | `cursor-agent login` (`AGENT_CLI_CREDENTIAL_STORE=file`, `NO_OPEN_BROWSER=1`; 없으면 `curl https://cursor.com/install`로 per-user 설치). headless 대안: `CURSOR_SESSION_TOKEN` 쿠키 붙여넣기 |
 
 **Frontend feasibility** (cursor-agent 번들 역분석 결과):
@@ -135,7 +137,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
   - `--authless`/`CURSOR_ENABLE_AUTHLESS=1`: Cursor 로그인 불필요, telemetry/백엔드 서비스 off (MCP·로컬 plugin·generateImage는 유지). authless에서 base-url을 cursor.sh/cursor.com으로 지정하면 차단(`CURSOR_LOCAL_AGENT_ALLOW_CURSOR_HOST`로 해제)
   - `CURSOR_LOCAL_AGENT_MAX_RETRIES` (기본 10, 최대 100), `CURSOR_LOCAL_AGENT_HEADERS` (추가 헤더, `User-Agent` 거부)
   - `--enable-bedrock`/`CURSOR_ENABLE_LOCAL_BEDROCK`: AWS Bedrock provider 모드 (region/`CURSOR_BEDROCK_BASE_URL`/`CURSOR_BEDROCK_DEFAULT_MODEL`)
-- `asx cursor`는 위 `agent-local` 경로로 구현됨. 바이너리가 없으면 `ASX_CURSOR_AGENT_LOCAL` 안내와 함께 실패한다. vault 이미지에 `agent-local`은 포함하지 않음(비공개 배포).
+- `asx cursor`는 위 `agent-local` 경로로 구현됨. 호스트에 없으면 `https://cursor.com/internal-local-install?{darwin\|linux\|win32}=true&channel=prod` 를 실행한다. 이 경로는 버전 슬러그가 아니라 Vercel 부트스트랩 라우트다 — 요청마다 스크립트 본문의 `VERSION`/`URL_PREFIX`만 최신 prod 빌드로 바뀐다. 바이너리는 `downloads.cursor.com/lab/{version}/{os}/{arch}/agent-cli-local-package.tar.gz`. 설치 이후 업데이트는 `agent-local update` → `getCliDownloadUrl(agent-cli-local-prod)`. vault 이미지에는 넣지 않음 — vault login은 계속 `cursor.com/install` + `cursor-agent`. 공개 문서에는 Agent Local installer가 없고, `cursor-agent-acp`는 stock CLI ACP 래퍼라 이 경로와 무관하다.
 
 ### Pi (`pi`)
 
@@ -145,8 +147,8 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Backend | ❌ (harness 전용 — pi는 멀티 프로바이더 credential 컨테이너) |
 | Models API | — (선택된 백엔드 프로필의 모델이 노출됨) |
 | Usage | ❌ `getUsage`/`getQuotas` 미구현 — 계정 레이블만 표시 |
-| User Info | `auth.json` 엔트리의 `email` 필드(있으면); 레이블은 프로바이더 키 목록(`anthropic+openai` 등) |
-| Credential | `~/.pi/agent/auth.json` (`PI_CODING_AGENT_DIR` 존중) 멀티-프로바이더 맵. `PI_AUTH_JSON` env로 통째 주입 가능 |
+| User Info | vault `auth.json` 엔트리의 `email` 필드(있으면); 레이블은 프로바이더 키 목록(`anthropic+openai` 등) |
+| Credential | **vault-only** (harness 전용 컨테이너): `PI_AUTH_JSON`으로 주입한 멀티-프로바이더 맵. host `~/.pi`는 읽지 않음 |
 | Vault login | 네이티브 비대화형 로그인 없음 — `asx vault shell <user>`에서 TUI `/login` 완료 후 `asx login pi` 재실행으로 capture |
 
 ### Antigravity / Gemini (`agy`, alias `gemini`)
@@ -157,9 +159,9 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Backend | `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:streamGenerateContent?alt=sse`. 인증: OAuth `access_token`이면 Bearer, 아니면 `x-goog-api-key` |
 | Models API | `GET https://generativelanguage.googleapis.com/v1beta/models` (`?key=` 또는 Bearer). `generateContent` 지원 모델만 필터. 기본값: `gemini-2.5-pro`, `2.5-flash`, `2.0-flash`, `1.5-pro` |
 | Usage | ❌ 쿼터 API 없음 — `getUsage`는 세션 정보만 표시(email + token expiry 또는 마스킹된 API key). `getQuotas` 없음 |
-| User Info | `id_token` JWT claims → `email`; 없으면 `GET https://www.googleapis.com/oauth2/v3/userinfo`; 마지막으로 `google_accounts.json`의 `active` |
-| Credential | macOS Keychain `gemini`/`antigravity`(`go-keyring-base64:` 형식) → `~/.gemini/oauth_creds.json` → `GEMINI_API_KEY`/`GOOGLE_API_KEY` env. Vault 경로: `/home/<u>/.gemini/oauth_creds.json` |
-| Refresh | `isExpired` 항상 false (native가 Keychain/Jetski로 갱신); `refresh` 미구현 |
+| User Info | vault credential의 `id_token` JWT claims → `email` |
+| Credential | **vault-only**: `/home/<u>/.gemini/oauth_creds.json` (OAuth) 또는 API key. host Keychain/파일/env는 읽지 않음 |
+| Refresh | `isExpired` 항상 false; `refresh` 미구현 |
 | Vault login | `agy auth login` (대화형, 종료 후 `oauth_creds.json` capture) 또는 host API-key 프롬프트 (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) |
 
 ### Devin (`devin`)
@@ -171,8 +173,8 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Models API | `POST <server>/exa.api_server_pb.ApiServerService/GetCliModelConfigs` (계정 활성화 모델) + 로그인 시 캐시된 `team_settings.*.bin` protobuf(field 7 = 허용 모델) 병합. `snapshotDevinModelCache`로 vault 유저 캐시를 공유 config에 복사. 기본값: `adaptive`, `swe-2-high`, `swe-1.7-lightning`, `claude-sonnet-5-medium`, `gpt-5-6-sol-medium` |
 | Usage | `POST <server>/exa.seat_management_pb.SeatManagementService/GetUserStatus` → `dailyQuotaRemainingPercent`/`weeklyQuotaRemainingPercent`(remaining → 반전), reset 시각, `availablePromptCredits` → `daily`/`weekly` 윈도우 + `prompt credits` |
 | User Info | 같은 `GetUserStatus` 응답 → `email`, `name`, `planStatus.planInfo.planName`, `teamsTier` |
-| Credential | `$XDG_DATA_HOME/devin/credentials.toml`의 `windsurf_api_key` 세션 토큰 (+ `api_server_url`). Vault 경로: `/home/<u>/.local/share/devin/credentials.toml` |
-| Refresh | 격리 XDG home에 credential stage → `devin auth status` 실행 → 회전된 key adopt, `GetUserStatus` probe로 최종 검증 (401/403만 expired로 판정) |
+| Credential | **vault-only**: `/home/<u>/.local/share/devin/credentials.toml`의 `windsurf_api_key` 세션 토큰 (+ `api_server_url`). host XDG 파일은 읽지 않음 |
+| Refresh | 컨테이너 안에서 `devin auth status` 실행 → 회전된 key adopt, `GetUserStatus` probe로 최종 검증 (401/403만 expired로 판정) |
 | Vault login | `devin auth login` (`curl -fsSL https://cli.devin.ai/install.sh | bash`) |
 
 ---
@@ -188,6 +190,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 
 | 영역 | 파일 |
 |---|---|
+| 제공자별 상세 | [`docs/providers/`](./providers/README.md) |
 | Provider 어댑터 | `src/providers/{claude-code,codex,key-adapter,cursor,pi,agy,devin}.ts`, 레지스트리 `src/providers/index.ts` |
 | Proxy wire 어댑터 | `src/proxy/adapters/{claude,codex,grok,zai,agy,cursor,devin}.ts`, 레지스트리 `src/proxy/adapters/index.ts` |
 | Same-schema 분기 | `src/proxy/wire-family.ts` (패밀리 판정), `src/proxy/passthrough.ts` (rewrite + byte pipe) |

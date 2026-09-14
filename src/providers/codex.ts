@@ -1,13 +1,8 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { execSync } from 'node:child_process';
-import { setSecret, getSecret } from '../storage/secure-store.js';
 import { addAccount } from '../storage/account-store.js';
-import { getCodexAuthPath, ensureDirFor } from '../utils/platform.js';
-import { getProfileHome } from '../storage/profile-home.js';
+import { readVaultCredential } from '../docker/credentials.js';
 import { renderUsageBar, formatReset, elapsedFromEndAndWindow } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
+import { readVaultAccountCredential } from './vault-credential.js';
 
 // Codex windows report reset_at (unix seconds) or reset_after_seconds (relative).
 function codexReset(w: any, nowMs = Date.now()): string {
@@ -84,14 +79,27 @@ function extractCodexEmail(authJson: string): string | undefined {
 
 const P = 'codex';
 
-function readCodexAuth(p = getCodexAuthPath()): string | null {
-  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
-}
-
-function writeCodexAuth(raw: string, p = getCodexAuthPath()) {
-  ensureDirFor(p);
-  fs.writeFileSync(p, raw);
-  try { fs.chmodSync(p, 0o600); } catch {}
+/**
+ * Trigger Codex's own token refresh inside the vault container: the vault
+ * user's auth.json is the single source of truth, and the in-vault `codex`
+ * binary refreshes it in place using the stored refresh_token.
+ * Returns the fresh credential, or null when unavailable.
+ */
+async function attemptVaultCodexRefresh(vaultUser: string): Promise<string | null> {
+  try {
+    const { execInVault } = await import('../docker/container.js');
+    try {
+      await execInVault(['codex', 'doctor', '--summary'], { user: vaultUser });
+    } catch {
+      // Non-fatal. Even if doctor reports issues, refresh may have occurred.
+      try {
+        await execInVault(['codex', 'login', 'status'], { user: vaultUser });
+      } catch {}
+    }
+    return await readVaultCredential(vaultUser, P).catch(() => null);
+  } catch {
+    return null;
+  }
 }
 
 function extractPlanFromIdToken(idToken: string) {
@@ -105,43 +113,14 @@ function extractPlanFromIdToken(idToken: string) {
 }
 
 async function attemptCodexNativeRefresh(accountName: string): Promise<boolean> {
-  try {
-    const stored = await getSecret(P, accountName);
-    if (!stored) return false;
+  const { raw, vaultUser } = await readVaultAccountCredential(P, accountName);
+  if (!raw || !vaultUser) return false;
+  const fresh = await attemptVaultCodexRefresh(vaultUser);
+  if (!fresh) return false;
 
-    // The profile home IS this account's CODEX_HOME and its auth.json is the SSOT,
-    // so native Codex refreshes the tokens in place — no temp copy, no sync-back,
-    // and it never touches the shared ~/.codex.
-    const home = getProfileHome(P, accountName);
-    const authPath = path.join(home, 'auth.json');
-    const env = { ...process.env, CODEX_HOME: home };
-
-    // `codex doctor --summary` validates auth.credentials and makes Codex perform
-    // its internal refresh (using the refresh_token) if the access token is expired
-    // or near expiry, writing the fresh tokens back to auth.json.
-    try {
-      execSync('codex doctor --summary', { env, stdio: 'ignore', timeout: 20000 });
-    } catch {
-      // Non-fatal. Even if doctor reports issues, refresh may have occurred.
-      // As a fallback also try the lighter status command.
-      try {
-        execSync('codex login status', { env, stdio: 'ignore', timeout: 8000 });
-      } catch {}
-    }
-
-    // Re-snapshot whatever is now in the SSOT file (should contain refreshed tokens).
-    const fresh = readCodexAuth(authPath);
-    if (!fresh) return false;
-
-    const email = extractCodexEmail(fresh);
-    addAccount({ provider: P, name: accountName, label: accountName, email });
-    // If the shared ~/.codex default still holds this account's old creds, update it too.
-    if (readCodexAuth() === stored) writeCodexAuth(fresh);
-
-    return true;
-  } catch {
-    return false;
-  }
+  const email = extractCodexEmail(fresh);
+  addAccount({ provider: P, name: accountName, label: accountName, email });
+  return true;
 }
 
 async function fetchCodexUsagePayload(
@@ -206,16 +185,8 @@ async function fetchAndFormatCodexUsage(
 
 export const codexAdapter: ProviderAdapter = {
   name: P,
-  async loadCurrent(name: string, label?: string) {
-    const cur = readCodexAuth();
-    if (!cur) throw new Error('No ~/.codex/auth.json found. Login with `codex` first.');
-    const email = extractCodexEmail(cur);
-    await setSecret(P, name, cur);
-
-    addAccount({ provider: P, name, label: label || name, email });
-  },
   async isExpired(accountName?: string) {
-    const raw = await getSecret(P, accountName || '');
+    const { raw } = await readVaultAccountCredential(P, accountName);
     if (!raw) return false;
     try {
       const t = (JSON.parse(raw).tokens) || {};
@@ -225,17 +196,17 @@ export const codexAdapter: ProviderAdapter = {
   },
 
   async refresh(accountName?: string) {
-    // Reuse Codex's own refresh flow (writes to native location, runs codex, reloads).
+    // Reuse Codex's own refresh flow inside the vault container.
     const did = await attemptCodexNativeRefresh(accountName || '');
     return did
-      ? { ok: true, message: 'refreshed via native codex' }
-      : { ok: false, message: 'native refresh failed', needsRelogin: true };
+      ? { ok: true, message: 'refreshed via in-vault codex' }
+      : { ok: false, message: 'in-vault refresh failed', needsRelogin: true };
   },
 
   async getUsage(accountName?: string) {
     const name = accountName || '';
     try {
-      let raw = await getSecret(P, name);
+      let raw = (await readVaultAccountCredential(P, name)).raw;
       if (!raw) return 'No stored credential for this account.';
 
       let data = JSON.parse(raw);
@@ -251,18 +222,15 @@ export const codexAdapter: ProviderAdapter = {
       // First attempt with current stored token
       let output = await fetchAndFormatCodexUsage(token, accountId, data, accountName);
 
-      // If it failed with an auth-related error, attempt indirect native refresh:
-      //  - write the snapshot to native location
-      //  - let `codex login status` (or equivalent) run Codex's own refresh using its refresh_token
-      //  - re-load the (now refreshed) credential back into the asx vault
-      //  - retry the usage fetch once
+      // If it failed with an auth-related error, trigger an in-vault refresh
+      // and retry once with the rotated token.
       const looksLikeAuthFail = /live usage fetch failed: (401|403)/.test(output) ||
         /auth|token|expired|unauthorized|invalid/i.test(output);
 
       if (looksLikeAuthFail) {
         const didRefresh = await attemptCodexNativeRefresh(name);
         if (didRefresh) {
-          raw = await getSecret(P, name);
+          raw = (await readVaultAccountCredential(P, name)).raw;
           if (raw) {
             data = JSON.parse(raw);
             token = data?.tokens?.access_token;
@@ -281,7 +249,7 @@ export const codexAdapter: ProviderAdapter = {
       try {
         const did = await attemptCodexNativeRefresh(name);
         if (did) {
-          const raw2 = await getSecret(P, name);
+          const raw2 = (await readVaultAccountCredential(P, name)).raw;
           if (raw2) {
             const d2 = JSON.parse(raw2);
             const t2 = d2?.tokens?.access_token;
@@ -298,7 +266,7 @@ export const codexAdapter: ProviderAdapter = {
 
   async getQuotas(accountName: string) {
     const loadToken = async (): Promise<{ token: string; accountId: string | undefined } | null> => {
-      const raw = await getSecret(P, accountName).catch(() => null);
+      const raw = (await readVaultAccountCredential(P, accountName)).raw;
       if (!raw) return null;
       try {
         const data = JSON.parse(raw);
@@ -313,7 +281,7 @@ export const codexAdapter: ProviderAdapter = {
     if (!creds) return [];
     let fetched = await fetchCodexUsagePayload(creds.token, creds.accountId);
     if (!fetched.payload) {
-      // Mirror getUsage: one native-refresh retry on auth failure.
+      // Mirror getUsage: one in-vault refresh retry on auth failure.
       const did = await attemptCodexNativeRefresh(accountName).catch(() => false);
       if (!did) return [];
       const retry = await loadToken();
@@ -324,23 +292,7 @@ export const codexAdapter: ProviderAdapter = {
     return mapCodexQuotas(fetched.payload);
   },
 
-  async getCurrentEmail() {
-    const cur = readCodexAuth();
-    return cur ? extractCodexEmail(cur) : undefined;
-  },
-
-  async getCurrentCredential() {
-    return readCodexAuth();
-  },
-
-  async clearCurrent() {
-    const p = getCodexAuthPath();
-    if (fs.existsSync(p)) {
-      try { fs.unlinkSync(p); } catch {}
-    }
-  },
-
   getLoginCommand() {
-    return ['codex'];
+    return ['codex', 'login', '--device-auth'];
   },
 };

@@ -20,7 +20,7 @@ export interface WindowBarLayout {
   usedLabel: string;
 }
 
-/** CLI-parity bar: used fill, elapsed shade, dimmed over-pace segment. */
+/** CLI-parity bar: used fill, elapsed shade, dim estimate + bright excess when over pace. */
 export function windowBarLayout(w: WindowBarInput): WindowBarLayout {
   const used = Math.min(100, Math.max(0, Number.isFinite(w.usedPct) ? w.usedPct : 0));
   const level = usageLevel(used);

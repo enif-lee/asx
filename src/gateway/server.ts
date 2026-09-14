@@ -13,7 +13,7 @@ import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.j
 import type { StreamCtx } from '../proxy/types.js';
 import { defaultTokenManager } from './token-manager.js';
 import { defaultStatsManager } from './stats.js';
-import { parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel } from './models.js';
+import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, visibleVirtualModels } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
@@ -180,6 +180,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           quotas = [];
         }
         if (quotas.length) defaultStatsManager.setQuotas(a.accountName, a.provider, quotas);
+        else defaultStatsManager.clearQuotas(a.accountName); // no credential → don't serve stale windows
       }));
       const rows = buildUsageRows(accounts, defaultStatsManager.getAll());
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -203,7 +204,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     if (req.method === 'GET' && urlPath === '/api/model-groups') {
-      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
+      const force = (req.url || '').includes('refresh=1');
+      if (!force) void refreshAndBuildVirtualModels();
+      const virtualModels = sortVirtualModelsByLabel(
+        force ? await refreshAndBuildVirtualModels() : buildVirtualModels(),
+      );
       const policy = loadRoutePriority();
       const groups = groupModelsByRealId(virtualModels.map((m) => ({
         id: m.id,
@@ -254,7 +259,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // 6. Models API (GET /v1/models or GET /models)
     if (req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath)) {
-      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
+      const virtualModels = sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels()));
       const choices = virtualModels.map((m) => ({ id: m.id, model: m.realModel }));
       const responseData = urlPath.includes('v1beta')
         ? pickAgent('agy')!.formatModels!(choices)
@@ -292,7 +297,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           reqId,
           isCancelled: () => clientClosed,
           resolveTarget: (model, header) => resolveTarget(opts, model, header),
-          listVirtualIds: async () => sortVirtualModelsByLabel(await refreshAndBuildVirtualModels()).map((m) => m.id),
+          listVirtualIds: async () => sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())).map((m) => m.id),
         });
       } catch (err: any) {
         dlog(`[gateway:${reqId}] devin-rpc error: ${err?.message || err}`);
@@ -406,8 +411,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const backend = pickBackend(targetProvider);
 
       if (!agent || !backend) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}` }));
+        const status = backend ? 500 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: backend
+            ? `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}`
+            : `Provider '${targetProvider}' is not a routable inference backend`,
+        }));
         return;
       }
 
@@ -451,7 +461,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done') { flush(); sawDone = true; }
+            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
             res.write(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
           flush();
