@@ -105,7 +105,7 @@ flowchart LR
   BackendWire --> Common --> AgentWire
 ```
 
-Do not add provider-to-provider converters. Each adapter only converts between its own wire format and `COMMON` from `src/proxy/types.ts`. Same-schema passthrough and the COMMON part expansion are specified in [Proxy Protocol](./PROXY_PROTOCOL.md).
+Do not add provider-to-provider converters. Each adapter only converts between its own wire format and `COMMON` from `src/proxy/types.ts`. When the agent's request wire and the backend's upstream wire share a family (`src/proxy/wire-family.ts`), the request **bypasses COMMON entirely** — `src/proxy/passthrough.ts` rewrites auth + model id and pipes bytes. Adapters only run on cross-wire paths, where they should use `CommonMessage.parts` (images/thinking) and `CommonToolDef.native` (builtins) instead of inventing provider-pair fields. Spec: [Proxy Protocol](./PROXY_PROTOCOL.md).
 
 ### Backend Provider
 

@@ -2,7 +2,7 @@ import type { BackendAdapter, CommonRequest, CommonEvent } from '../types.js';
 import { resolveChoice } from '../models.js';
 import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from './util.js';
 
-const ZAI_URL = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
+export const ZAI_URL = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
 
 // z.ai signals transient overload/rate limits with these codes — sometimes on a 200 body
 // ({"error":{"code":"1305","message":"...temporarily overloaded..."}}), which generic 5xx/429
@@ -32,7 +32,9 @@ export const zaiBackend: BackendAdapter = {
     // reasoning_effort). ponytail: high/max collapse to "enabled" — swap to reasoning_effort
     // if z.ai confirms it accepts graded effort. No effort (e.g. glm-4.5-air) -> model default.
     const effort = req.reasoningEffort || choice.effort;
-    if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
+    if (req.thinking === 'disabled') body.thinking = { type: 'disabled' };
+    else if (req.thinking === 'enabled') body.thinking = { type: 'enabled' };
+    else if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
     const tools = chatToolsFromCommon(req.tools);
     if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = req.toolChoice; }
     return {

@@ -1,6 +1,8 @@
 # ASX Proxy 프로토콜 표준화 확장
 
-> 상태: 설계안 (구현 전).
+> 상태: Phase 0–4 구현됨. same-schema passthrough, COMMON parts(image/thinking), native builtin 전부 라이브.
+> 구현: `src/proxy/wire-family.ts` (패밀리 판정), `src/proxy/passthrough.ts` (rewrite + byte pipe),
+> `src/proxy/server.ts` + `src/gateway/server.ts` (분기·count_tokens), 각 어댑터.
 > 대상: `src/proxy/types.ts`, `src/proxy/adapters/*`, `src/gateway/server.ts`.
 > 전제: hub-and-spoke COMMON은 유지한다. 프로바이더 쌍별 converter는 추가하지 않는다.
 

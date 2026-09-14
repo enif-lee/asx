@@ -179,6 +179,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 ## Cross-Provider 조합 가능성
 
 - **Agent(frontend) × Backend 조합**: agent 어댑터 5종(claude, codex, grok, pi, agy/gemini) × backend 어댑터 7종(claude, codex, grok, zai, agy/gemini, cursor, devin). COMMON 요청/이벤트로 변환하므로 N×N 변환기 없이 모든 조합이 가능. tool calling·session continuity·Codex `multi_agent_v1` 네임스페이스도 전달됨.
+- **Same-schema passthrough**: agent wire와 backend upstream이 같은 패밀리면 COMMON을 거치지 않고 auth/모델만 재작성해 바이트 파이프 (`src/proxy/wire-family.ts`, `src/proxy/passthrough.ts`). 적용 조합: claude→claude, codex→codex, agy→agy/gemini, grok/pi→grok/zai. 이미지·thinking signature·native tool·namespace가 보존되고 claude `count_tokens`는 upstream으로 전달됨. cursor/devin은 바이너리 와이어라 항상 COMMON.
 - **예시**: `asx codex` 실행 → 모델 피커에서 `work.claude Claude Opus 4.8` 선택 → Codex UI로 Claude 구독 사용.
 - **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto), zai/cursor/devin은 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
 
@@ -188,6 +189,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 |---|---|
 | Provider 어댑터 | `src/providers/{claude-code,codex,key-adapter,cursor,pi,agy,devin}.ts`, 레지스트리 `src/providers/index.ts` |
 | Proxy wire 어댑터 | `src/proxy/adapters/{claude,codex,grok,zai,agy,cursor,devin}.ts`, 레지스트리 `src/proxy/adapters/index.ts` |
+| Same-schema 분기 | `src/proxy/wire-family.ts` (패밀리 판정), `src/proxy/passthrough.ts` (rewrite + byte pipe) |
 | 모델 카탈로그 | `src/proxy/models.ts`, `src/gateway/models.ts` |
 | 게이트웨이 | `src/gateway/{server,token-manager,usage,quota-cache,stats}.ts` |
 | Harness 실행/주입 | `src/cli-surface.ts`, `src/gateway/launch.ts`, `src/proxy/inject.ts` |

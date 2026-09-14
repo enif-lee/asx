@@ -1,4 +1,4 @@
-import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonToolDef } from '../types.js';
+import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
 import { resolveChoice } from '../models.js';
 import { sseData as sse, sseHeaders, toText } from './util.js';
 
@@ -12,12 +12,19 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
     const parts = Array.isArray(c.parts) ? c.parts : [];
 
     const textParts: string[] = [];
+    const commonParts: CommonPart[] = [];
     const toolCalls: any[] = [];
 
     for (const p of parts) {
       if (!p) continue;
       if (typeof p.text === 'string') {
-        textParts.push(p.text);
+        // Gemini marks chain-of-thought with `thought: true` on a text part; that text is
+        // not user-visible content, so it stays out of the `content` fallback.
+        if (p.thought === true) commonParts.push({ type: 'thinking', text: p.text });
+        else { textParts.push(p.text); commonParts.push({ type: 'text', text: p.text }); }
+      } else if (p.inlineData?.data || p.inline_data?.data) {
+        const d = p.inlineData || p.inline_data;
+        commonParts.push({ type: 'image', mime: d.mimeType || d.mime_type || 'image/png', data: d.data });
       } else if (p.functionCall) {
         const fn = p.functionCall;
         toolCalls.push({
@@ -40,11 +47,12 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
       }
     }
 
-    if (textParts.length || toolCalls.length) {
+    if (textParts.length || commonParts.length || toolCalls.length) {
       out.push({
         role,
         content: textParts.join('\n'),
         toolCalls: toolCalls.length ? toolCalls : undefined,
+        ...(commonParts.some((p) => p.type !== 'text') ? { parts: commonParts } : {}),
       });
     }
   }
@@ -71,7 +79,14 @@ export function geminiContentsFromCommon(messages: CommonMessage[]): any[] {
     }
     if (m.role === 'assistant') {
       const parts: any[] = [];
-      if (m.content) parts.push({ text: m.content });
+      if (m.parts?.length) {
+        for (const p of m.parts) {
+          if (p.type === 'text' && p.text) parts.push({ text: p.text });
+          else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+          // thinking parts: Gemini CoT is output-only — replaying it would be forged
+          // chain-of-thought, so it is dropped on this cross-wire path.
+        }
+      } else if (m.content) parts.push({ text: m.content });
       if (m.toolCalls?.length) {
         for (const tc of m.toolCalls) {
           let args: any = {};
@@ -88,6 +103,14 @@ export function geminiContentsFromCommon(messages: CommonMessage[]): any[] {
       continue;
     }
     // user
+    if (m.parts?.length) {
+      const parts: any[] = [];
+      for (const p of m.parts) {
+        if (p.type === 'text' && p.text) parts.push({ text: p.text });
+        else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+      }
+      if (parts.length) { out.push({ role: 'user', parts }); continue; }
+    }
     out.push({ role: 'user', parts: [{ text: m.content }] });
   }
   return out;
@@ -107,6 +130,13 @@ export function geminiToolsToCommon(tools: any): CommonToolDef[] | undefined {
           parameters: fn.parametersJsonSchema || fn.parameters,
         });
       }
+      continue;
+    }
+    // Gemini builtins (google_search, url_context, code_execution, ...) have no
+    // functionDeclarations — keep the raw entry as a native builtin.
+    const key = t && typeof t === 'object' ? Object.keys(t)[0] : undefined;
+    if (key) {
+      out.push({ name: key, native: { kind: key === 'google_search' ? 'web_search' : 'gemini_builtin', raw: t } });
     }
   }
   return out.length ? out : undefined;
@@ -114,13 +144,22 @@ export function geminiToolsToCommon(tools: any): CommonToolDef[] | undefined {
 
 export function geminiToolsFromCommon(tools?: CommonToolDef[]): any[] | undefined {
   if (!tools || !tools.length) return undefined;
-  return [{
-    functionDeclarations: tools.map((t) => ({
+  const out: any[] = [];
+  const fns: any[] = [];
+  for (const t of tools) {
+    if (t.native) {
+      if (t.native.kind === 'gemini_builtin') { out.push(t.native.raw); continue; }
+      if (t.native.kind === 'web_search') { out.push({ google_search: {} }); continue; }
+      continue; // unknown builtin — dropped, never faked as a function
+    }
+    fns.push({
       name: t.name,
       description: t.description || '',
       parameters: t.parameters || { type: 'OBJECT', properties: {} },
-    })),
-  }];
+    });
+  }
+  if (fns.length) out.unshift({ functionDeclarations: fns });
+  return out.length ? out : undefined;
 }
 
 // --- Agent Adapter (agy wire -> COMMON) ------------------------------
@@ -164,6 +203,29 @@ export const agyAgent: AgentAdapter = {
           content: {
             role: 'model',
             parts: [{ text: ev.text }],
+          },
+        }],
+      });
+    }
+
+    if (ev.type === 'thinking_delta') {
+      if (!ev.text) return '';
+      return sse({
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{ text: ev.text, thought: true }],
+          },
+        }],
+      });
+    }
+
+    if (ev.type === 'image') {
+      return sse({
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{ inlineData: { mimeType: ev.mime, data: ev.data } }],
           },
         }],
       });
@@ -218,7 +280,12 @@ export const agyAgent: AgentAdapter = {
 
   formatResponse(resp: CommonResponse, _req: CommonRequest) {
     const parts: any[] = [];
-    if (resp.text) parts.push({ text: resp.text });
+    for (const p of resp.parts || []) {
+      if (p.type === 'text' && p.text) parts.push({ text: p.text });
+      else if (p.type === 'thinking' && p.text) parts.push({ text: p.text, thought: true });
+      else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+    }
+    if (!parts.length && resp.text) parts.push({ text: resp.text });
     if (resp.toolCalls?.length) {
       for (const tc of resp.toolCalls) {
         let args: any = {};
@@ -258,6 +325,17 @@ export const agyAgent: AgentAdapter = {
 
 // --- Backend Adapter (COMMON -> upstream Google Gemini API) -------------------
 
+export const AGY_API_BASE = 'https://generativelanguage.googleapis.com';
+
+export function agyAuthHeaders(cred: string): Record<string, string> {
+  try {
+    const json = JSON.parse(cred);
+    if (json.access_token) return { Authorization: `Bearer ${json.access_token}` };
+    if (json.key) return { 'x-goog-api-key': json.key };
+  } catch {}
+  return { 'x-goog-api-key': cred };
+}
+
 export const agyBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
     const choice = resolveChoice('agy', req.model);
@@ -276,27 +354,17 @@ export const agyBackend: BackendAdapter = {
 
     if (req.temperature != null) body.generationConfig.temperature = req.temperature;
     if (req.maxTokens != null) body.generationConfig.maxOutputTokens = req.maxTokens;
+    if (req.thinking === 'enabled' || req.thinking === 'auto') body.generationConfig.thinkingConfig = { includeThoughts: true };
+    else if (req.thinking === 'disabled') body.generationConfig.thinkingConfig = { includeThoughts: false, thinkingBudget: 0 };
 
     const tools = geminiToolsFromCommon(req.tools);
     if (tools) body.tools = tools;
 
-    let url = `https://generativelanguage.googleapis.com/v1beta/models/${choice.model}:streamGenerateContent?alt=sse`;
+    const url = `${AGY_API_BASE}/v1beta/models/${choice.model}:streamGenerateContent?alt=sse`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      ...agyAuthHeaders(cred),
     };
-
-    try {
-      const json = JSON.parse(cred);
-      if (json.access_token) {
-        headers.Authorization = `Bearer ${json.access_token}`;
-      } else if (json.key) {
-        headers['x-goog-api-key'] = json.key;
-      } else {
-        headers['x-goog-api-key'] = cred;
-      }
-    } catch {
-      headers['x-goog-api-key'] = cred;
-    }
 
     return {
       url,
@@ -320,7 +388,11 @@ export const agyBackend: BackendAdapter = {
       if (Array.isArray(parts)) {
         for (const p of parts) {
           if (typeof p.text === 'string' && p.text) {
-            out.push({ type: 'text', text: p.text });
+            out.push(p.thought === true ? { type: 'thinking_delta', text: p.text } : { type: 'text', text: p.text });
+          }
+          const inline = p.inlineData || p.inline_data;
+          if (inline?.data) {
+            out.push({ type: 'image', mime: inline.mimeType || inline.mime_type || 'image/png', data: inline.data });
           }
           if (p.functionCall) {
             const fn = p.functionCall;

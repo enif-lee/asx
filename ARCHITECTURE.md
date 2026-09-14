@@ -327,7 +327,12 @@ Leftover `share` / non-vault `profileType` fields on old records are ignored at 
 
 ASX Proxy is the wire-conversion layer hosted by the gateway. Launched harnesses send provider-native requests to it; it converts them to COMMON requests, calls the backend upstream, and streams COMMON events back framed for the agent. Stored backend credentials never leave the gateway.
 
-The planned same-schema passthrough path and COMMON part expansion (thinking, images, builtin tools) are in [Proxy Protocol](./docs/PROXY_PROTOCOL.md). Until that lands, every inference request still goes through COMMON.
+Two paths per request, decided by wire family (`src/proxy/wire-family.ts` — the request *path* determines the schema the agent actually sent):
+
+- **Same schema → passthrough** (`src/proxy/passthrough.ts`): auth headers, upstream URL, and model id are rewritten; the request body and response stream are preserved verbatim (thinking blocks + signatures, images, native tools, provider-specific fields). Claude `count_tokens` is forwarded upstream when the backend is Claude-family.
+- **Different schema → COMMON transcode**: `agent.parseRequest` → `CommonRequest` (with `parts` for images/thinking, `tools[].native` for builtins, `thinking`/`sourceFamily` hints) → `backend.buildRequest`. Cross-wire conversion is intentionally lossy: unsigned/foreign thinking blocks are dropped (replayed signatures hard-400 upstream), unknown builtins are dropped rather than faked as function schemas, and thinking events are discarded for agents whose wire cannot carry them.
+
+Full spec: [Proxy Protocol](./docs/PROXY_PROTOCOL.md).
 
 The proxy shape is:
 

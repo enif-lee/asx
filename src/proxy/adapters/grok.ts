@@ -42,6 +42,12 @@ export const grokAgent: AgentAdapter = {
       if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
       return chunk(delta, null);
     }
+    if (ev.type === 'thinking_delta') {
+      if (!ev.text) return '';
+      const delta: any = { reasoning_content: ev.text };
+      if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
+      return chunk(delta, null);
+    }
     if (ev.type === 'tool_call') {
       const tcIndex = ctx.nextIndex!++;
       ctx.items!.push(ev.id);
@@ -49,12 +55,12 @@ export const grokAgent: AgentAdapter = {
       if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
       return chunk(delta, null);
     }
-    if (ev.type === 'done') {
-      const reason = ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop');
+    if (ev.type === 'done' || ev.type === 'error') {
+      const reason = ev.type === 'error' ? 'stop' : (ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop'));
       return chunk({}, reason) + 'data: [DONE]\n\n';
     }
-    // error -> close the stream cleanly so the agent prints what it has
-    return chunk({}, 'stop') + 'data: [DONE]\n\n';
+    // Unknown events (image, raw deltas) — dropped, never treated as stream end.
+    return '';
   },
 
   formatResponse(resp: CommonResponse, req: CommonRequest) {
@@ -83,7 +89,7 @@ function grokToken(cred: string): string {
   try { const d = JSON.parse(cred); const e = d[Object.keys(d)[0]]; return e?.key || d.key || cred; } catch { return cred; }
 }
 
-function grokUpstream(cred: string, model: string): { url: string; headers: Record<string, string> } {
+export function grokUpstream(cred: string, model: string): { url: string; headers: Record<string, string> } {
   const token = grokToken(cred);
   if (token.startsWith('ey')) {
     const GROK_VERSION = getGrokVersion();
@@ -139,7 +145,9 @@ export const grokBackend: BackendAdapter = {
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
       const ch = j.choices?.[0];
       if (!ch) continue;
-      const text = ch.delta?.content;            // ignore reasoning_content for now
+      const reasoning = ch.delta?.reasoning_content;
+      if (typeof reasoning === 'string' && reasoning) out.push({ type: 'thinking_delta', text: reasoning });
+      const text = ch.delta?.content;
       if (typeof text === 'string' && text) out.push({ type: 'text', text });
       if (Array.isArray(ch.delta?.tool_calls)) out.push(...parseChatToolDeltas(ch.delta.tool_calls));
       if (ch.finish_reason) out.push({ type: 'done', finishReason: ch.finish_reason });

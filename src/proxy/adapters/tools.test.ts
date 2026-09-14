@@ -387,7 +387,10 @@ describe('tool result / def metadata', () => {
       messages: [{ role: 'user', content: 'hi' }],
       tools: [{ type: 'bash_20250124', name: 'bash' }],
     });
-    expect(r.tools).toEqual([{ name: 'bash', description: undefined, parameters: undefined, builtinType: 'bash_20250124' }]);
+    expect(r.tools).toEqual([{
+      name: 'bash', description: undefined, parameters: undefined, builtinType: 'bash_20250124',
+      native: { kind: 'anthropic_builtin', raw: { type: 'bash_20250124', name: 'bash' } },
+    }]);
     const { body } = claudeBackend.buildRequest({ model: 'claude-opus-4-8', stream: true, messages: [], tools: r.tools } as any, 'tok');
     expect(JSON.parse(body).tools[0]).toEqual({ type: 'bash_20250124', name: 'bash' });
   });

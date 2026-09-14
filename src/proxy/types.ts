@@ -13,9 +13,22 @@ export interface CommonToolCall {
   arguments: string;
 }
 
+// Carriers shared by messages and streamed responses. `image` data is raw base64
+// (never a data: URL). `thinking.signature` is provider-signed and only valid when
+// re-injected into the same provider family — cross-wire paths must drop it.
+// `opaque` marks a signature-only block (e.g. Anthropic redacted_thinking) that is
+// reinjection-only: always dropped on cross-wire paths.
+export type CommonPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime: string; data: string }
+  | { type: 'thinking'; text: string; signature?: string; opaque?: boolean };
+
 export interface CommonMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  // Normalized block list. When present, adapters read parts instead of content;
+  // content stays populated as the text-only fallback for adapters that predate parts.
+  parts?: CommonPart[];
   // assistant turns may carry the tool calls the model requested this turn.
   toolCalls?: CommonToolCall[];
   // tool turns carry the result of a prior call; toolCallId links back to it.
@@ -31,6 +44,11 @@ export interface CommonToolDef {
   parameters?: any;      // JSON schema object
   strict?: boolean;      // strict structured-args enforcement (OpenAI/Chat)
   builtinType?: string;  // provider built-in tool type passthrough (e.g. Anthropic 'bash_20250124')
+  // Provider-native builtin the function shape cannot express (Anthropic web_search_*,
+  // Codex namespace group, ...). kind is a stable label ('web_search', 'anthropic_builtin',
+  // 'codex_namespace'); raw is the tool def in the sender's own schema. Backends emit the
+  // kinds they know and drop the rest — a builtin never becomes a fake function tool.
+  native?: { kind: string; raw: unknown };
 }
 
 export interface CommonRequest {
@@ -47,6 +65,14 @@ export interface CommonRequest {
   maxTokens?: number;
   temperature?: number;
   reasoningEffort?: string;
+  // on/off/auto thinking switch (Claude thinking.type, Z.AI thinking.type, Cursor
+  // bracket thinking=…). reasoningEffort stays the level (low/high/…).
+  thinking?: 'enabled' | 'disabled' | 'auto';
+  // Wire family of the agent that sent this request ('messages' | 'responses' |
+  // 'generateContent' | 'chat-completions'). Set by the proxy/gateway server so
+  // backends can apply family-specific rules (e.g. Claude keeps thinking only for
+  // Claude-family agents that can store signed thinking blocks).
+  sourceFamily?: string;
 }
 
 // Events flow backend -> COMMON -> agent.
@@ -55,6 +81,8 @@ export interface CommonRequest {
 //     `tool_call` event, which is what agent adapters consume.
 export type CommonEvent =
   | { type: 'text'; text: string }
+  | { type: 'thinking_delta'; text?: string; signature?: string }
+  | { type: 'image'; mime: string; data: string }
   | { type: 'tool_call_delta'; index: number; id?: string; name?: string; argsDelta?: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string }
   | { type: 'done'; finishReason?: string }
@@ -62,6 +90,7 @@ export type CommonEvent =
 
 export interface CommonResponse {
   text: string;
+  parts?: CommonPart[];
   toolCalls?: CommonToolCall[];
   finishReason?: string;
 }
@@ -122,6 +151,9 @@ export interface StreamCtx {
   textIndex?: number;    // output/content index reserved for streamed text
   nextIndex?: number;    // next free output index (text item + one per tool call)
   items?: any[];         // wire output items assembled so far (for final framing)
+  thinkingOpen?: boolean;    // a thinking/reasoning block is currently open
+  thinkingIndex?: number;    // output index reserved for the open thinking block
+  thinkingAcc?: string;      // accumulated thinking text (for final framing)
   toolNamespaces?: string[]; // from CommonRequest — split `${ns}__${name}` back into namespaced calls
 }
 

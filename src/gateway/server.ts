@@ -8,6 +8,8 @@ import {
   forEachUpstreamEvent,
   toolAccumulator,
 } from '../proxy/server.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
+import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
 import type { StreamCtx } from '../proxy/types.js';
 import { defaultTokenManager } from './token-manager.js';
 import { defaultStatsManager } from './stats.js';
@@ -58,13 +60,35 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 export function detectSourceProvider(urlPath: string, req: { headers: http.IncomingHttpHeaders }): string {
   if (urlPath.includes('/messages')) return 'claude';
   if (urlPath.includes('/responses')) return 'codex';
-  if (urlPath.includes('/generateContent')) return 'gemini';
+  if (/generatecontent/i.test(urlPath)) return 'gemini'; // :generateContent / :streamGenerateContent
   if (urlPath.includes('/chat/completions') || urlPath.includes('/completions')) {
     const ua = String(req.headers['user-agent'] || '');
     if (/\bcodex\b/i.test(ua)) return 'codex';
     return 'grok';
   }
   return 'codex';
+}
+
+// Account + credential resolution shared by inference and count_tokens (which needs
+// the backend family to decide between upstream passthrough and local estimate).
+async function resolveTarget(
+  opts: GatewayServerOptions,
+  requestedModel: string,
+  headerProfile?: string,
+): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null }> {
+  const route = parseModelRoute(requestedModel, headerProfile);
+  const stored = listAccounts();
+  const targetAccount = route.accountName
+    || opts.defaultProfile
+    || stored.find((a) => a.name === 'personal.codex')?.name
+    || getActive('codex')
+    || getActive('claude')
+    || stored[0]?.name
+    || 'default';
+  const cred = opts.getCredential
+    ? await opts.getCredential(targetAccount)
+    : await defaultTokenManager.getCredential(targetAccount);
+  return { route, targetAccount, cred };
 }
 
 
@@ -249,6 +273,30 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     const isCountTokens = req.method === 'POST' && /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath);
     if (isCountTokens) {
       const rawBody = await readBody(req);
+      let bodyObj: any = {};
+      try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
+      const { route, cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      // Claude-family backend answers count_tokens for real on the same wire.
+      if (cred && wireFamilyForProvider(cred.provider) === 'messages') {
+        const up = rewritePassthrough(cred.provider, {
+          path: urlPath, body: bodyObj, cred: cred.token, model: route.realModel,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          try {
+            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(cred.provider.toLowerCase()) ?? undefined);
+            if (upstreamRes.ok) {
+              dlog(`[gateway:${reqId}] count_tokens -> upstream passthrough ${upstreamRes.status}`);
+              await pipeUpstreamResponse(upstreamRes, res, () => false);
+              return;
+            }
+            try { await upstreamRes.body?.cancel(); } catch {}
+          } catch (e: any) {
+            dlog(`[gateway:${reqId}] count_tokens passthrough failed: ${e?.message || e} — local estimate`);
+          }
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ input_tokens: estimateAnthropicInputTokens(rawBody) }));
       return;
@@ -280,20 +328,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       try { body = rawBody ? JSON.parse(rawBody) : {}; } catch {}
 
       const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
-      const requestedModel = body.model || '';
-      const route = parseModelRoute(requestedModel, headerProfile);
-
-      const stored = listAccounts();
-      const targetAccount = route.accountName
-        || opts.defaultProfile
-        || stored.find((a) => a.name === 'personal.codex')?.name
-        || getActive('codex')
-        || getActive('claude')
-        || stored[0]?.name
-        || 'default';
-      const cred = opts.getCredential
-        ? await opts.getCredential(targetAccount)
-        : await defaultTokenManager.getCredential(targetAccount);
+      // agy/gemini carries the model in the URL path, not body.model.
+      const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
+      const requestedModel = body.model || pathModel;
+      const { route, targetAccount, cred } = await resolveTarget(opts, requestedModel, headerProfile);
 
       if (!cred) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -308,6 +346,26 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const sourceProvider = detectSourceProvider(urlPath, req);
       const targetProvider = cred.provider.toLowerCase();
 
+      // Same wire family on both ends → rewrite auth/model and pipe bytes through;
+      // COMMON transcode runs only when the families differ.
+      const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(sourceProvider);
+      const targetFamily = wireFamilyForProvider(targetProvider);
+      if (sameWireFamily(sourceFamily, targetFamily)) {
+        const up = rewritePassthrough(targetProvider, {
+          path: urlPath, body, cred: cred.token, model: route.realModel,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
+          const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
+          defaultStatsManager.recordUsage(targetAccount, targetProvider);
+          dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
+          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+          return;
+        }
+        dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
+      }
+
       const agent = pickAgent(sourceProvider);
       const backend = pickBackend(targetProvider);
 
@@ -318,6 +376,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       }
 
       const common = agent.parseRequest(urlPath, body);
+      common.sourceFamily = sourceFamily;
       const up = backend.buildRequest(common, cred.token);
 
       dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);

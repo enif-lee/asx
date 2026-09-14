@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { ProxyHandle, ProxyStartOptions, CommonEvent, StreamCtx } from './types.js';
 import { pickAgent, pickBackend } from './adapters/index.js';
 import { normalizeToolArguments } from './adapters/util.js';
-import { backendChoices, refreshBackendChoices } from './models.js';
+import { backendChoices, refreshBackendChoices, resolveChoice } from './models.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire-family.js';
+import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
 import { dlog } from '../utils/log.js';
 
 // Short-lived in-process proxy for one exec session.
@@ -66,10 +68,30 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       }
 
       // Claude Code (and the Anthropic SDK) POST /v1/messages/count_tokens and expect
-      // { input_tokens: number }. Backends don't share this wire, so estimate locally —
-      // accuracy only matters for UI meters / budget gates, not for inference quality.
+      // { input_tokens: number }. A Claude backend can answer for real (same wire) —
+      // forward upstream. Anything else estimates locally; accuracy only matters for
+      // UI meters / budget gates, not for inference quality.
       if (isCountTokens) {
         const rawBody = await readBody(req);
+        if (wireFamilyForProvider(backendProvider) === 'messages' && cred) {
+          let bodyObj: any = {};
+          try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+          const up = rewritePassthrough(backendProvider, {
+            path: urlPath, body: bodyObj, cred,
+            model: resolveChoice(backendProvider, bodyObj.model).model,
+            agentHeaders: req.headers,
+          });
+          if (up) {
+            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, backend ?? undefined);
+            if (upstreamRes.ok) {
+              dlog(`[asx-proxy] count_tokens -> upstream passthrough ${upstreamRes.status}`);
+              await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+              return;
+            }
+            dlog(`[asx-proxy] count_tokens upstream ${upstreamRes.status} — local estimate`);
+            try { await upstreamRes.body?.cancel(); } catch {}
+          }
+        }
         const inputTokens = estimateAnthropicInputTokens(rawBody);
         dlog(`[asx-proxy] count_tokens ~${inputTokens}`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -89,7 +111,31 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       const rawBody = await readBody(req);
       let body: any; try { body = rawBody ? JSON.parse(rawBody) : {}; } catch { body = {}; }
 
+      // Same wire family on both ends → rewrite auth/model and pipe bytes through.
+      // The request path decides the wire the agent actually sent; the backend provider
+      // decides the upstream wire. COMMON runs only when the families differ.
+      const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(agentProvider);
+      const targetFamily = wireFamilyForProvider(backendProvider);
+      if (sameWireFamily(sourceFamily, targetFamily) && cred) {
+        const requestedModel = body.model
+          || decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
+        const up = rewritePassthrough(backendProvider, {
+          path: urlPath, body, cred,
+          model: resolveChoice(backendProvider, requestedModel).model,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          dlog(`[asx-proxy] passthrough ${sourceFamily} -> ${up.url} model=${requestedModel}`);
+          const { res: upstreamRes } = await fetchUpstreamWithRetry(up, backend);
+          dlog(`[asx-proxy] upstream ${up.url} -> ${upstreamRes.status}`);
+          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+          return;
+        }
+        dlog('[asx-proxy] passthrough unavailable — COMMON fallback');
+      }
+
       const common = agent.parseRequest(urlPath, body);
+      common.sourceFamily = sourceFamily;
       dlog(`[asx-proxy] req model=${common.model} msgs=${common.messages.length} stream=${common.stream} prompt~="${(common.messages.at(-1)?.content || '').slice(0, 50)}"`);
 
       const up = backend.buildRequest(common, cred);

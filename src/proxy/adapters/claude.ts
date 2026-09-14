@@ -8,11 +8,34 @@
 //   tool result:    user content:[{type:'tool_result', tool_use_id, content}]
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
-import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, StreamCtx } from '../types.js';
+import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
 import { resolveChoice } from '../models.js';
 import { sseEvent as anthEvent, sseHeaders, toText } from './util.js';
 
 const ZERO_USAGE = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 };
+
+// Anthropic content blocks -> COMMON parts (text/image/thinking kept; unknown dropped).
+function anthBlocksToParts(blocks: any[]): { parts: CommonPart[]; text: string } {
+  const parts: CommonPart[] = [];
+  let text = '';
+  for (const b of blocks) {
+    if (!b) continue;
+    if (b.type === 'text' && typeof b.text === 'string') { text += b.text; parts.push({ type: 'text', text: b.text }); }
+    else if (b.type === 'image' && b.source?.type === 'base64' && typeof b.source.data === 'string') {
+      parts.push({ type: 'image', mime: b.source.media_type || 'image/png', data: b.source.data });
+    } else if (b.type === 'thinking') {
+      parts.push({ type: 'thinking', text: b.thinking || '', signature: b.signature });
+    } else if (b.type === 'redacted_thinking' && typeof b.data === 'string') {
+      // Signature-only block: reinjection into Claude only, dropped cross-wire.
+      parts.push({ type: 'thinking', text: '', signature: b.data, opaque: true });
+    }
+  }
+  return { parts, text };
+}
+
+// parts carries the normalized form only when a message has non-text blocks;
+// plain text stays in `content` alone (backward compat with text-only adapters).
+const hasNonText = (parts: CommonPart[]) => parts.some((p) => p.type !== 'text');
 
 // Anthropic messages (blocks incl. tool_use/tool_result) -> COMMON, keeping tool sessions intact.
 function anthMessagesToCommon(messages: any[]): CommonMessage[] {
@@ -22,20 +45,37 @@ function anthMessagesToCommon(messages: any[]): CommonMessage[] {
     if (typeof content === 'string') { if (content) out.push({ role: m.role, content }); continue; }
     if (!Array.isArray(content)) { const t = toText(content); if (t) out.push({ role: m.role, content: t }); continue; }
     let text = '';
+    const parts: CommonPart[] = [];
     const toolCalls: CommonToolCall[] = [];
     const toolResults: CommonMessage[] = [];
     for (const b of content) {
       if (!b) continue;
-      if (b.type === 'text') text += b.text || '';
-      else if (b.type === 'tool_use') toolCalls.push({ id: b.id || '', name: b.name || '', arguments: JSON.stringify(b.input ?? {}) });
-      else if (b.type === 'tool_result') toolResults.push({ role: 'tool', content: toText(b.content), toolCallId: b.tool_use_id || '', isError: b.is_error === true || undefined });
+      if (b.type === 'text') { text += b.text || ''; parts.push({ type: 'text', text: b.text || '' }); }
+      else if (b.type === 'image' || b.type === 'thinking' || b.type === 'redacted_thinking') {
+        parts.push(...anthBlocksToParts([b]).parts);
+      } else if (b.type === 'tool_use') toolCalls.push({ id: b.id || '', name: b.name || '', arguments: JSON.stringify(b.input ?? {}) });
+      else if (b.type === 'tool_result') {
+        // tool_result content may itself be blocks (text + image).
+        const tr = Array.isArray(b.content) ? anthBlocksToParts(b.content) : { parts: [], text: toText(b.content) };
+        toolResults.push({
+          role: 'tool', content: tr.text, toolCallId: b.tool_use_id || '',
+          isError: b.is_error === true || undefined,
+          ...(hasNonText(tr.parts) ? { parts: tr.parts } : {}),
+        });
+      }
     }
     if (m.role === 'assistant') {
-      if (text || toolCalls.length) out.push({ role: 'assistant', content: text, toolCalls: toolCalls.length ? toolCalls : undefined });
+      if (text || parts.length || toolCalls.length) {
+        out.push({
+          role: 'assistant', content: text,
+          toolCalls: toolCalls.length ? toolCalls : undefined,
+          ...(hasNonText(parts) ? { parts } : {}),
+        });
+      }
     } else {
       // A user turn can carry tool_result blocks (from a prior tool_use) plus fresh text.
       for (const tr of toolResults) out.push(tr);
-      if (text) out.push({ role: 'user', content: text });
+      if (text || parts.length) out.push({ role: 'user', content: text, ...(hasNonText(parts) ? { parts } : {}) });
     }
   }
   return out;
@@ -63,8 +103,17 @@ export function claudeRequestEffort(body: any): string | undefined {
 export const claudeAgent: AgentAdapter = {
   parseRequest(_path, body): CommonRequest {
     const tools = Array.isArray(body.tools)
-      ? body.tools.filter((t: any) => t?.name).map((t: any) => ({ name: t.name, description: t.description, parameters: t.input_schema, builtinType: t.type }))
+      ? body.tools.filter((t: any) => t?.name).map((t: any) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.input_schema,
+        builtinType: t.type,
+        // Provider builtins (bash_*, text_editor_*, web_search_*) keep their raw def so
+        // same-family backends can replay it and cross backends can map what they know.
+        ...(t.type ? { native: { kind: /^web_search/.test(t.type) ? 'web_search' : 'anthropic_builtin', raw: t } } : {}),
+      }))
       : undefined;
+    const thinkingType = body?.thinking?.type;
     return {
       model: unwrapModelId(body.model || 'claude'),
       system: typeof body.system === 'string' ? body.system : Array.isArray(body.system) ? toText(body.system) : undefined,
@@ -76,6 +125,7 @@ export const claudeAgent: AgentAdapter = {
       maxTokens: body.max_tokens,
       temperature: body.temperature,
       reasoningEffort: claudeRequestEffort(body),
+      thinking: thinkingType === 'enabled' ? 'enabled' : thinkingType === 'disabled' ? 'disabled' : thinkingType === 'adaptive' ? 'auto' : undefined,
     };
   },
   streamHeaders: sseHeaders,
@@ -87,23 +137,48 @@ export const claudeAgent: AgentAdapter = {
       ctx.first = false;
       out += anthEvent('message_start', { type: 'message_start', message: { id: ctx.id, type: 'message', role: 'assistant', model: ctx.model, content: [], stop_reason: null, usage: ZERO_USAGE } });
     }
+    const closeText = (): string => {
+      if (!ctx.textOpen) return '';
+      ctx.textOpen = false;
+      return anthEvent('content_block_stop', { type: 'content_block_stop', index: ctx.textIndex });
+    };
     const openText = (): string => {
       if (ctx.textOpen) return '';
       ctx.textOpen = true;
       ctx.textIndex = ctx.nextIndex!++;
       return anthEvent('content_block_start', { type: 'content_block_start', index: ctx.textIndex, content_block: { type: 'text', text: '' } });
     };
-    const closeText = (): string => {
-      if (!ctx.textOpen) return '';
-      ctx.textOpen = false;
-      return anthEvent('content_block_stop', { type: 'content_block_stop', index: ctx.textIndex });
+    const closeThinking = (): string => {
+      if (!ctx.thinkingOpen) return '';
+      ctx.thinkingOpen = false;
+      return anthEvent('content_block_stop', { type: 'content_block_stop', index: ctx.thinkingIndex });
     };
+    const openThinking = (): string => {
+      if (ctx.thinkingOpen) return '';
+      ctx.thinkingOpen = true;
+      ctx.thinkingIndex = ctx.nextIndex!++;
+      ctx.thinkingAcc = '';
+      return anthEvent('content_block_start', { type: 'content_block_start', index: ctx.thinkingIndex, content_block: { type: 'thinking', thinking: '' } });
+    };
+    const closeAny = (): string => closeText() + closeThinking();
+
     if (ev.type === 'text') {
-      out += openText();
+      out += closeThinking() + openText();
       return out + anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: ev.text } });
     }
+    if (ev.type === 'thinking_delta') {
+      out += closeText() + openThinking();
+      if (ev.text) {
+        ctx.thinkingAcc = (ctx.thinkingAcc || '') + ev.text;
+        out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.thinkingIndex, delta: { type: 'thinking_delta', thinking: ev.text } });
+      }
+      if (ev.signature) {
+        out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.thinkingIndex, delta: { type: 'signature_delta', signature: ev.signature } });
+      }
+      return out;
+    }
     if (ev.type === 'tool_call') {
-      out += closeText(); // close any open text block before the tool_use block
+      out += closeAny(); // close any open text/thinking block before the tool_use block
       const index = ctx.nextIndex!++;
       ctx.items!.push(ev.id);
       return out
@@ -111,17 +186,19 @@ export const claudeAgent: AgentAdapter = {
         + anthEvent('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: ev.arguments || '{}' } })
         + anthEvent('content_block_stop', { type: 'content_block_stop', index });
     }
+    if (ev.type !== 'done' && ev.type !== 'error') return ''; // unknown events are dropped, never treated as stream end
     // done or error: surface error text, ensure at least one block, then close the message.
-    if (ev.type === 'error') { out += openText(); out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: `[asx-proxy] ${ev.message}` } }); }
+    if (ev.type === 'error') { out += closeThinking() + openText(); out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: `[asx-proxy] ${ev.message}` } }); }
     // Empty end_turn (backend returned only finish_reason / reasoning) still needs a text
     // block so Claude Code's print-mode agent loop materializes a result message. Without
     // any content block the stream is valid Anthropic SSE but Claude Code often exits with
-    // unhandled "No messages returned" after Task/subagent turns.
-    if (!ctx.textOpen && !ctx.items!.length) {
+    // unhandled "No messages returned" after Task/subagent turns. A thinking block alone
+    // also satisfies the "at least one block" requirement (nextIndex was consumed).
+    if (ctx.nextIndex === 0) {
       out += openText();
       out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: '' } });
     }
-    out += closeText();
+    out += closeAny();
     const stopReason = ctx.items!.length ? 'tool_use' : 'end_turn';
     return out
       + anthEvent('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 0 } })
@@ -129,7 +206,18 @@ export const claudeAgent: AgentAdapter = {
   },
   formatResponse(resp: CommonResponse, _req: CommonRequest) {
     const content: any[] = [];
-    if (resp.text) content.push({ type: 'text', text: resp.text });
+    // parts is the normalized form when present; content falls back to resp.text.
+    for (const p of resp.parts || []) {
+      if (p.type === 'text' && p.text) content.push({ type: 'text', text: p.text });
+      else if (p.type === 'thinking') {
+        const b: any = { type: 'thinking', thinking: p.text };
+        if (p.signature) b.signature = p.signature;
+        content.push(b);
+      } else if (p.type === 'image') {
+        content.push({ type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } });
+      }
+    }
+    if (!content.length && resp.text) content.push({ type: 'text', text: resp.text });
     for (const tc of resp.toolCalls || []) {
       let input: any = {};
       try { input = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { input = {}; }
@@ -152,14 +240,38 @@ export const claudeAgent: AgentAdapter = {
 // Claude Code OAuth requires the first system block to be exactly this identity line.
 const CLAUDE_CODE_ID = "You are Claude Code, Anthropic's official CLI for Claude.";
 
+// COMMON parts -> Anthropic content blocks. thinking parts are dropped on this
+// cross-wire path: a replayed thinking block needs its provider signature, which
+// only the same-family passthrough path can preserve.
+function partsToAnthBlocks(parts: CommonPart[], replayThinking: boolean): any[] {
+  const blocks: any[] = [];
+  for (const p of parts) {
+    if (p.type === 'text' && p.text) blocks.push({ type: 'text', text: p.text });
+    else if (p.type === 'image') blocks.push({ type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } });
+    else if (p.type === 'thinking' && replayThinking) {
+      // Same-family replay only: a thinking block without its signature is a hard 400.
+      if (p.opaque) {
+        if (p.signature) blocks.push({ type: 'redacted_thinking', data: p.signature });
+      } else if (p.signature) {
+        blocks.push({ type: 'thinking', thinking: p.text, signature: p.signature });
+      }
+    }
+  }
+  return blocks;
+}
+
 // COMMON messages -> Anthropic messages, restoring tool_use/tool_result blocks. Consecutive
 // tool results merge into one user turn (Anthropic wants results grouped after the tool_use turn).
-function commonToAnthMessages(messages: CommonMessage[]): any[] {
+function commonToAnthMessages(messages: CommonMessage[], replayThinking = false): any[] {
   const out: any[] = [];
   for (const m of messages) {
     if (m.role === 'system') continue;
+    const blocks = m.parts?.length ? partsToAnthBlocks(m.parts, replayThinking) : null;
     if (m.role === 'tool') {
-      const block: any = { type: 'tool_result', tool_use_id: m.toolCallId || '', content: m.content ?? '' };
+      const block: any = {
+        type: 'tool_result', tool_use_id: m.toolCallId || '',
+        content: blocks && blocks.length ? blocks : (m.content ?? ''),
+      };
       if (m.isError) block.is_error = true;
       const last = out[out.length - 1];
       if (last && last.role === 'user' && Array.isArray(last.content) && last.content[0]?.type === 'tool_result') last.content.push(block);
@@ -167,8 +279,7 @@ function commonToAnthMessages(messages: CommonMessage[]): any[] {
       continue;
     }
     if (m.role === 'assistant' && m.toolCalls?.length) {
-      const content: any[] = [];
-      if (m.content) content.push({ type: 'text', text: m.content });
+      const content: any[] = blocks && blocks.length ? [...blocks] : (m.content ? [{ type: 'text', text: m.content }] : []);
       for (const tc of m.toolCalls) {
         let input: any = {};
         try { input = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { input = {}; }
@@ -178,7 +289,10 @@ function commonToAnthMessages(messages: CommonMessage[]): any[] {
       continue;
     }
     // Anthropic only allows user/assistant here — coerce anything else (e.g. a stray role) to user.
-    out.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+    out.push({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: blocks && blocks.length ? blocks : m.content,
+    });
   }
   return out;
 }
@@ -193,37 +307,66 @@ function anthToolChoice(tc: any): any | undefined {
   return undefined;
 }
 
+// Credential + URL surface shared by the COMMON path and the same-schema passthrough.
+export const CLAUDE_API_BASE = 'https://api.anthropic.com';
+
+export function claudeTokenFromCred(cred: string): string {
+  try {
+    const d = JSON.parse(cred);
+    return d?.type === 'claude-code-oauth-token'
+      ? d.token
+      : d?.claudeAiOauth?.accessToken || d?.accessToken || d?.apiKey || cred;
+  } catch {
+    return cred;
+  }
+}
+
 export const claudeBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
-    let token = cred;
-    try {
-      const d = JSON.parse(cred);
-      token = d?.type === 'claude-code-oauth-token'
-        ? d.token
-        : d?.claudeAiOauth?.accessToken || d?.accessToken || d?.apiKey || cred;
-    } catch {}
+    const token = claudeTokenFromCred(cred);
     const choice = resolveChoice('claude', req.model);
+    // Same-family COMMON fallback (passthrough handles the normal case) may replay
+    // signed thinking blocks; any other source family must drop them.
+    const sameFamily = req.sourceFamily === 'messages';
     // First system block must be the Claude Code identity; real instructions follow.
     const system = [{ type: 'text', text: CLAUDE_CODE_ID }];
     if (req.system && req.system !== CLAUDE_CODE_ID) system.push({ type: 'text', text: req.system });
     const body: any = {
       model: choice.model,
       system,
-      messages: commonToAnthMessages(req.messages),
+      messages: commonToAnthMessages(req.messages, sameFamily),
       stream: true,
       max_tokens: req.maxTokens || 8192,
     };
-    // Disable extended thinking: a cross-provider agent (codex/grok) cannot store Anthropic
-    // thinking blocks + signatures, and replaying a tool-use turn without them is a hard 400
-    // ("thinking blocks ... cannot be modified"). Disabling returns only text/tool_use, so the
-    // plain tool_use/tool_result loop works. Fable 5 cannot disable thinking, so we omit it there.
+    // Extended thinking: a cross-provider agent (codex/grok) cannot store Anthropic
+    // thinking blocks + signatures, and replaying a tool-use turn without them is a hard
+    // 400 ("thinking blocks ... cannot be modified") — keep forcing it off on cross-wire
+    // paths. A same-family fallback may honor an explicit request (the blocks it replays
+    // carry their signatures); an unmarked request keeps the model default. Fable 5
+    // cannot disable thinking, so we omit the field there.
     // We also never send temperature/top_p/top_k — Opus 4.7/4.8 and Fable 5 reject them (400).
-    if (!/fable/i.test(choice.model)) body.thinking = { type: 'disabled' };
-    const tools = (req.tools || []).map((t: CommonToolDef) => (
-      t.builtinType
-        ? { type: t.builtinType, name: t.name } // built-in tool (bash/text_editor/...) — no input_schema
-        : { name: t.name, description: t.description || '', input_schema: t.parameters || { type: 'object', properties: {} } }
-    ));
+    if (!/fable/i.test(choice.model)) {
+      if (sameFamily && req.thinking === 'enabled') {
+        body.max_tokens = Math.max(body.max_tokens, 16384);
+        body.thinking = { type: 'enabled', budget_tokens: 10000 };
+      } else if (sameFamily && req.thinking == null) {
+        // leave unset — model default
+      } else {
+        body.thinking = { type: 'disabled' };
+      }
+    }
+    const tools = (req.tools || [])
+      .map((t: CommonToolDef) => {
+        if (t.native) {
+          if (t.native.kind === 'anthropic_builtin') return t.native.raw as any;
+          if (t.native.kind === 'web_search') return { type: 'web_search_20250305', name: 'web_search' };
+          return null; // unknown builtin — drop rather than fake a function schema
+        }
+        return t.builtinType
+          ? { type: t.builtinType, name: t.name } // built-in tool (bash/text_editor/...) — no input_schema
+          : { name: t.name, description: t.description || '', input_schema: t.parameters || { type: 'object', properties: {} } };
+      })
+      .filter((t: any) => t && t.name);
     if (tools.length) {
       body.tools = tools;
       const tc = anthToolChoice(req.toolChoice) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
@@ -231,7 +374,7 @@ export const claudeBackend: BackendAdapter = {
     }
     return {
       // OAuth subscription inference (verified): Bearer token + claude-code beta, ?beta=true.
-      url: 'https://api.anthropic.com/v1/messages?beta=true',
+      url: `${CLAUDE_API_BASE}/v1/messages?beta=true`,
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,
@@ -253,6 +396,10 @@ export const claudeBackend: BackendAdapter = {
         out.push({ type: 'tool_call_delta', index: j.index ?? 0, id: j.content_block.id, name: j.content_block.name });
       } else if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') {
         out.push({ type: 'text', text: j.delta.text });
+      } else if (j.type === 'content_block_delta' && j.delta?.type === 'thinking_delta') {
+        out.push({ type: 'thinking_delta', text: j.delta.thinking });
+      } else if (j.type === 'content_block_delta' && j.delta?.type === 'signature_delta') {
+        out.push({ type: 'thinking_delta', signature: j.delta.signature });
       } else if (j.type === 'content_block_delta' && j.delta?.type === 'input_json_delta' && typeof j.delta.partial_json === 'string') {
         out.push({ type: 'tool_call_delta', index: j.index ?? 0, argsDelta: j.delta.partial_json });
       } else if (j.type === 'message_stop') {

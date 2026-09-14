@@ -19,6 +19,45 @@ export function toText(content: any): string {
   return content == null ? '' : String(content);
 }
 
+// OpenAI-style content arrays -> COMMON parts. Accepts both `image_url` (data: URL or
+// bare base64) and `input_image` shapes; unknown part types are dropped.
+export function chatContentParts(content: any): { parts?: import('../types.js').CommonPart[]; text: string } {
+  if (typeof content === 'string' || !Array.isArray(content)) return { text: toText(content) };
+  const parts: import('../types.js').CommonPart[] = [];
+  let text = '';
+  for (const c of content) {
+    if (!c) continue;
+    if (typeof c === 'string') { text += c; parts.push({ type: 'text', text: c }); continue; }
+    if (typeof c.text === 'string' && (!c.type || c.type === 'text' || c.type === 'input_text' || c.type === 'output_text')) {
+      text += c.text; parts.push({ type: 'text', text: c.text });
+      continue;
+    }
+    const img = c.type === 'image_url' ? c.image_url?.url
+      : c.type === 'input_image' ? (c.image_url ?? c.url)
+      : undefined;
+    if (typeof img === 'string' && img) {
+      const m = /^data:([^;,]+);base64,(.*)$/s.exec(img);
+      parts.push(m
+        ? { type: 'image', mime: m[1] || 'image/png', data: m[2] }
+        : { type: 'image', mime: 'image/png', data: img });
+    }
+    // everything else (audio, file, refusals) — no COMMON carrier, dropped
+  }
+  return { parts: parts.some((p) => p.type !== 'text') ? parts : undefined, text };
+}
+
+// COMMON parts -> OpenAI-style content array (images become data: URLs).
+export function chatContentFromParts(parts: import('../types.js').CommonPart[] | undefined, fallback: string | null): any {
+  if (!parts?.length) return fallback;
+  const blocks: any[] = [];
+  for (const p of parts) {
+    if (p.type === 'text' && p.text) blocks.push({ type: 'text', text: p.text });
+    else if (p.type === 'image') blocks.push({ type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.data}` } });
+    // thinking parts never survive a chat-completions build — dropped
+  }
+  return blocks.length ? blocks : fallback;
+}
+
 // --- OpenAI Chat Completions helpers (shared by grok + zai backends and the grok agent) ---
 
 // COMMON messages -> Chat Completions messages, restoring assistant tool_calls and role=tool
@@ -32,24 +71,28 @@ export function chatMessagesFromCommon(system: string | undefined, messages: Com
     if (m.role === 'assistant' && m.toolCalls?.length) {
       out.push({
         role: 'assistant',
-        content: m.content || null,
+        content: m.parts?.length ? chatContentFromParts(m.parts, m.content || null) : (m.content || null),
         tool_calls: m.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } })),
       });
       continue;
     }
-    out.push({ role: m.role, content: m.content });
+    out.push({ role: m.role, content: m.parts?.length ? chatContentFromParts(m.parts, m.content) : m.content });
   }
   return out;
 }
 
-// COMMON tool defs -> Chat Completions `tools`.
+// COMMON tool defs -> Chat Completions `tools`. Provider-native builtins that have no
+// function shape are dropped — never faked into `{type:'function'}` schemas.
 export function chatToolsFromCommon(tools?: CommonToolDef[]): any[] | undefined {
   if (!tools || !tools.length) return undefined;
-  return tools.map((t) => {
-    const fn: any = { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } };
-    if (t.strict != null) fn.strict = t.strict;
-    return { type: 'function', function: fn };
-  });
+  const out = tools
+    .filter((t) => !t.native)
+    .map((t) => {
+      const fn: any = { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } };
+      if (t.strict != null) fn.strict = t.strict;
+      return { type: 'function', function: fn };
+    });
+  return out.length ? out : undefined;
 }
 
 // Chat Completions request messages -> COMMON (assistant tool_calls, role=tool results).
@@ -57,20 +100,27 @@ export function chatMessagesToCommon(messages: any[]): CommonMessage[] {
   const out: CommonMessage[] = [];
   for (const m of messages || []) {
     if (!m) continue;
-    if (m.role === 'tool') { out.push({ role: 'tool', content: toText(m.content), toolCallId: m.tool_call_id || '', toolName: m.name }); continue; }
+    if (m.role === 'tool') {
+      const { parts, text } = chatContentParts(m.content);
+      out.push({ role: 'tool', content: text, toolCallId: m.tool_call_id || '', toolName: m.name, ...(parts ? { parts } : {}) });
+      continue;
+    }
     if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const { parts, text } = chatContentParts(m.content);
       out.push({
         role: 'assistant',
-        content: toText(m.content),
+        content: text,
         toolCalls: m.tool_calls.map((tc: any) => ({
           id: tc.id || '',
           name: tc.function?.name || '',
           arguments: typeof tc.function?.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc.function?.arguments ?? {}),
         })),
+        ...(parts ? { parts } : {}),
       });
       continue;
     }
-    out.push({ role: m.role, content: toText(m.content) });
+    const { parts, text } = chatContentParts(m.content);
+    out.push({ role: m.role, content: text, ...(parts ? { parts } : {}) });
   }
   return out;
 }
