@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { setupAgentProxyEnv, getAgentBinary, planHostAgentLaunch } from './launch.js';
+import { setupAgentProxyEnv, getAgentBinary, planHostAgentLaunch, resolveCursorAgentLocal, CURSOR_AGENT_LOCAL_HINT } from './launch.js';
 
 describe('Gateway Proxy Environment Launcher', () => {
   it('correctly maps agent binaries', () => {
@@ -10,6 +11,49 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(getAgentBinary('codex')).toBe('codex');
     expect(getAgentBinary('agy')).toBe('agy');
     expect(getAgentBinary('gemini')).toBe('agy');
+    expect(getAgentBinary('devin')).toBe('devin');
+    expect(getAgentBinary('cursor', {})).toBe('agent-local');
+  });
+
+  it('resolves agent-local from ASX_CURSOR_AGENT_LOCAL and injects --model', async () => {
+    const dummy = path.join(os.tmpdir(), `asx-agent-local-${Date.now()}`);
+    fs.writeFileSync(dummy, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const prev = process.env.ASX_CURSOR_AGENT_LOCAL;
+    process.env.ASX_CURSOR_AGENT_LOCAL = dummy;
+    try {
+      expect(resolveCursorAgentLocal({ ASX_CURSOR_AGENT_LOCAL: dummy })).toBe(dummy);
+      const plan = await planHostAgentLaunch('personal.codex', 'cursor', [], {
+        gatewayUrl: 'http://127.0.0.1:8080',
+      });
+      expect(plan.command).toBe(dummy);
+      expect(plan.args[0]).toBe('--model');
+      expect(plan.args[1]).toBeTruthy();
+      expect(plan.env.CURSOR_ENABLE_AUTHLESS).toBe('1');
+      expect(plan.env.CURSOR_LOCAL_AGENT_BASE_URL).toBe('http://127.0.0.1:8080/v1');
+      plan.cleanup();
+
+      const kept = await planHostAgentLaunch('personal.codex', 'cursor', ['--model', 'already.set'], {
+        gatewayUrl: 'http://127.0.0.1:8080',
+      });
+      expect(kept.args).toEqual(['--model', 'already.set']);
+      kept.cleanup();
+    } finally {
+      if (prev == null) delete process.env.ASX_CURSOR_AGENT_LOCAL;
+      else process.env.ASX_CURSOR_AGENT_LOCAL = prev;
+      fs.rmSync(dummy, { force: true });
+    }
+  });
+
+  it('errors clearly when agent-local is missing', async () => {
+    const prev = process.env.ASX_CURSOR_AGENT_LOCAL;
+    delete process.env.ASX_CURSOR_AGENT_LOCAL;
+    try {
+      await expect(planHostAgentLaunch('personal.codex', 'cursor', [], {
+        gatewayUrl: 'http://127.0.0.1:8080',
+      })).rejects.toThrow(CURSOR_AGENT_LOCAL_HINT);
+    } finally {
+      if (prev != null) process.env.ASX_CURSOR_AGENT_LOCAL = prev;
+    }
   });
 
   it('sets Claude slots and profile header for personal.codex virtual models', async () => {

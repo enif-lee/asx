@@ -27,6 +27,7 @@ import {
   preferProvider,
   saveRoutePriority,
 } from './route-priority.js';
+import { handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
 export { generateDashboardHtml };
 
 export interface GatewayCredential {
@@ -55,6 +56,14 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
     req.on('end', () => resolve(raw));
     req.on('error', reject);
   });
+}
+
+async function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
 }
 
 export function detectSourceProvider(urlPath: string, req: { headers: http.IncomingHttpHeaders }): string {
@@ -267,6 +276,35 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(responseData));
+      return;
+    }
+
+    if (req.method === 'POST' && isDevinRpcPath(urlPath)) {
+      let clientClosed = false;
+      res.on('close', () => {
+        if (!res.writableEnded) clientClosed = true;
+      });
+      try {
+        const raw = await readRawBody(req);
+        await handleDevinRpc({
+          req,
+          res,
+          raw,
+          urlPath,
+          reqId,
+          isCancelled: () => clientClosed,
+          resolveTarget: (model, header) => resolveTarget(opts, model, header),
+          listVirtualIds: async () => sortVirtualModelsByLabel(await refreshAndBuildVirtualModels()).map((m) => m.id),
+        });
+      } catch (err: any) {
+        dlog(`[gateway:${reqId}] devin-rpc error: ${err?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Devin RPC error', message: err?.message || String(err) }));
+        } else {
+          try { res.end(); } catch {}
+        }
+      }
       return;
     }
 

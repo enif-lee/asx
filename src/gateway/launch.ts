@@ -55,13 +55,66 @@ export async function setupAgentProxyEnv(
   return { env, tempDir, cleanup };
 }
 
-export function getAgentBinary(frontend: string): string {
+export const CURSOR_AGENT_LOCAL_HINT =
+  '`agent-local` 바이너리가 필요합니다. `ASX_CURSOR_AGENT_LOCAL=<path>` 또는 PATH에 설치';
+
+function whichFile(cmd: string, pathEnv?: string): string | undefined {
+  for (const dir of (pathEnv || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, cmd);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return undefined;
+}
+
+const PRIVATE_INFERENCE_BINS = [
+  'Contents/Resources/bin/agent-local',
+  'Contents/Resources/app/bin/agent-local',
+  'Contents/MacOS/agent-local',
+  'Contents/Resources/agent-local',
+];
+
+/** Resolve Cursor Agent Local (`agent-local`). Stock `cursor-agent` cannot use a custom base-url. */
+export function resolveCursorAgentLocal(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const override = (env.ASX_CURSOR_AGENT_LOCAL || '').trim();
+  if (override && fs.existsSync(override)) return override;
+  for (const name of ['agent-local', 'cursor-agent-local']) {
+    const found = whichFile(name, env.PATH);
+    if (found) return found;
+  }
+  const apps = [
+    '/Applications/Cursor Private Inference.app',
+    path.join(os.homedir(), 'Applications/Cursor Private Inference.app'),
+  ];
+  for (const app of apps) {
+    for (const rel of PRIVATE_INFERENCE_BINS) {
+      const candidate = path.join(app, rel);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+function isCursorFrontend(frontend: string): boolean {
+  const n = frontend.toLowerCase();
+  return n === 'cursor' || n === 'cursor-agent';
+}
+
+function hasFlag(args: string[], names: string[]): boolean {
+  return args.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
+}
+
+export function getAgentBinary(frontend: string, env: NodeJS.ProcessEnv = process.env): string {
   const norm = frontend.toLowerCase();
   if (norm.includes('claude')) return 'claude';
   if (norm === 'codex') return 'codex';
   if (norm === 'agy' || norm === 'gemini') return 'agy';
   if (norm === 'grok') return 'grok';
   if (norm === 'pi') return 'pi';
+  if (isCursorFrontend(norm)) return resolveCursorAgentLocal(env) || 'agent-local';
+  if (norm === 'devin') return 'devin';
   return frontend;
 }
 
@@ -82,8 +135,16 @@ export async function planHostAgentLaunch(
   opts: LaunchGatewayOptions & { gatewayUrl: string }
 ): Promise<HostAgentLaunchPlan> {
   const { env, cleanup } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
-  const command = (env.ASX_AGY_WRAPPER as string | undefined) || getAgentBinary(frontend);
+  if (isCursorFrontend(frontend) && !resolveCursorAgentLocal(env)) {
+    cleanup();
+    throw new Error(CURSOR_AGENT_LOCAL_HINT);
+  }
+  const command = (env.ASX_AGY_WRAPPER as string | undefined) || getAgentBinary(frontend, env);
   const spawnArgs = [...args];
+  if (isCursorFrontend(frontend) && !hasFlag(spawnArgs, ['--model', '-m'])) {
+    const model = virtualModelIdsForLaunch(backend)[0];
+    if (model) spawnArgs.unshift('--model', model);
+  }
   if (opts.bypass) {
     if (command === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');
     else if (command === 'codex') spawnArgs.unshift('--dangerously-bypass-approvals-and-sandbox');

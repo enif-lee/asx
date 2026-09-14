@@ -30,7 +30,7 @@ Profile
 
 Harness
   A host coding CLI launched by `asx [harness]` with its LLM
-  endpoints pointed at the gateway (claude, codex, agy, grok, pi).
+  endpoints pointed at the gateway (claude, codex, agy, grok, pi, cursor, devin).
 
 Backend
   The upstream provider that receives the final model request.
@@ -290,7 +290,7 @@ bind-mounted so JS edits restart the gateway instead of rebuilding the image.
 Image rebuilds only when the Dockerfile changes. Production builds go through
 Vite 8 (Rolldown), not tsc emit, rspack, or esbuild.
 
-`asx [harness]` (claude, codex, agy, grok, pi) ensures the gateway is running,
+`asx [harness]` (claude, codex, agy, grok, pi, cursor, devin) ensures the gateway is running,
 injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),
 and spawns the **host** agent binary pointed at it. Extra args are forwarded;
 `-b/--bypass` injects full-access flags. Coding UX is never exec'd into the

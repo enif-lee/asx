@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { pickBackend } from './index.js';
+import { pickAgent, pickBackend } from './index.js';
 import { grokBackend } from './grok.js';
 import { devinBackend } from './devin.js';
+import { devinAgent } from './devin-agent.js';
 import { DEVIN_CHAT_PATH } from '../../providers/devin.js';
 import type { CommonRequest } from '../types.js';
 
@@ -45,6 +46,7 @@ describe('pickBackend grok + devin', () => {
   });
 
   it('resolves devin and builds a Connect-RPC GetChatMessage request', () => {
+    expect(pickAgent('devin')).toBe(devinAgent);
     expect(pickBackend('devin')).toBe(devinBackend);
     const built = pickBackend('devin')!.buildRequest(devinReq, TOML);
     expect(built.url).toBe(`https://server.codeium.com${DEVIN_CHAT_PATH}`);

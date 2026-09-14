@@ -64,6 +64,10 @@ describe('asx CLI surface', () => {
       expect(names).toContain(h);
     }
     expect(resolveHarnessId('gemini')).toBe('agy');
+    expect(resolveHarnessId('cursor-agent')).toBe('cursor');
+    expect(names).toContain('cursor');
+    expect(names).toContain('devin');
+    expect(names).toContain('cursor-agent');
     expect(names).toContain('start');
     expect(names).toContain('stop');
     expect(names).toContain('status');

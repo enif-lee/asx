@@ -1,6 +1,6 @@
 # `asx cursor` / `asx devin` Frontend 지원 설계
 
-> 상태: 설계안 (구현 전). 근거는 `docs/PROVIDER_MATRIX.md`와 두 CLI 바이너리 역분석 결과.
+> 상태: Phase 1·2 구현됨 (`asx cursor` / `asx devin`). proto field number는 CLI 필드명 순서 기반 best-effort — 라이브 캡처로 확정 필요. 근거는 `docs/PROVIDER_MATRIX.md`와 두 CLI 바이너리 역분석 결과.
 > 핵심 결론: **둘 다 기술적으로 가능**하지만 접근 방식이 완전히 다르다.
 > - cursor: 별도 배포판 `agent-local`이 커스텀 endpoint를 **공식 지원** → asx는 env 주입만 하면 됨 (기존 harness 패턴).
 > - devin: `credentials.toml`의 `api_server_url`로 리디렉션 가능하지만, asx가 **Connect-RPC 서버를 직접 구현**해야 함 (신규 agent adapter + proto codec + RPC surface).
@@ -188,29 +188,29 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
 
 ### Phase 1 — `asx cursor` (agent-local 경로, wire 변경 없음)
 
-- [ ] `HARNESS_IDS += 'cursor'` (+ `HARNESS_ALIASES['cursor-agent']='cursor'` 검토)
-- [ ] `getAgentBinary('cursor')` → `agent-local` + `ASX_CURSOR_AGENT_LOCAL` override + PATH 탐색
-- [ ] `injectCursorProxy()` 구현 (§1.3)
-- [ ] `--model` 주입 또는 `AGENT_LOCAL_MODELS` 주입 (PoC 결과로 확정)
-- [ ] `inject.test.ts`에 cursor 케이스 추가
+- [x] `HARNESS_IDS += 'cursor'` (+ `HARNESS_ALIASES['cursor-agent']='cursor'`)
+- [x] `getAgentBinary('cursor')` → `agent-local` + `ASX_CURSOR_AGENT_LOCAL` override + PATH 탐색
+- [x] `injectCursorProxy()` 구현 (§1.3)
+- [x] `--model` 주입 + `AGENT_LOCAL_MODELS` 주입
+- [x] `inject.test.ts`에 cursor 케이스 추가
 - [ ] bypass 플래그 매핑 (`--yolo` 등 agent-local의 승인 우회 플래그 — PoC에서 확인)
-- [ ] PROVIDER_MATRIX.md 업데이트 (frontend ❌→✅ conditional)
+- [x] PROVIDER_MATRIX.md 업데이트 (frontend ❌→⚠️ conditional)
 
 ### Phase 2 — `asx devin` (서버 구현)
 
-- [ ] proto 스키마 문서화 (`docs/devin-proto.md` 또는 코드 주석 — field number 확정본)
-- [ ] Connect-RPC surface: `src/gateway/devin-rpc.ts` — envelope codec + 라우팅
-- [ ] `devinAgent` adapter: ChatMessage → COMMON parse, COMMON → ChatMessageResponse stream
-- [ ] `GetCliModelConfigs` → virtual 모델 변환기
-- [ ] `GetUserStatus`/`GetCliTeamSettings` synthetic 응답
-- [ ] `HARNESS_IDS += 'devin'`, `getAgentBinary('devin')='devin'`, `injectDevinProxy()`
-- [ ] stub RPCs + 미구현 메서드 graceful 응답
-- [ ] 테스트: adapter 단위 테스트 + 로깅 캡처 재생 테스트
+- [x] proto 스키마 주석 (`src/gateway/devin-rpc.ts` — field number는 이름 순서 best-effort)
+- [x] Connect-RPC surface: `src/gateway/devin-rpc.ts` — envelope codec + 라우팅
+- [x] `devinAgent` adapter: ChatMessage → COMMON parse, COMMON → ChatMessageResponse stream
+- [x] `GetCliModelConfigs` → virtual 모델 변환기
+- [x] `GetUserStatus`/`GetCliTeamSettings` synthetic 응답
+- [x] `HARNESS_IDS += 'devin'`, `getAgentBinary('devin')='devin'`, `injectDevinProxy()`
+- [x] stub RPCs + 미구현 메서드 graceful 응답
+- [x] 테스트: adapter/RPC 단위 + gateway GetChatMessage 통합 (라이브 캡처 재생은 미착수)
 
 ### Phase 3 — vault/배포
 
-- [ ] vault 내 `agent-local`/`devin` 바이너리 provisioning 경로 (cursor-agent는 `curl install` 스크립트가 있지만 agent-local은 별도 배포 → 호스트 바이너리 마운트/복사 전략 필요)
-- [ ] `asx login <provider>` 흐름과 무관하게 frontend는 dummy credential 사용함을 문서화
+- [ ] vault 내 `agent-local` 바이너리 provisioning (비공개 배포 — 호스트 `ASX_CURSOR_AGENT_LOCAL` / PATH). `devin`은 기존 vault installer 재사용
+- [x] frontend는 dummy credential 사용 (`injectCursorProxy` / `injectDevinProxy`) — backend 계정은 gateway가 선택
 
 ## 4. 리스크 정리
 

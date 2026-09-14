@@ -13,7 +13,7 @@ import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
 import { listAccounts, getActive, getAccountByName, setProfileType } from './storage/account-store.js';
 import { getSecret } from './storage/secure-store.js';
-import { HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
+import { HARNESS_ALIASES, HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
 import {
   isDockerAvailable,
   getVaultStatus,
@@ -619,7 +619,7 @@ vaultUserCmd
     else console.error(chalk.red(`Failed to remove vault user: ${username}`));
   });
 
-const harnessNames = [...HARNESS_IDS, 'gemini'] as const;
+const harnessNames = [...HARNESS_IDS, ...Object.keys(HARNESS_ALIASES)] as const;
 for (const name of harnessNames) {
   const harness = resolveHarnessId(name)!;
   program

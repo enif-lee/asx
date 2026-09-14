@@ -7,6 +7,7 @@ import { zaiBackend } from './zai.js';
 import { agyAgent, agyBackend } from './agy.js';
 import { cursorBackend } from './cursor.js';
 import { devinBackend } from './devin.js';
+import { devinAgent } from './devin-agent.js';
 
 const AGENTS: Record<string, AgentAdapter> = {
   grok: grokAgent,
@@ -17,6 +18,7 @@ const AGENTS: Record<string, AgentAdapter> = {
   claude: claudeAgent,
   agy: agyAgent,
   gemini: agyAgent,
+  devin: devinAgent,
 };
 
 const BACKENDS: Record<string, BackendAdapter> = {

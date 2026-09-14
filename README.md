@@ -81,7 +81,7 @@ ASX includes a native macOS menubar application (`desktop/asx-menubar`) and embe
 | Command | Description |
 |---------|-------------|
 | `asx start` / `asx stop` / `asx status` | Start, stop, or check the full stack (Docker vault + gateway + macOS menubar app). `status` also reports menubar state. |
-| `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. |
+| `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` / `asx cursor` / `asx devin` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. `asx cursor` needs `agent-local` (`ASX_CURSOR_AGENT_LOCAL` or PATH). |
 | `asx list [provider] [-u/-d]` | List stored accounts in a compact table. `-u/--usage` shows live quota bars with window-pace shading. `-d/--debug` dumps stored credentials. |
 | `asx login [provider] [name] [--long-lived] [--vault-user <username>]` | Login and store a profile in the Docker vault (default). `--long-lived` stores a pasted Claude token; `--vault-user` sets a custom Linux username. |
 | `asx rename <from> <to>` | Rename an account. |

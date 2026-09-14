@@ -19,10 +19,10 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | Codex | `codex` | ✅ `asx codex` — Responses | ✅ | ✅ `/codex/models` | ✅ 5h(Plus) + 7d | ✅ email + plan (id_token) |
 | Grok / xAI | `grok` (`xai`) | ✅ `asx grok` — Chat Completions | ✅ | ✅ `/v1/models` (OIDC·key) | ✅ 주간 풀 + 월간 allowance | ⚠️ auth.json email / JWT |
 | Z.AI | `zai` (`glm`) | ❌ | ✅ | ✅ `/paas/v4/models` | ✅ 5h 토큰 쿼터 | ❌ (API key only) |
-| Cursor | `cursor` | ❌ | ✅ experimental | ✅ `AiService/AvailableModels` | ✅ total / auto / api | ✅ email + userId (JWT sub) |
+| Cursor | `cursor` | ⚠️ `asx cursor` — `agent-local` only | ✅ experimental | ✅ `AiService/AvailableModels` | ✅ total / auto / api | ✅ email + userId (JWT sub) |
 | Pi | `pi` | ✅ `asx pi` — Chat Completions (grok wire 재사용) | ❌ | — | ❌ (레이블만) | ⚠️ auth.json email |
 | Antigravity | `agy` (`gemini`) | ✅ `asx agy` — Gemini generateContent | ✅ | ✅ `/v1beta/models` | ❌ (세션 정보만) | ✅ id_token / userinfo |
-| Devin | `devin` | ❌ | ✅ | ✅ `GetCliModelConfigs` + 팀 설정 캐시 | ✅ daily + weekly + credits | ✅ email / name / plan |
+| Devin | `devin` | ⚠️ `asx devin` — Connect-RPC surface | ✅ | ✅ `GetCliModelConfigs` + 팀 설정 캐시 | ✅ daily + weekly + credits | ✅ email / name / plan |
 
 범례: ✅ 지원 · ⚠️ 부분 지원 · ❌ 미지원 · — 해당 없음
 
@@ -46,10 +46,11 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 | `POST /v1/messages/count_tokens` | 토큰 추정 (`estimateAnthropicInputTokens`) |
 | `POST /v1/chat/completions`, `/v1/completions` | Grok / Pi (Chat Completions) agent wire |
 | `POST /v1beta/models/<m>:generateContent` · `:streamGenerateContent` | agy (Gemini) agent wire |
+| `POST /exa.*` | Devin CLI Connect-RPC (`GetUserStatus`, `GetCliTeamSettings`, `GetCliModelConfigs`, `GetChatMessage`, stubs) |
 
 라우팅 규칙:
 
-- **소스(frontend) 감지** — `detectSourceProvider()`: `/messages`→claude, `/responses`→codex, `/generateContent`→gemini(agy), `/chat/completions`·`/completions`→grok (UA에 `codex` 포함 시 codex). 기본값 codex.
+- **소스(frontend) 감지** — `detectSourceProvider()`: `/messages`→claude, `/responses`→codex, `/generateContent`→gemini(agy), `/chat/completions`·`/completions`→grok (UA에 `codex` 포함 시 codex). 기본값 codex. `/exa.*`는 이 함수를 타지 않고 Devin Connect-RPC 핸들러로 분기.
 - **백엔드 계정 선택** — `parseModelRoute()`: 가상 모델 id(`<account> <PrettyModel>`), 레거시 `<account>--<model>`, `<account>:<model>` 합성 id, 또는 `x-asx-profile` / `x-profile` 헤더. 폴백 순서: `defaultProfile` → `personal.codex` → active codex → active claude → 첫 계정.
 - **Credential 해석** (`token-manager.ts`) — vault 유저 홈 파일 우선, 없으면 host secure store. `isExpired()` → `refresh()`를 single-flight로 수행하고 vault에 다시 씀. 60초 메모리 캐시.
 
@@ -114,7 +115,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 
 | 항목 | 내용 |
 |---|---|
-| Frontend | ❌ (backend-only — `asx cursor` harness 없음). 단, 아래 "Frontend feasibility" 참고 |
+| Frontend | ⚠️ `asx cursor` (alias `cursor-agent`). Stock `cursor-agent`는 커스텀 base-url을 거부하므로 **`agent-local`** 이 필요 (`ASX_CURSOR_AGENT_LOCAL` → PATH `agent-local`/`cursor-agent-local` → Cursor Private Inference.app). Injection: 격리 `CURSOR_CONFIG_DIR`, `CURSOR_ENABLE_AUTHLESS=1`, `CURSOR_LOCAL_AGENT_BASE_URL=<gw>/v1`, dummy `CURSOR_LOCAL_AGENT_API_KEY`, `AGENT_LOCAL_MODELS`, `CURSOR_LOCAL_AGENT_HEADERS: X-ASX-Profile`. Wire는 기존 `/v1/chat/completions`(grok) 또는 `/v1/messages`(claude) |
 | Backend | ⚠️ experimental. `POST https://agentn.global.api5.cursor.sh/agent.v1.AgentService/Run` — Connect-RPC framed-protobuf, **HTTP/2 전용**(fetch 불가 → 커스텀 `executeRequest`), Jyh-cipher checksum. stateless 실행(전체 transcript를 한 턴에 inline), tool은 MCP def/call로 변환. `base[effort=high]` variant 문법 |
 | Models API | `POST https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels` (`application/proto`, Connect-JSON fallback). `supportsAgent` 모델만 picker에 노출. 기본값: `composer-2.5`, `claude-opus-4-8`, `claude-sonnet-4-6`, `gpt-5-mini` |
 | Usage | `GET https://cursor.com/api/usage-summary` — synthesized `WorkosCursorSessionToken=<uid>%3A%3A<jwt>` 쿠키. → `total`/`auto`/`api` 퍼센트 + on-demand $ + `billingCycleStart/End`. 팀/엔터프라이즈는 display message 파싱 fallback |
@@ -134,7 +135,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
   - `--authless`/`CURSOR_ENABLE_AUTHLESS=1`: Cursor 로그인 불필요, telemetry/백엔드 서비스 off (MCP·로컬 plugin·generateImage는 유지). authless에서 base-url을 cursor.sh/cursor.com으로 지정하면 차단(`CURSOR_LOCAL_AGENT_ALLOW_CURSOR_HOST`로 해제)
   - `CURSOR_LOCAL_AGENT_MAX_RETRIES` (기본 10, 최대 100), `CURSOR_LOCAL_AGENT_HEADERS` (추가 헤더, `User-Agent` 거부)
   - `--enable-bedrock`/`CURSOR_ENABLE_LOCAL_BEDROCK`: AWS Bedrock provider 모드 (region/`CURSOR_BEDROCK_BASE_URL`/`CURSOR_BEDROCK_DEFAULT_MODEL`)
-- 주의: `agent-local`은 공개 npm/cursor.com 문서에 없는 별도 배포(커뮤니티에서 ACP 브리지 등으로 사용 확인됨). 획득 가능하면 `agent-local --authless --base-url http://127.0.0.1:8080/v1 --local-agent-api-key <any> --model <account>--<model>` 형태로 `asx cursor` frontend 구성이 실현 가능.
+- `asx cursor`는 위 `agent-local` 경로로 구현됨. 바이너리가 없으면 `ASX_CURSOR_AGENT_LOCAL` 안내와 함께 실패한다. vault 이미지에 `agent-local`은 포함하지 않음(비공개 배포).
 
 ### Pi (`pi`)
 
@@ -165,7 +166,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 
 | 항목 | 내용 |
 |---|---|
-| Frontend | ❌ (backend-only — `asx devin` harness 없음) |
+| Frontend | ⚠️ `asx devin`. Injection: 격리 `XDG_DATA_HOME` + dummy `credentials.toml`(`windsurf_api_key`, `api_server_url=<gw>`) + `WINDSURF_API_SERVER_URL`. Gateway `POST /exa.*` Connect-RPC: `GetUserStatus`/`GetCliTeamSettings`/`GetCliModelConfigs` synthetic, `GetChatMessage` → COMMON → backend. JSON은 공식 proto-JSON과 동일. proto field number는 CLI 필드명 순서 기반 best-effort(라이브 캡처로 확정 필요) |
 | Backend | `POST https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage` — Connect-RPC **JSON** envelope (fetch로 통신 가능). `metadata.apiKey` + ide/extension identity. 프롬프트는 평탄화된 단일 텍스트, `completionConfig{maxTokens,temperature,effort}` + tools. `api_server_url`(credential 내)로 엔터프라이즈 서버 override |
 | Models API | `POST <server>/exa.api_server_pb.ApiServerService/GetCliModelConfigs` (계정 활성화 모델) + 로그인 시 캐시된 `team_settings.*.bin` protobuf(field 7 = 허용 모델) 병합. `snapshotDevinModelCache`로 vault 유저 캐시를 공유 config에 복사. 기본값: `adaptive`, `swe-2-high`, `swe-1.7-lightning`, `claude-sonnet-5-medium`, `gpt-5-6-sol-medium` |
 | Usage | `POST <server>/exa.seat_management_pb.SeatManagementService/GetUserStatus` → `dailyQuotaRemainingPercent`/`weeklyQuotaRemainingPercent`(remaining → 반전), reset 시각, `availablePromptCredits` → `daily`/`weekly` 윈도우 + `prompt credits` |
@@ -178,10 +179,10 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. 각 컬럼의 정의
 
 ## Cross-Provider 조합 가능성
 
-- **Agent(frontend) × Backend 조합**: agent 어댑터 5종(claude, codex, grok, pi, agy/gemini) × backend 어댑터 7종(claude, codex, grok, zai, agy/gemini, cursor, devin). COMMON 요청/이벤트로 변환하므로 N×N 변환기 없이 모든 조합이 가능. tool calling·session continuity·Codex `multi_agent_v1` 네임스페이스도 전달됨.
+- **Agent(frontend) × Backend 조합**: agent 어댑터 6종(claude, codex, grok, pi, agy/gemini, devin) × backend 어댑터 7종(claude, codex, grok, zai, agy/gemini, cursor, devin). Cursor frontend는 기존 grok/claude wire를 재사용. COMMON 요청/이벤트로 변환하므로 N×N 변환기 없이 모든 조합이 가능. tool calling·session continuity·Codex `multi_agent_v1` 네임스페이스도 전달됨.
 - **Same-schema passthrough**: agent wire와 backend upstream이 같은 패밀리면 COMMON을 거치지 않고 auth/모델만 재작성해 바이트 파이프 (`src/proxy/wire-family.ts`, `src/proxy/passthrough.ts`). 적용 조합: claude→claude, codex→codex, agy→agy/gemini, grok/pi→grok/zai. 이미지·thinking signature·native tool·namespace가 보존되고 claude `count_tokens`는 upstream으로 전달됨. cursor/devin은 바이너리 와이어라 항상 COMMON.
 - **예시**: `asx codex` 실행 → 모델 피커에서 `work.claude Claude Opus 4.8` 선택 → Codex UI로 Claude 구독 사용.
-- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto), zai/cursor/devin은 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
+- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto). Cursor frontend는 `agent-local` 바이너리 필요. Devin frontend proto field number는 캡처 전 best-effort. zai는 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
 
 ## 참조 소스
 
