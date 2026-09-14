@@ -288,7 +288,8 @@ Vite/Rolldown bundle (`dist/asx-gateway.mjs`); OAuth CLIs are installed lazily
 on `asx login` into the `/opt/asx-harnesses` volume. Host `dist/` is
 bind-mounted so JS edits restart the gateway instead of rebuilding the image.
 Image rebuilds only when the Dockerfile changes. Production builds go through
-Vite 8 (Rolldown), not tsc emit, rspack, or esbuild.
+Vite 8 (Rolldown), not tsc emit, rspack, or esbuild. The menubar and
+`/dashboard` UI is a React + Tailwind + shadcn SPA built to `dist/dashboard`.
 
 `asx [harness]` (claude, codex, agy, grok, pi) ensures the gateway is running,
 injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),

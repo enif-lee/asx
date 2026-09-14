@@ -17,15 +17,15 @@ import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
 import { defaultUsageQuotaCache } from './quota-cache.js';
 import { getAdapter } from '../providers/index.js';
-import { generateDashboardHtml } from './dashboard-html.js';
 import { groupModelsByRealId } from './dashboard-models.js';
+import { tryServeDashboard } from './dashboard-static.js';
 import {
   FAMILY_LABELS,
   loadRoutePriority,
   preferProvider,
   saveRoutePriority,
 } from './route-priority.js';
-export { generateDashboardHtml };
+export { tryServeDashboard } from './dashboard-static.js';
 
 export interface GatewayCredential {
   token: string;
@@ -94,10 +94,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
-    // 2. Web Dashboard UI
-    if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/dashboard' || urlPath === '/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(generateDashboardHtml(port));
+    // 2. Web Dashboard UI (React SPA under /dashboard)
+    if ((req.method === 'GET' || req.method === 'HEAD') && tryServeDashboard(req, res, urlPath)) {
       return;
     }
 

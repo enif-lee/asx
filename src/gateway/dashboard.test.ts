@@ -1,85 +1,68 @@
-import { describe, it, expect } from 'vitest';
-import { generateDashboardHtml } from './dashboard-html.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
 
-describe('generateDashboardHtml', () => {
-  const html = generateDashboardHtml(8080);
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const dashSrc = path.join(root, 'dashboard/src');
 
-  it('includes a 1–3px thin per-account usage bar track/fill', () => {
-    expect(html).toContain('usage-bar-track');
-    expect(html).toContain('usage-bar-fill');
-    expect(html).toMatch(/\.usage-bar-track\s*\{[^}]*height:\s*3px/);
-    expect(html).toMatch(/\.usage-bar-fill\s*\{[^}]*height:\s*3px/);
+function read(rel: string): string {
+  return fs.readFileSync(path.join(dashSrc, rel), 'utf8');
+}
+
+describe('React dashboard surface', () => {
+  it('mounts a React root and is not the legacy HTML string UI', () => {
+    const index = fs.readFileSync(path.join(root, 'dashboard/index.html'), 'utf8');
+    expect(index).toContain('id="root"');
+    expect(index).toContain('ASX Gateway');
+    expect(index).toContain('/src/main.tsx');
+    expect(fs.existsSync(path.join(root, 'src/gateway/dashboard-html.ts'))).toBe(false);
+    expect(read('main.tsx')).toContain('createRoot');
+    expect(read('App.tsx')).toContain('from \'react\'');
   });
 
-  it('uses a primary color plus semantic ok/warn/danger for status', () => {
-    expect(html).toContain('--primary: #3b82f6');
-    expect(html).toContain('--ok: #22c55e');
-    expect(html).toContain('--warn: #f59e0b');
-    expect(html).toContain('--danger: #ef4444');
-    expect(html).toContain('level-ok');
-    expect(html).toContain('.status.off');
+  it('keeps Accounts, usage bars, and gateway status', () => {
+    const app = read('App.tsx');
+    const api = read('lib/api.ts');
+    const bar = read('components/UsageBar.tsx');
+    expect(app).toContain('Accounts');
+    expect(api).toContain('/healthz');
+    expect(api).toContain('/api/usage');
+    expect(app).toContain('gw-status');
+    expect(app).toContain('Online');
+    expect(app).toContain('Offline');
+    expect(bar).toContain('usage-bar-track');
+    expect(bar).toContain('usage-bar-fill');
+    expect(bar).toContain('usage-bar-elapsed');
+    expect(bar).toContain('usage-bar-over');
+    expect(bar).toContain('windowBarLayout');
+    expect(bar).toContain('usedLabel');
+    expect(bar).not.toContain('% left');
+    expect(bar).not.toContain('verdict-');
   });
 
-  it('renders CLI-parity usage bars: level fill, elapsed shade, over-pace segment', () => {
-    expect(html).toContain('usage-bar-elapsed');
-    expect(html).toContain('usage-bar-over');
-    expect(html).toContain('level-warn');
-    expect(html).toContain('level-danger');
-    expect(html).toContain('--usage-ok');
-    expect(html).toContain('used ');
-    expect(html).not.toContain('usage-bar-tick');
-    expect(html).not.toContain('verdict-');
-    expect(html).not.toContain('% left');
+  it('keeps Virtual Models search, chips, and route-priority APIs', () => {
+    const app = read('App.tsx');
+    const api = read('lib/api.ts');
+    const card = read('components/ModelCard.tsx');
+    expect(app).toContain('Virtual Models');
+    expect(app).toContain('Search models, accounts, providers');
+    expect(api).toContain('/api/model-groups');
+    expect(api).toContain('/api/route-priority');
+    expect(app).toContain('prio-enabled');
+    expect(app).toContain('Families');
+    expect(card).toContain('model-card');
+    expect(card).toContain('model-chips');
+    expect(card).toContain('chip');
   });
 
-  it('renders one CLI-parity bar block per quota window', () => {
-    expect(html).toContain('window-block-template');
-    expect(html).toContain('win-list');
-    expect(html).toContain('win-label');
-    expect(html).toContain('win-pct');
-    expect(html).toContain('win-reset');
-    expect(html).toContain('fillWindowBar');
-  });
-
-  it('has no per-account actions (chips and Sync buttons removed)', () => {
-    expect(html).not.toContain('triggerRefresh');
-    expect(html).not.toContain('No token');
-    expect(html).not.toContain('chip off');
-    expect(html).not.toContain("textContent = 'Sync'");
-  });
-
-  it('paints the gateway Online pill green', () => {
-    expect(html).toMatch(/\.status\s*\{[^}]*color:\s*var\(--ok\)/);
-    expect(html).toMatch(/\.status\.off\s*\{[^}]*color:\s*var\(--danger\)/);
-    expect(html).toContain('gw-status');
-  });
-
-  it('exposes reset and depletion/pace slots in the template', () => {
-    expect(html).toContain('win-reset');
-    expect(html).toContain('usage-pace');
-    expect(html).toContain('account-row-template');
-    expect(html).toContain('ASX Gateway');
-    expect(html).toContain('Accounts');
-    expect(html).not.toContain('tab-btn-usage');
-    expect(html).not.toContain('id="tab-usage"');
-    expect(html).toContain('gw-status');
-    expect(html).toContain('/healthz');
-  });
-
-  it('groups virtual models by real model id', () => {
-    expect(html).toContain('model-card');
-    expect(html).toContain('model-chips');
-    expect(html).toContain('/api/model-groups');
-    expect(html).toContain('Search models, accounts, providers');
-  });
-
-  it('shows account list and usage together without a separate Usage tab', () => {
-    expect(html).not.toContain('id="tab-usage"');
-    expect(html).not.toContain('id="tab-btn-usage"');
-    expect(html).not.toContain("switchTab('usage')");
-    expect(html).toContain('id="tab-accounts"');
-    expect(html).toContain('usage-bar-track');
-    expect(html).toContain('usage-bar-fill');
-    expect(html).toContain('/api/usage');
+  it('uses Tailwind and shadcn primitives', () => {
+    const css = read('index.css');
+    expect(css).toContain('@import "tailwindcss"');
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/card.tsx'))).toBe(true);
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/tabs.tsx'))).toBe(true);
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/badge.tsx'))).toBe(true);
+    expect(read('App.tsx')).toContain('@/components/ui/card');
+    expect(read('App.tsx')).toContain('@/components/ui/tabs');
   });
 });
