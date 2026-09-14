@@ -20,11 +20,18 @@ export type { DailyTotals, GroupedTotals, RequestRecord, RequestRow, StatsFilter
 export { RequestLog, setDefaultRequestLog };
 
 export class GatewayStatsManager {
-  private log: RequestLog;
+  private explicit?: RequestLog;
 
   /** filePath is the sqlite DB path (default: <asx config>/stats.sqlite). */
   constructor(filePath?: string) {
-    this.log = filePath ? new RequestLog(filePath) : defaultRequestLog();
+    // Eager only when a path is given (tests). The shared log resolves lazily
+    // so merely importing this module never touches node:sqlite — CLI
+    // processes that never record stats stay warning-free on older Node.
+    if (filePath) this.explicit = new RequestLog(filePath);
+  }
+
+  private get log(): RequestLog {
+    return this.explicit ?? defaultRequestLog();
   }
 
   /** Full per-request record (tokens, model, agent, status, duration). */

@@ -116,6 +116,19 @@ function int(v: unknown, fb = 0): number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fb;
 }
 
+/** Hide node:sqlite's ExperimentalWarning on Node 22/24.x. Other warnings still print. */
+function silenceSqliteExperimentalWarning(): void {
+  const emit = process.emit.bind(process);
+  (process as any).emit = function (event: string, ...args: unknown[]) {
+    if (event === 'warning') {
+      const w = args[0] as { message?: string; name?: string } | string | undefined;
+      const msg = typeof w === 'object' ? w?.message : String(w ?? '');
+      if (typeof msg === 'string' && msg.includes('SQLite is an experimental feature')) return false;
+    }
+    return (emit as any)(event, ...args);
+  };
+}
+
 export function defaultStatsDbPath(): string {
   if (process.env.ASX_STATS_DB) return process.env.ASX_STATS_DB;
   // Unit tests must never touch the user's real stats DB.
@@ -151,6 +164,7 @@ export class RequestLog {
     try {
       // node:sqlite (Node 22.5+). Lazy createRequire keeps ESM/vite bundles
       // working and degrades gracefully where sqlite is unavailable.
+      silenceSqliteExperimentalWarning();
       DatabaseSync = createRequire(import.meta.url)('node:sqlite').DatabaseSync;
     } catch (e: any) {
       dlog(`[stats] node:sqlite unavailable (${e?.message || e}) — stats memory-only`);
