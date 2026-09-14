@@ -28,7 +28,7 @@ vi.mock('../storage/account-store.js', () => ({
   }),
 }));
 
-import { createKeyAdapter, formatGrokBilling, grokNumVal, parseGrokBilling } from './key-adapter.js';
+import { createKeyAdapter, formatGrokBilling, grokNumVal, mapZaiRemainingToUsed, parseGrokBilling, zaiQuotaFromMonitorPayload } from './key-adapter.js';
 
 describe('grok home', () => {
   afterEach(() => {
@@ -62,29 +62,6 @@ describe('grok home', () => {
 
   it('supports native Grok login command', () => {
     expect(createKeyAdapter('grok').getLoginCommand?.()).toEqual(['grok', 'login']);
-  });
-
-  it('switches Grok auth into GROK_HOME', async () => {
-    const prev = process.env.GROK_HOME;
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-grok-home-'));
-    process.env.GROK_HOME = home;
-    state.saved = {
-      provider: 'grok',
-      name: 'acct',
-      value: JSON.stringify({ issuer: { key: 'jwt-token', email: 'g@example.com' } }),
-    };
-
-    try {
-      await createKeyAdapter('grok').switchTo('acct');
-
-      const auth = JSON.parse(fs.readFileSync(path.join(home, 'auth.json'), 'utf8'));
-      expect(auth).toEqual({ issuer: { key: 'jwt-token', email: 'g@example.com' } });
-      expect(state.active).toEqual({ provider: 'grok', name: 'acct' });
-    } finally {
-      if (prev === undefined) delete process.env.GROK_HOME;
-      else process.env.GROK_HOME = prev;
-      fs.rmSync(home, { recursive: true, force: true });
-    }
   });
 
   it('clears Grok auth from GROK_HOME', async () => {
@@ -157,18 +134,37 @@ describe('grok home', () => {
 
   it('reads ZAI usage from the monitor quota endpoint', async () => {
     state.saved = { provider: 'zai', name: 'acct', value: 'zai-key' };
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-      data: { limits: [{ type: 'TOKENS_LIMIT', percentage: 25 }] },
-    }), { status: 200 }));
+    const remainingPayload = {
+      data: { limits: [{ type: 'TOKENS_LIMIT', percentage: 25, nextResetTime: '2026-09-14T17:00:00Z' }] },
+    };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify(remainingPayload), { status: 200 }),
+    );
 
     try {
+      const mapped = zaiQuotaFromMonitorPayload(remainingPayload);
+      expect(mapped).toEqual({ remainingPct: 25, usedPct: 75, resetsAt: '2026-09-14T17:00:00Z' });
+      expect(mapZaiRemainingToUsed({ percentage: 25 })?.usedPct).toBe(75);
+      expect(mapZaiRemainingToUsed({ percentage: 0 })?.usedPct).toBe(100);
+      expect(mapZaiRemainingToUsed({ percentage: 100 })?.usedPct).toBe(0);
+
       const usage = await createKeyAdapter('zai').getUsage?.('acct');
 
       expect(fetchSpy).toHaveBeenCalledWith('https://api.z.ai/api/monitor/usage/quota/limit', expect.any(Object));
       const init = fetchSpy.mock.calls[0][1] as RequestInit;
       expect((init.headers as any).Authorization).toBe('zai-key');
       expect(usage).toContain('5h:');
-      expect(usage).toContain('used 25.0%');
+      expect(usage).toContain('used 75.0%');
+      expect(usage).not.toContain('used 25.0%');
+      expect(usage).toMatch(/ left$/);
+
+      const quotas = await createKeyAdapter('zai').getQuotas?.('acct');
+      expect(quotas).toEqual([{
+        label: '5h',
+        used: 75,
+        limit: 100,
+        resetsAt: '2026-09-14T17:00:00Z',
+      }]);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -217,14 +213,14 @@ describe('grok billing', () => {
       monthlyEnd: '2026-08-01T00:00:00+00:00',
       prepaidCents: 0, onDemandUsedCents: 0, onDemandCapCents: 0,
       isUnified: true,
-    });
+    }, Date.parse('2026-07-10T00:00:00Z'));
     const lines = out.split('\n');
     expect(lines[0]).toContain('7d:');
     expect(lines[0]).toContain('used 74.0%');
     expect(out).toContain('7d/build:');
     expect(out).toContain('monthly:');
     expect(out).toContain('($29.31/$150.00)');
-    expect(out).toContain('resets 2026-07-1');
+    expect(out).toMatch(/\d+d \d+h \d+m left|\d+h \d+m left/);
     expect(out).not.toContain('billingPeriodEnd');
   });
 
@@ -238,7 +234,7 @@ describe('grok billing', () => {
       monthlyEnd: undefined,
       prepaidCents: 0, onDemandUsedCents: 0, onDemandCapCents: 0,
       isUnified: true,
-    }, '', Date.parse('2026-07-10T12:00:00Z')); // week midpoint
+    }, Date.parse('2026-07-10T12:00:00Z')); // week midpoint
     const line = out.replace(/\u001b\[[0-9;]*m/g, '').split('\n').find((l) => l.startsWith('7d:'))!;
     expect(line).toContain('[█████▒▒▒▒▒░░░░░░░░░░]');
   });
@@ -250,14 +246,14 @@ describe('grok billing', () => {
       const u = String(url);
       if (u.includes('format=credits')) {
         return new Response(JSON.stringify({ config: {
-          currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: '2026-07-14T00:00:00Z' },
+          currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: new Date(Date.now() + 3*86400_000).toISOString() },
           creditUsagePercent: 25, productUsage: [], isUnifiedBillingUser: true,
         } }), { status: 200 });
       }
       if (u.endsWith('/v1/billing')) {
         return new Response(JSON.stringify({ config: {
           monthlyLimit: { val: 15000 }, used: { val: 1500 },
-          billingPeriodEnd: '2026-08-01T00:00:00Z',
+          billingPeriodEnd: new Date(Date.now() + 20*86400_000).toISOString(),
         } }), { status: 200 });
       }
       return new Response('{}', { status: 404 });
@@ -273,6 +269,9 @@ describe('grok billing', () => {
       expect((headers.headers as any)['x-grok-client-surface']).toBe('grok-build');
       expect(usage).toContain('7d:');
       expect(usage).toContain('used 25.0%');
+      expect(usage).not.toContain('tier=');
+      expect(usage).not.toContain('team=');
+      expect(usage).toMatch(/\d+m left/);
       expect(usage).toContain('monthly:');
     } finally {
       fetchSpy.mockRestore();
@@ -327,19 +326,19 @@ describe('grok billing', () => {
       return new Response(JSON.stringify({ config: {
         monthlyLimit: { val: 15000 }, used: { val: 1500 },
         billingPeriodStart: '2026-07-01T00:00:00Z',
-        billingPeriodEnd: '2026-08-01T00:00:00Z',
+        billingPeriodEnd: new Date(Date.now() + 20*86400_000).toISOString(),
       } }), { status: 200 });
     });
     try {
-      await expect(createKeyAdapter('grok').getQuotas?.('acct')).resolves.toEqual([
+      const quotas = await createKeyAdapter('grok').getQuotas?.('acct');
+      expect(quotas).toEqual([
         { label: '7d', used: 25, limit: 100, resetsAt: '2026-07-14T00:00:00Z', windowStart: '2026-07-07T00:00:00Z' },
-        { label: 'monthly', used: 10, limit: 100, resetsAt: '2026-08-01T00:00:00Z', windowStart: '2026-07-01T00:00:00Z' },
+        { label: 'monthly', used: 10, limit: 100, resetsAt: expect.stringMatching(/^2026-10-04T/), windowStart: '2026-07-01T00:00:00Z' },
       ]);
-      // API keys have no window quota → []; zai defines no getQuotas
-      // at all, so the gateway falls back to parsing its getUsage text.
+      // API keys have no window quota → []. ZAI maps remaining% → used via getQuotas.
       state.saved = { provider: 'grok', name: 'acct', value: 'xai-test-key' };
       await expect(createKeyAdapter('grok').getQuotas?.('acct')).resolves.toEqual([]);
-      expect(createKeyAdapter('zai').getQuotas).toBeUndefined();
+      expect(createKeyAdapter('zai').getQuotas).toEqual(expect.any(Function));
     } finally {
       fetchSpy.mockRestore();
     }

@@ -53,6 +53,9 @@ export async function readVaultCredential(username: string, provider: string): P
     if (provider.toLowerCase() === 'claude') {
       return readLocalFile(path.join(vaultHomeRoot(), username, '.claude', 'credentials.json'));
     }
+    if (provider.toLowerCase() === 'grok') {
+      return readLocalFile(path.join(vaultHomeRoot(), username, '.grok', 'auth.json'));
+    }
     if (provider.toLowerCase() === 'cursor') {
       return readLocalFile(path.join(vaultHomeRoot(), username, '.cursor', 'auth.json'));
     }
@@ -66,6 +69,14 @@ export async function readVaultCredential(username: string, provider: string): P
 
   if (provider.toLowerCase() === 'claude') {
     const fallbackPath = path.posix.join('/home', username, '.claude', 'credentials.json');
+    const fRes = await execInVault(['cat', fallbackPath], { user: username });
+    if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
+      return fRes.stdout.trim();
+    }
+  }
+
+  if (provider.toLowerCase() === 'grok') {
+    const fallbackPath = path.posix.join('/home', username, '.grok', 'auth.json');
     const fRes = await execInVault(['cat', fallbackPath], { user: username });
     if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
       return fRes.stdout.trim();

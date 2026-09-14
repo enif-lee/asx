@@ -40,7 +40,7 @@ describe('pi provider adapter', () => {
     fs.rmSync(home, { recursive: true, force: true });
   });
 
-  it('loadCurrent snapshots auth.json and switchTo restores it', async () => {
+  it('loadCurrent snapshots auth.json', async () => {
     const agentDir = process.env.PI_CODING_AGENT_DIR!;
     const auth = {
       anthropic: { type: 'api_key', key: 'sk-test-anthropic' },
@@ -52,12 +52,6 @@ describe('pi provider adapter', () => {
     const stored = await getSecret('pi', 'work.pi');
     expect(JSON.parse(stored!)).toEqual(auth);
 
-    // Mutate system file, then switch back
-    fs.writeFileSync(path.join(agentDir, 'auth.json'), '{}', { mode: 0o600 });
-    await piAdapter.switchTo('work.pi');
-    const live = fs.readFileSync(path.join(agentDir, 'auth.json'), 'utf8');
-    expect(JSON.parse(live)).toEqual(auth);
-
     const current = await piAdapter.getCurrentCredential?.();
     expect(JSON.parse(current!)).toEqual(auth);
 
@@ -67,5 +61,17 @@ describe('pi provider adapter', () => {
 
   it('loadCurrent errors when auth.json is missing', async () => {
     await expect(piAdapter.loadCurrent('missing.pi')).rejects.toThrow(/No Pi auth found/);
+  });
+
+  it('login from PI_AUTH_JSON does not stamp profileType isolated', async () => {
+    process.env.PI_AUTH_JSON = JSON.stringify({ openai: { type: 'api_key', key: 'sk', email: 'a@b.c' } });
+    try {
+      await piAdapter.login!('env.pi');
+      const acc = listAccounts('pi').find((a) => a.name === 'env.pi');
+      expect(acc).toBeDefined();
+      expect(acc?.profileType).not.toBe('isolated');
+    } finally {
+      delete process.env.PI_AUTH_JSON;
+    }
   });
 });

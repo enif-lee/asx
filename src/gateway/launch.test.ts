@@ -18,7 +18,7 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(env.ANTHROPIC_CUSTOM_HEADERS).toContain('X-ASX-Profile: personal.codex');
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL || env.ANTHROPIC_MODEL).toBeTruthy();
     const slot = env.ANTHROPIC_DEFAULT_OPUS_MODEL || env.ANTHROPIC_MODEL || '';
-    expect(slot === 'asx-proxy' || slot.startsWith('personal.codex--') || slot.length > 0).toBe(true);
+    expect(slot === 'asx-proxy' || slot.startsWith('personal.codex') || slot.length > 0).toBe(true);
     cleanup();
   });
 
@@ -61,7 +61,7 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(codex.env.CODEX_HOME).toBeTruthy();
     const toml = fs.readFileSync(path.join(codex.env.CODEX_HOME as string, 'config.toml'), 'utf8');
     expect(toml).toContain('base_url = "http://127.0.0.1:8080/v1"');
-    expect(toml).toMatch(/personal\.codex--|asx-proxy|gpt-5/);
+    expect(toml).toMatch(/personal\.codex|asx-proxy|gpt-5/);
     codex.cleanup();
 
     const agy = await planHostAgentLaunch('personal.codex', 'agy', ['models'], {

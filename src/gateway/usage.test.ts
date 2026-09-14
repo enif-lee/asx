@@ -47,7 +47,7 @@ describe('buildUsageRows', () => {
     expect(rows[0].na).toBe(false);
     expect(rows[0].windows).toHaveLength(2);
     expect(rows[0].windows[0]).toMatchObject({ label: '5h', usedPct: 50, elapsedPct: 10 });
-    expect(rows[0].windows[0].resetLabel).toMatch(/^resets \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(/);
+    expect(rows[0].windows[0].resetLabel).toBe('9h 0m left');
     expect(rows[0].windows[0].note).toContain('Limit');
     expect(rows[0].windows[1]).toMatchObject({ label: '7d', usedPct: 10, elapsedPct: null });
     expect(rows[0].windows[1].resetLabel).toBe('');

@@ -6,21 +6,56 @@ import {
   isHarnessId,
   listProgramCommandNames,
   resolveHarnessId,
-  shouldRewriteAccountArgv,
 } from './cli-surface.js';
 
 describe('asx CLI surface', () => {
   const names = listProgramCommandNames(createAsxProgram());
 
-  it('does not register exec/e, proxy, sharing, or refresh', () => {
+  it('does not register exec/e, proxy, sharing, refresh, or load', () => {
     for (const gone of REMOVED_COMMANDS) {
       expect(names).not.toContain(gone);
     }
   });
 
-  it('does not rewrite stored account names into the removed exec command', () => {
-    expect(shouldRewriteAccountArgv('personal.codex', true)).toBe(false);
-    expect(shouldRewriteAccountArgv('claude', false)).toBe(false);
+  it('binds list -v/-s on the list command and keeps --version off -v', () => {
+    const program = createAsxProgram();
+    const list = program.commands.find((c) => c.name() === 'list');
+    expect(list).toBeDefined();
+    const shorts = list!.options.map((o) => o.short);
+    const longs = list!.options.map((o) => o.long);
+    expect(shorts).toContain('-v');
+    expect(shorts).toContain('-s');
+    expect(longs).toContain('--vault');
+    expect(longs).toContain('--system');
+    expect(longs).toContain('--usage');
+    expect(longs).toContain('--debug');
+    const version = program.options.find((o) => o.long === '--version');
+    expect(version).toBeDefined();
+    expect(version!.short).toBeFalsy();
+  });
+
+  it('routes login through the vault (no --vault flag, --vault-user instead)', () => {
+    const program = createAsxProgram();
+    const login = program.commands.find((c) => c.name() === 'login');
+    expect(login).toBeDefined();
+    const optNames = login!.options.map((o) => o.long);
+    expect(optNames).toContain('--long-lived');
+    expect(optNames).toContain('--vault-user');
+    expect(optNames).not.toContain('--vault');
+  });
+
+  it('does not expose share-selection flags on list, login, or harness commands', () => {
+    const program = createAsxProgram();
+    const forbidden = new Set(['--isolated', '--shared', '--share', '--isolate', '--keep-context']);
+    for (const cmd of program.commands) {
+      for (const opt of cmd.options) {
+        expect(forbidden.has(opt.long || '')).toBe(false);
+        expect(forbidden.has(opt.short || '')).toBe(false);
+      }
+    }
+    for (const opt of program.options) {
+      expect(forbidden.has(opt.long || '')).toBe(false);
+    }
   });
 
   it('registers asx [harness] commands for host launch', () => {

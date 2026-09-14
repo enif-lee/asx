@@ -1,6 +1,7 @@
-node_modules
-.git
-src
-desktop/asx-menubar
-release
-**/*.test.ts
+# Build context is only the files the Dockerfile copies. Sending node_modules
+# (~90MB+) and src/ on every `docker build` is why rebuilds felt stuck.
+*
+!package.json
+!package-lock.json
+!dist
+!dist/**

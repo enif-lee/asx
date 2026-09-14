@@ -76,18 +76,21 @@ export function elapsedFromEndAndWindow(
   return clamp01(1 - (e - nowMs) / (windowSecs * 1000));
 }
 
-// Format a reset timestamp as local time + time remaining, e.g. "resets 2026-09-19 17:43 (148h 20m left)".
+// Format the time left before a reset, e.g. "3d 2h 30m left" / "30m left".
+// The absolute reset date is intentionally omitted so CLI rows stay compact.
 // Accepts a Date, ms epoch, or ISO string. Returns '' on bad input.
-export function formatReset(when: Date | number | string): string {
+export function formatReset(when: Date | number | string, nowMs = Date.now()): string {
   const d = when instanceof Date ? when : new Date(when);
   const t = d.getTime();
   if (isNaN(t)) return '';
-  const p = (n: number) => String(n).padStart(2, '0');
-  const local = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  const diff = t - Date.now();
-  if (diff <= 0) return `resets ${local} (now)`;
-  const mins = Math.round(diff / 60000);
-  const h = Math.floor(mins / 60), m = mins % 60;
-  const left = h > 0 ? `${h}h ${m}m` : `${m}m`;
-  return `resets ${local} (${left} left)`;
+  const diff = t - nowMs;
+  if (diff <= 0) return 'resets now';
+  const totalMinutes = Math.floor(diff / 60000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  const parts = days > 0 ? [`${days}d`, `${hours}h`, `${minutes}m`]
+    : hours > 0 ? [`${hours}h`, `${minutes}m`]
+    : [`${minutes}m`];
+  return `${parts.join(' ')} left`;
 }

@@ -83,12 +83,16 @@ describe('elapsed helpers', () => {
 });
 
 describe('formatReset', () => {
-  it('renders yyyy-MM-dd HH:mm local time', () => {
-    const out = formatReset(Date.now() + 3600_000);
-    expect(out).toMatch(/^resets \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(/);
+  it('renders only compact remaining time in days, hours, and minutes', () => {
+    const now = Date.UTC(2026, 8, 14, 12, 0, 0);
+    expect(formatReset(now + ((3 * 24 + 2) * 60 + 30) * 60_000, now)).toBe('3d 2h 30m left');
+    expect(formatReset(now + (2 * 60 + 5) * 60_000, now)).toBe('2h 5m left');
+    expect(formatReset(now + 5 * 60_000, now)).toBe('5m left');
+    expect(formatReset(now - 60_000, now)).toBe('resets now');
   });
 
   it('returns empty on bad input', () => {
     expect(formatReset('garbage')).toBe('');
   });
 });
+

@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { execSync } from 'node:child_process';
 import type { ProviderAdapter } from './base.js';
 import { setSecret, getSecret } from '../storage/secure-store.js';
-import { addAccount, setActive, getActive } from '../storage/account-store.js';
+import { addAccount, setActive } from '../storage/account-store.js';
 import { getAgyAuthPath, getAgyAccountsPath, ensureDirFor } from '../utils/platform.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 
@@ -150,64 +150,8 @@ export const agyAdapter: ProviderAdapter = {
       name: accountName,
       label: label || email || accountName,
       email,
-      profileType: 'system',
       addedAt: new Date().toISOString(),
     });
-    setActive('agy', accountName);
-  },
-
-  async switchTo(accountName: string): Promise<void> {
-    // Sync back any live refreshed token from current active account before switching away
-    const active = getActive('agy');
-    if (active && active !== accountName) {
-      const live = readCurrentRaw();
-      if (live) {
-        try { await setSecret('agy', active, live); } catch {}
-      }
-    }
-
-    const raw = await getSecret('agy', accountName);
-    if (!raw) throw new Error(`No credential stored for agy/${accountName}`);
-
-    const data = parseJson(raw);
-    if (data && typeof data === 'object') {
-      // If it's go-keyring format
-      if (data.token && process.platform === 'darwin') {
-        const b64 = 'go-keyring-base64:' + Buffer.from(raw).toString('base64');
-        try {
-          execSync(`security add-generic-password -U -s "gemini" -a "antigravity" -w "${b64}"`, {
-            stdio: ['ignore', 'ignore', 'ignore'],
-          });
-        } catch {}
-      }
-
-      // If it's oauth_creds format, write to ~/.gemini/oauth_creds.json
-      if (data.access_token || data.refresh_token) {
-        const authPath = getAgyAuthPath();
-        ensureDirFor(authPath);
-        fs.writeFileSync(authPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-      }
-
-      const email = extractEmailFromCred(raw);
-      if (email) {
-        const acctsPath = getAgyAccountsPath();
-        ensureDirFor(acctsPath);
-        let existingAccts: any = { active: email, old: [] };
-        try {
-          if (fs.existsSync(acctsPath)) {
-            existingAccts = JSON.parse(fs.readFileSync(acctsPath, 'utf8'));
-            if (existingAccts.active && existingAccts.active !== email) {
-              existingAccts.old = Array.from(new Set([...(existingAccts.old || []), existingAccts.active]));
-            }
-            existingAccts.active = email;
-          }
-        } catch {}
-        fs.writeFileSync(acctsPath, JSON.stringify(existingAccts, null, 2), { mode: 0o600 });
-      }
-    } else {
-      process.env.GEMINI_API_KEY = raw;
-    }
-
     setActive('agy', accountName);
   },
 
@@ -246,7 +190,6 @@ export const agyAdapter: ProviderAdapter = {
       provider: 'agy',
       name: accountName,
       label: label || accountName,
-      profileType: 'isolated',
       addedAt: new Date().toISOString(),
     });
     setActive('agy', accountName);

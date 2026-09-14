@@ -18,6 +18,8 @@ export interface HarnessRecipe {
   npmPackage?: string;
   /** Non-npm installer (CLIs that ship via curl install scripts). */
   installer?: 'cursor-cli' | 'devin-cli' | 'grok-cli' | 'agy-cli';
+  /** Shell snippet (`sh -c`) fallback when the IO has no dedicated installer (e.g. per-user vault installs). */
+  installScript?: string;
 }
 
 /**
@@ -28,13 +30,15 @@ export const HARNESS_RECIPES: Record<string, HarnessRecipe> = {
   claude: { id: 'claude', bin: 'claude', kind: 'oauth', npmPackage: '@anthropic-ai/claude-code' },
   'claude-code': { id: 'claude', bin: 'claude', kind: 'oauth', npmPackage: '@anthropic-ai/claude-code' },
   codex: { id: 'codex', bin: 'codex', kind: 'oauth', npmPackage: '@openai/codex' },
-  grok: { id: 'grok', bin: 'grok', kind: 'oauth', installer: 'grok-cli' },
-  agy: { id: 'agy', bin: 'agy', kind: 'oauth', installer: 'agy-cli' },
-  gemini: { id: 'agy', bin: 'agy', kind: 'oauth', installer: 'agy-cli' },
+  grok: { id: 'grok', bin: 'grok', kind: 'oauth', installer: 'grok-cli', installScript: 'curl -fsSL https://x.ai/cli/install.sh | bash' },
+  xai: { id: 'grok', bin: 'grok', kind: 'oauth', installer: 'grok-cli', installScript: 'curl -fsSL https://x.ai/cli/install.sh | bash' },
+  agy: { id: 'agy', bin: 'agy', kind: 'oauth', installer: 'agy-cli', installScript: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
+  gemini: { id: 'agy', bin: 'agy', kind: 'oauth', installer: 'agy-cli', installScript: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
   pi: { id: 'pi', bin: 'pi', kind: 'oauth', npmPackage: '@earendil-works/pi-coding-agent' },
   zai: { id: 'zai', bin: 'zai', kind: 'api-token' },
-  cursor: { id: 'cursor', bin: 'cursor-agent', kind: 'oauth', installer: 'cursor-cli' },
-  devin: { id: 'devin', bin: 'devin', kind: 'oauth', installer: 'devin-cli' },
+  glm: { id: 'zai', bin: 'zai', kind: 'api-token' },
+  cursor: { id: 'cursor', bin: 'cursor-agent', kind: 'oauth', installer: 'cursor-cli', installScript: 'curl https://cursor.com/install -fsS | bash' },
+  devin: { id: 'devin', bin: 'devin', kind: 'oauth', installer: 'devin-cli', installScript: 'curl -fsSL https://cli.devin.ai/install.sh | bash' },
 };
 
 export function resolveHarnessRecipe(backend: string): HarnessRecipe | undefined {
@@ -59,6 +63,7 @@ export interface HarnessIO {
   installDevinCli?(): Promise<void>;
   installGrokCli?(): Promise<void>;
   installAgyCli?(): Promise<void>;
+  runScript?(script: string): Promise<void>;
 }
 
 export interface HarnessEnsureResult {
@@ -158,22 +163,59 @@ export async function installDevinCli(): Promise<void> {
   } catch { /* non-root tests */ }
 }
 
-/** Official installer (GROK_BIN_DIR supported): install straight into /usr/local/bin. */
-export async function installGrokCli(): Promise<void> {
-  let installError: unknown = null;
-  try {
+/** Official installer (GROK_BIN_DIR supported). The installer symlinks
+ * /usr/local/bin/grok into root's 0700 home, which vault users cannot traverse.
+ * Resolve the link and replace it with a world-executable copy so every Linux
+ * user can run login. (The artifact itself is already mode 0755.)
+ */
+export async function normalizeGrokBinaries(
+  bin: string,
+  alias: string,
+): Promise<void> {
+  const fs = await import('node:fs');
+  // The installer creates /usr/local/bin/grok -> /root/.grok/... . Root's home
+  // is mode 0700, so vault users can see the link but cannot traverse to the
+  // target (OCI reports "Permission denied"). Copy the artifact into /usr/local
+  // instead so it is executable by every vault Linux user.
+  const target = fs.existsSync(bin) ? fs.realpathSync(bin) : null;
+  if (!target) return;
+  for (const dest of [bin, alias]) {
+    const tmp = `${dest}.asx-copy-${process.pid}`;
+    try { fs.rmSync(dest, { force: true }); } catch {}
+    fs.copyFileSync(target, tmp);
+    fs.renameSync(tmp, dest);
+    try { fs.chmodSync(dest, 0o755); } catch {}
+  }
+}
+
+export async function installGrokCli(
+  runInstaller: () => Promise<void> = async () => {
     await execFileAsync('bash', ['-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'], {
-      timeout: 180_000,
+      timeout: 300_000,
       env: { ...process.env, GROK_BIN_DIR: '/usr/local/bin' },
     });
+  },
+): Promise<void> {
+  let installError: unknown = null;
+  try {
+    await runInstaller();
   } catch (e) {
     installError = e;
   }
+
   const fs = await import('node:fs');
-  if (!fs.existsSync('/usr/local/bin/grok')) {
+  const bin = '/usr/local/bin/grok';
+  const alias = '/usr/local/bin/agent';
+  try {
+    await normalizeGrokBinaries(bin, alias);
+  } catch (copyError) {
     if (installError) throw installError;
+    // A non-root host may lack permission to normalize the symlink. Keep the
+    // installer result as-is when the binary at least exists.
+    if (!fs.existsSync(bin)) throw copyError;
     return;
   }
+  if (!fs.existsSync(bin) && installError) throw installError;
 }
 
 /** Official installer lands in ~/.local/bin/agy; copy it where vault users can exec it. */
@@ -210,7 +252,11 @@ export async function installAgyCli(): Promise<void> {
 }
 
 export function defaultHarnessIO(): HarnessIO {
-  return { which: defaultWhich, npmInstall: defaultNpmInstall, installCursorCli, installDevinCli, installGrokCli, installAgyCli };
+  return { which: defaultWhich, npmInstall: defaultNpmInstall, installCursorCli, installDevinCli, installGrokCli, installAgyCli, runScript: defaultRunScript };
+}
+
+async function defaultRunScript(script: string): Promise<void> {
+  await execFileAsync('sh', ['-c', script], { timeout: 300_000 });
 }
 
 /**
@@ -283,6 +329,19 @@ export async function ensureHarness(backend: string, io: HarnessIO = defaultHarn
 
   if (recipe.installer === 'agy-cli' && io.installAgyCli) {
     await io.installAgyCli();
+    const installed = await io.which(recipe.bin);
+    return {
+      id: recipe.id,
+      bin: recipe.bin,
+      skipped: false,
+      path: installed || undefined,
+      installed: true,
+    };
+  }
+
+  // Generic script fallback (e.g. per-user vault installs via runScript).
+  if (recipe.installScript && io.runScript) {
+    await io.runScript(recipe.installScript);
     const installed = await io.which(recipe.bin);
     return {
       id: recipe.id,

@@ -79,34 +79,10 @@ describe('agyAdapter', () => {
     const acct = state.accounts['agy/work'];
     expect(acct).toBeDefined();
     expect(acct?.email).toBe('test@example.com');
-    expect(acct?.profileType).toBe('system');
+    expect(acct?.profileType).not.toBe('isolated');
 
     const secret = state.saved['agy/work'];
     expect(secret).toContain('test-token');
-  });
-
-  it('switchTo writes stored OAuth creds back to ~/.gemini/oauth_creds.json', async () => {
-    const cred = {
-      access_token: 'switched-token',
-      refresh_token: 'switched-refresh',
-      expiry_date: Date.now() + 3600 * 1000,
-    };
-    state.saved['agy/personal'] = JSON.stringify(cred);
-    state.accounts['agy/personal'] = {
-      provider: 'agy',
-      name: 'personal',
-      email: 'personal@example.com',
-      profileType: 'isolated',
-    };
-
-    await agyAdapter.switchTo('personal');
-
-    const authFile = path.join(state.agyHome, 'oauth_creds.json');
-    expect(fs.existsSync(authFile)).toBe(true);
-    const written = JSON.parse(fs.readFileSync(authFile, 'utf8'));
-    expect(written.access_token).toBe('switched-token');
-
-    expect(state.active.agy).toBe('personal');
   });
 
   it('reports agy is not expired (delegated to native binary refresh)', async () => {
@@ -123,30 +99,6 @@ describe('agyAdapter', () => {
     state.saved['agy/test'] = JSON.stringify(cred);
     const usage = await agyAdapter.getUsage('test');
     expect(usage).toContain('Google OAuth');
-  });
-
-  it('syncs back live refreshed token from current active account before switching away', async () => {
-    // 1. Initial state: 'work' is active with old token in vault
-    state.active.agy = 'work';
-    state.saved['agy/work'] = JSON.stringify({ access_token: 'work-old-token' });
-    state.saved['agy/personal'] = JSON.stringify({ access_token: 'personal-token' });
-
-    // 2. Simulate native agy binary having refreshed the active token on disk
-    const authFile = path.join(state.agyHome, 'oauth_creds.json');
-    const refreshedCred = { access_token: 'work-live-refreshed-token', refresh_token: 'r2' };
-    fs.writeFileSync(authFile, JSON.stringify(refreshedCred), { mode: 0o600 });
-
-    // 3. Switch away to 'personal'
-    await agyAdapter.switchTo('personal');
-
-    // 4. Verify: 'work' vault was automatically synced back with the live refreshed token!
-    const workVault = JSON.parse(state.saved['agy/work']);
-    expect(workVault.access_token).toBe('work-live-refreshed-token');
-
-    // 5. Verify: 'personal' token is now written to active authFile
-    const written = JSON.parse(fs.readFileSync(authFile, 'utf8'));
-    expect(written.access_token).toBe('personal-token');
-    expect(state.active.agy).toBe('personal');
   });
 
   it('handles concurrent getCurrentEmail and getUsage calls safely', async () => {

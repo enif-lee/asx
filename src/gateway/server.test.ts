@@ -26,7 +26,25 @@ describe('Central Gateway Server', () => {
     const json = await res.json();
     expect(json.object).toBe('list');
     expect(Array.isArray(json.data)).toBe(true);
-  });
+  }, 20_000);
+
+  it('returns alphabetized $profile $name labels on GET /v1/models twice', async () => {
+    const first = await fetch(`${gateway.url}/v1/models`);
+    const second = await fetch(`${gateway.url}/v1/models`);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    const a = await first.json() as { object: string; data: Array<{ id: string; display_name?: string }> };
+    const b = await second.json() as { object: string; data: Array<{ id: string }> };
+    expect(a.object).toBe('list');
+    expect(b.object).toBe('list');
+    const labels = a.data.map((m) => m.id);
+    expect(labels).toEqual([...labels].sort((x, y) => x.localeCompare(y, 'en-US', { numeric: true, sensitivity: 'base' })));
+    for (const id of labels) {
+      expect(id.includes('--')).toBe(false);
+      expect(id).toMatch(/^\S+ .+$/);
+    }
+    expect(b.data.map((m) => m.id)).toEqual(labels);
+  }, 20_000);
 
   it('serves dashboard html page', async () => {
     const res = await fetch(`${gateway.url}/dashboard`);
@@ -36,6 +54,9 @@ describe('Central Gateway Server', () => {
     expect(html).toContain('Accounts');
     expect(html).not.toContain('tab-btn-usage');
     expect(html).toContain('usage-bar-track');
+    expect(html).not.toContain('id="tab-usage"');
+    expect(html).toMatch(/\.status\s*\{[^}]*color:\s*var\(--ok\)/);
+    expect(html).toMatch(/\.status\.off\s*\{[^}]*color:\s*var\(--danger\)/);
   });
 
   it('serves dashboard html twice with the same usage bar structure', async () => {
@@ -61,4 +82,18 @@ describe('Central Gateway Server', () => {
     const stats = await statRes.json();
     expect(Array.isArray(stats)).toBe(true);
   });
+
+  it('serves /api/usage as account rows with windows/na fields', async () => {
+    const res = await fetch(`${gateway.url}/api/usage`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const rows = Array.isArray(body) ? body : body.rows;
+    expect(Array.isArray(rows)).toBe(true);
+    for (const row of rows) {
+      expect(row).toHaveProperty('accountName');
+      expect(row).toHaveProperty('provider');
+      expect(row).toHaveProperty('na');
+      expect(row).toHaveProperty('windows');
+    }
+  }, 20_000);
 });

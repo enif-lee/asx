@@ -131,6 +131,8 @@ export interface ProxyStartOptions {
   targetCredential: { raw?: string; apiKey?: string };
   tmpDir?: string;
   port?: number;
+  /** Test seam: disable the startup remote-model prefetch. */
+  refreshModels?: false;
 }
 
 export interface ProxyHandle {

@@ -33,7 +33,7 @@ export function listKnownProviders(): string[] {
 }
 
 // For proxy target resolution and cross detection
-export const KNOWN_TARGET_PROVIDERS = ['claude', 'codex', 'grok', 'zai', 'xai', 'openai', 'pi', 'agy', 'cursor'] as const;
+export const KNOWN_TARGET_PROVIDERS = ['claude', 'codex', 'grok', 'zai', 'xai', 'openai', 'pi', 'agy', 'cursor', 'devin'] as const;
 export type KnownTarget = typeof KNOWN_TARGET_PROVIDERS[number];
 
 export function normalizeProvider(p: string | undefined): string | undefined {
@@ -41,6 +41,7 @@ export function normalizeProvider(p: string | undefined): string | undefined {
   const k = p.toLowerCase();
   if (k === 'claude-code') return 'claude';
   if (k === 'xai') return 'grok'; // xai uses same wire/cred path as grok key
+  if (k === 'glm') return 'zai';
   if (k === 'openai') return 'openai';
   if (k === 'gemini' || k === 'google' || k === 'google-gemini') return 'agy';
   return listKnownProviders().includes(k) || KNOWN_TARGET_PROVIDERS.includes(k as any) ? k : undefined;

@@ -96,19 +96,6 @@ describe('claude long-lived token credentials', () => {
     delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
   });
 
-  it('switches long-lived token accounts without writing native credentials', async () => {
-    state.saved = {
-      provider: 'claude',
-      name: 'acct.claude',
-      value: JSON.stringify({ type: 'claude-code-oauth-token', token: 'long-token' }),
-    };
-
-    await claudeCodeAdapter.switchTo('acct.claude');
-
-    expect(state.active).toEqual({ provider: 'claude', name: 'acct.claude' });
-    expect(state.execCalls).toBe(0);
-  });
-
   it('falls back to curl for usage when fetch fails', async () => {
     state.saved = {
       provider: 'claude',

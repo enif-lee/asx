@@ -6,6 +6,7 @@ import { claudeAgent, claudeBackend } from './claude.js';
 import { zaiBackend } from './zai.js';
 import { agyAgent, agyBackend } from './agy.js';
 import { cursorBackend } from './cursor.js';
+import { devinBackend } from './devin.js';
 
 const AGENTS: Record<string, AgentAdapter> = {
   grok: grokAgent,
@@ -26,6 +27,7 @@ const BACKENDS: Record<string, BackendAdapter> = {
   agy: agyBackend,
   gemini: agyBackend,
   cursor: cursorBackend,
+  devin: devinBackend,
 };
 
 const norm = (p: string) => {

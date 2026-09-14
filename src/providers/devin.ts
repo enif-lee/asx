@@ -13,13 +13,17 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { addAccount, setActive } from '../storage/account-store.js';
 import { getSecret, setSecret } from '../storage/secure-store.js';
-import { ensureDirFor, getDevinCredentialsPath } from '../utils/platform.js';
+import { ensureDirFor, getAsxConfigDir, getDevinCredentialsPath } from '../utils/platform.js';
 import { elapsedFromEndAndWindow, formatReset, renderUsageBar } from '../utils/bar.js';
 import type { ProviderAdapter } from './base.js';
+import { stripEffortRouting } from '../proxy/model-id.js';
+
 
 const P = 'devin';
 
 export const DEVIN_STATUS_PATH = '/exa.seat_management_pb.SeatManagementService/GetUserStatus';
+export const DEVIN_MODELS_PATH = '/exa.api_server_pb.ApiServerService/GetCliModelConfigs';
+export const DEVIN_CHAT_PATH = '/exa.api_server_pb.ApiServerService/GetChatMessage';
 export const DEVIN_DEFAULT_SERVER = 'https://server.codeium.com';
 
 const DAY_SECS = 86400;
@@ -148,6 +152,196 @@ export async function fetchDevinUserStatus(
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
+export interface DevinClientModel {
+  id: string;
+  label?: string;
+}
+
+export function devinMetadata(apiKey: string) {
+  return {
+    apiKey,
+    ideName: 'devin',
+    ideVersion: '0.0.0',
+    extensionName: 'devin',
+    extensionVersion: '0.0.0',
+    locale: 'en',
+  };
+}
+
+export async function fetchDevinLegacyModelConfigs(
+  apiKey: string,
+  serverUrl = DEVIN_DEFAULT_SERVER,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ status: number; models: DevinClientModel[] }> {
+  const res = await fetchImpl(`${serverUrl.replace(/\/+$/, '')}${DEVIN_MODELS_PATH}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'User-Agent': 'asx-devin/0.3.0',
+    },
+    body: JSON.stringify({ metadata: devinMetadata(apiKey) }),
+  });
+  if (!res.ok) return { status: res.status, models: [] };
+  const body: any = await res.json().catch(() => null);
+  const list = Array.isArray(body?.clientModelConfigs) ? body.clientModelConfigs : [];
+  const models: DevinClientModel[] = [];
+  for (const item of list) {
+    const id = item?.modelOrAlias?.model || item?.modelUid || item?.modelUid || item?.model;
+    if (typeof id !== 'string' || !id) continue;
+    if (id.startsWith('MODEL_')) continue;
+    models.push({ id, label: typeof item?.label === 'string' && item.label ? item.label : undefined });
+  }
+  return { status: res.status, models };
+}
+
+/** Fetch the rich model catalog Devin CLI shows.
+ *
+ * `GetCliModelConfigs` only returns one legacy account model, while the CLI's
+ * full 48-family list comes from the cached team settings fetched during login.
+ * Parse that cache's base64 protobuf payload: field 7 is the repeated allowed
+ * model id list. Internal router paths and MODEL_* enum ids are filtered.
+ */
+export function uniqueDevinBaseModels(models: DevinClientModel[]): DevinClientModel[] {
+  const byBase = new Map<string, DevinClientModel>();
+  for (const m of models) {
+    const id = stripEffortRouting(m.id);
+    if (id.includes('sidekick-') || id.startsWith('fusion-') || id.startsWith('subagent-') || id.startsWith('memory-')) continue;
+    if (!byBase.has(id)) byBase.set(id, { id, label: m.label && m.label !== m.id && m.label !== id ? m.label : undefined });
+  }
+  return [...byBase.values()];
+}
+
+export function readDevinTeamSettings(): any | null {
+  // Gateway/root reads vault account caches by account name; native Devin use
+  // falls through to its own XDG/home cache. Prefer the newest cache present.
+  const roots: string[] = [];
+  const home = os.homedir();
+  if (process.env.XDG_CACHE_HOME) roots.push(path.join(process.env.XDG_CACHE_HOME, 'devin', 'cli'));
+  roots.push(path.join(home, '.cache', 'devin', 'cli'));
+  if (process.env.ASX_CONFIG_DIR) roots.push(path.join(process.env.ASX_CONFIG_DIR, 'devin-model-caches'));
+  else roots.push(path.join(home, 'Library', 'Application Support', 'asx', 'devin-model-caches'));
+
+  let newest: { file: string; mtime: number } | null = null;
+  for (const root of roots) {
+    try {
+      for (const file of fs.readdirSync(root)) {
+        if (!file.startsWith('team_settings.') || !file.endsWith('.bin')) continue;
+        const full = path.join(root, file);
+        const mtime = fs.statSync(full).mtimeMs;
+        if (!newest || mtime > newest.mtime) newest = { file: full, mtime };
+      }
+    } catch {}
+  }
+  if (!newest) return null;
+  try { return JSON.parse(fs.readFileSync(newest.file, 'utf8')); } catch { return null; }
+}
+
+/** Decode protobuf wire just enough to collect repeated length-delimited field 7. */
+function decodeProtobufStrings(payload: Uint8Array, wantedField: number): string[] {
+  const out: string[] = [];
+  let i = 0;
+  const varint = (): number | null => {
+    let value = 0, shift = 0;
+    while (i < payload.length) {
+      const byte = payload[i++];
+      value += (byte & 0x7f) * 2 ** shift;
+      if ((byte & 0x80) === 0) return value;
+      shift += 7;
+      if (shift > 63) return null;
+    }
+    return null;
+  };
+  while (i < payload.length) {
+    const key = varint();
+    if (key == null) break;
+    const field = Math.floor(key / 8);
+    const wire = key % 8;
+    if (wire === 0) {
+      if (varint() == null) break;
+    } else if (wire === 1) i += 8;
+    else if (wire === 5) i += 4;
+    else if (wire === 2) {
+      const len = varint();
+      if (len == null || len > payload.length - i) break;
+      const start = i;
+      i += len;
+      if (field === wantedField) out.push(new TextDecoder().decode(payload.slice(start, i)));
+    } else break;
+  }
+  return out;
+}
+
+export async function fetchDevinModels(
+  apiKey: string,
+  serverUrl = DEVIN_DEFAULT_SERVER,
+  fetchImpl: typeof fetch = fetch,
+  readTeamSettings: () => any | null = readDevinTeamSettings,
+): Promise<DevinClientModel[]> {
+  const configured = await fetchDevinLegacyModelConfigs(apiKey, serverUrl, fetchImpl)
+    .then((r) => r.models)
+    .catch(() => []);
+  const cached = devinModelsFromTeamSettings(readTeamSettings());
+  const merged = [...cached, ...configured];
+  return uniqueDevinBaseModels(merged);
+}
+
+export function devinModelsFromTeamSettings(doc: any | null | undefined): DevinClientModel[] {
+  if (!doc || typeof doc.payload !== 'string') return [];
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(Buffer.from(doc.payload, 'base64'));
+  } catch {
+    return [];
+  }
+  const ids = decodeProtobufStrings(bytes, 7)
+    .filter((id) => /^[a-z0-9][a-z0-9._-]*$/i.test(id))
+    .filter((id) => !id.startsWith('MODEL_'))
+    .filter((id) => !id.startsWith('accounts/'))
+    .filter((id) => !id.startsWith('subagent-'))
+    .filter((id) => !id.startsWith('memory-'));
+  return uniqueDevinBaseModels([...new Set(ids)].map((id) => ({ id })));
+}
+
+export type DevinVaultExec = (
+  command: string[],
+  opts?: { user?: string },
+) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+/** Copy a vault user's Devin team-settings cache into shared ASX config.
+ *
+ * The gateway runs as root and its home differs from each vault Linux user, so
+ * without this snapshot it cannot see the rich per-account model catalog.
+ * The file lives inside the container: read it via exec stdout (never a host
+ * path) and store it as `team_settings.<user>.bin` so readDevinTeamSettings
+ * will pick it up.
+ */
+export async function snapshotDevinModelCache(
+  vaultUser: string,
+  exec?: DevinVaultExec,
+): Promise<void> {
+  const run = exec ?? (await import('../docker/container.js')).execInVault;
+  const source = `/home/${vaultUser}/.cache/devin/cli`;
+  const found = await run(
+    ['bash', '-c', `find ${JSON.stringify(source)} -maxdepth 1 -name 'team_settings.*.bin' -print 2>/dev/null | head -1`],
+    { user: vaultUser },
+  );
+  const file = (found.stdout || '').trim();
+  if (!file) return;
+  const cat = await run(['cat', file], { user: vaultUser });
+  if (cat.code !== 0) return;
+  const raw = cat.stdout || '';
+  if (!raw.trim()) return;
+  let parsed: any;
+  try { parsed = JSON.parse(raw); } catch { return; }
+  if (!devinModelsFromTeamSettings(parsed).length) return;
+  const destRoot = process.env.ASX_CONFIG_DIR
+    ? path.join(process.env.ASX_CONFIG_DIR, 'devin-model-caches')
+    : path.join(getAsxConfigDir(), 'devin-model-caches');
+  fs.mkdirSync(destRoot, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(destRoot, `team_settings.${vaultUser}.bin`), raw, { mode: 0o600 });
+}
+
 /** Render a snapshot in asx's `used X%` bar style (daily, then weekly). */
 export function formatDevinUsageSummary(snap: DevinQuotaSnapshot, nowMs = Date.now()): string {
   const tier = snap.teamsTier ? ` tier=${snap.teamsTier}` : '';
@@ -155,7 +349,7 @@ export function formatDevinUsageSummary(snap: DevinQuotaSnapshot, nowMs = Date.n
   const row = (label: string, w: DevinQuotaWindow | null, windowSecs: number) => {
     if (!w) return;
     const elapsed = w.resetAtMs != null ? elapsedFromEndAndWindow(nowMs, w.resetAtMs, windowSecs) : null;
-    const r = w.resetAtMs != null ? formatReset(w.resetAtMs) : '';
+    const r = w.resetAtMs != null ? formatReset(w.resetAtMs, nowMs) : '';
     lines.push(`${label}: ${renderUsageBar(w.usedPct, elapsed)} used ${w.usedPct.toFixed(1)}%${r ? ` - ${r}` : ''}`);
   };
   row('daily', snap.daily, DAY_SECS);
@@ -201,19 +395,9 @@ export const devinAdapter: ProviderAdapter = {
   async loadCurrent(name: string, label?: string) {
     const raw = readNativeCredentialsFile();
     if (!raw || !devinApiKeyFromCred(raw)) {
-      throw new Error('No active Devin credential found. Run `devin auth login` first, then `asx load devin <name>`.');
+      throw new Error('No active Devin credential found. Run `devin auth login` first, then `asx login devin <name>`.');
     }
     await storeDevinAccount(name, raw, label);
-  },
-
-  async switchTo(name: string) {
-    const s = await getSecret(P, name);
-    if (!s || !devinApiKeyFromCred(s)) throw new Error('No account stored for devin');
-    const p = getDevinCredentialsPath();
-    ensureDirFor(p);
-    fs.writeFileSync(p, s.endsWith('\n') ? s : s + '\n', { mode: 0o600 });
-    try { fs.chmodSync(p, 0o600); } catch {}
-    setActive(P, name);
   },
 
   async getCurrentEmail() {
@@ -248,7 +432,7 @@ export const devinAdapter: ProviderAdapter = {
       return `Devin usage fetch error: ${e?.message || e}`;
     }
     if (status === 401 || status === 403) {
-      return `Devin session rejected (HTTP ${status}) — run \`devin auth login\` then \`asx load devin\``;
+      return `Devin session rejected (HTTP ${status}) — run \`devin auth login\` then \`asx login devin\``;
     }
     if (!body) {
       return `Devin usage fetch failed: ${status || 'network error'}`;
@@ -349,7 +533,7 @@ export const devinAdapter: ProviderAdapter = {
           };
         }
         if (status === 401 || status === 403) {
-          return { ok: false, message: 'devin session disconnected — run `devin auth login` then `asx load devin`', needsRelogin: true };
+          return { ok: false, message: 'devin session disconnected — run `devin auth login` then `asx login devin`', needsRelogin: true };
         }
         return { ok: false, message: `devin session check failed (HTTP ${status})` };
       } catch (e: any) {

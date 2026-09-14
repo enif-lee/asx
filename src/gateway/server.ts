@@ -11,13 +11,20 @@ import {
 import type { StreamCtx } from '../proxy/types.js';
 import { defaultTokenManager } from './token-manager.js';
 import { defaultStatsManager } from './stats.js';
-import { buildVirtualModels, parseModelRoute } from './models.js';
+import { parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
 import { defaultUsageQuotaCache } from './quota-cache.js';
 import { getAdapter } from '../providers/index.js';
 import { generateDashboardHtml } from './dashboard-html.js';
+import { groupModelsByRealId } from './dashboard-models.js';
+import {
+  FAMILY_LABELS,
+  loadRoutePriority,
+  preferProvider,
+  saveRoutePriority,
+} from './route-priority.js';
 export { generateDashboardHtml };
 
 export interface GatewayCredential {
@@ -71,7 +78,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // CORS Headers
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
 
     if (req.method === 'OPTIONS') {
@@ -164,9 +171,59 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    if (req.method === 'GET' && urlPath === '/api/model-groups') {
+      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
+      const policy = loadRoutePriority();
+      const groups = groupModelsByRealId(virtualModels.map((m) => ({
+        id: m.id,
+        owned_by: m.accountName,
+        real_model: m.realModel,
+        display_name: m.displayName,
+        provider: m.provider,
+      })), policy);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ policy, families: FAMILY_LABELS, groups }));
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/route-priority') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ policy: loadRoutePriority(), families: FAMILY_LABELS }));
+      return;
+    }
+
+    if (req.method === 'PUT' && urlPath === '/api/route-priority') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        const policy = saveRoutePriority(body.policy ?? body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ policy, families: FAMILY_LABELS }));
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || 'invalid policy' }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/route-priority/prefer') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        const modelId = String(body.modelId || '');
+        const provider = String(body.provider || '');
+        if (!modelId || !provider) throw new Error('modelId and provider required');
+        const policy = saveRoutePriority(preferProvider(loadRoutePriority(), modelId, provider));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ policy, families: FAMILY_LABELS }));
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || 'invalid prefer' }));
+      }
+      return;
+    }
+
     // 6. Models API (GET /v1/models or GET /models)
     if (req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath)) {
-      const virtualModels = buildVirtualModels();
+      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
       const choices = virtualModels.map((m) => ({ id: m.id, model: m.realModel }));
       const responseData = urlPath.includes('v1beta')
         ? pickAgent('agy')!.formatModels!(choices)
@@ -180,6 +237,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               created: 1700000000,
               owned_by: m.accountName,
               display_name: m.displayName,
+              real_model: m.realModel,
+              provider: m.provider,
             })),
           };
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -239,7 +298,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       if (!cred) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-          error: `No active credential found for account '${targetAccount}'. Run: asx login <provider> --vault`,
+          error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>`,
         }));
         return;
       }

@@ -224,6 +224,7 @@ describe('proxy metadata endpoints', () => {
       sourceProvider: 'claude',
       targetProvider: 'codex',
       targetCredential: { raw: 'codex-token' },
+      refreshModels: false,
     });
     try {
       const res = await originalFetch(`${proxy.url}/v1/messages/count_tokens`, {

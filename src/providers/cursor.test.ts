@@ -178,7 +178,7 @@ describe('cursor usage', () => {
     });
     expect(out).toContain('plan=pro');
     expect(out).toContain('used 94.0%');
-    expect(out).toContain('resets 2026-07-2');
+    expect(out).not.toMatch(/resets \d{4}/);
     expect(out).not.toContain('billingPeriodEnd');
   });
 

@@ -9,7 +9,7 @@ export const HARNESS_ALIASES: Record<string, HarnessId> = {
   'claude-code': 'claude',
 };
 
-export const REMOVED_COMMANDS = ['exec', 'e', 'proxy', 'sharing', 'refresh'] as const;
+export const REMOVED_COMMANDS = ['exec', 'e', 'proxy', 'sharing', 'refresh', 'load', 'switch', 's', 'dashboard', 'desktop'] as const;
 
 export function isHarnessId(token: string | undefined): token is HarnessId {
   if (!token) return false;
@@ -30,11 +30,4 @@ export function listProgramCommandNames(program: Command): string[] {
     for (const a of cmd.aliases()) names.add(a);
   }
   return [...names];
-}
-
-/** Account names must not be rewritten to a removed `e`/`exec` command. */
-export function shouldRewriteAccountArgv(first: string | undefined, isStoredAccount: boolean): boolean {
-  void first;
-  void isStoredAccount;
-  return false;
 }

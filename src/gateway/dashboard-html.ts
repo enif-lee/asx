@@ -34,6 +34,7 @@ export function generateDashboardHtml(port: number): string {
       background: var(--bg);
       color: var(--text);
     }
+    input, textarea { user-select: text; -webkit-user-select: text; }
     ::-webkit-scrollbar { width: 4px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 2px; }
@@ -139,14 +140,58 @@ export function generateDashboardHtml(port: number): string {
       border-radius: 3px; padding: 2px 8px; cursor: pointer;
     }
     .sync:hover { background: var(--primary); color: #fff; }
-    input.search {
-      width: 100%; background: #1c1c1c; border: 1px solid #2a2a2a; color: #e6e6e6;
-      border-radius: 4px; padding: 6px 8px; font-size: 12px; margin-bottom: 6px;
+    .search-row {
+      position: sticky; top: 0; z-index: 3;
+      display: flex; align-items: center; gap: 6px;
+      background: var(--bg); padding: 0 0 8px;
     }
+    .search-icon { color: var(--muted); font-size: 13px; flex-shrink: 0; }
+    input.search {
+      flex: 1; min-width: 0; background: #1c1c1c; border: 1px solid #2a2a2a; color: #e6e6e6;
+      border-radius: 4px; padding: 7px 8px; font-size: 12px;
+    }
+    input.search:focus { outline: none; border-color: var(--primary); }
+    .search-clear {
+      background: none; border: 0; color: var(--muted); cursor: pointer;
+      font-size: 16px; line-height: 1; padding: 2px 4px; flex-shrink: 0;
+    }
+    .search-clear:hover { color: var(--text); }
+    .search-count { font-size: 10px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
     .empty { text-align: center; color: #6a6a6a; font-size: 12px; padding: 16px; }
     .hidden { display: none; }
-    .model { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 4px; margin-bottom: 4px; font-size: 11px; }
-    .model code { color: #d0d0d0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .model-card {
+      background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 5px;
+      padding: 8px 10px; margin-bottom: 6px;
+    }
+    .model-card-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+    .model-label { font-size: 12px; font-weight: 500; color: #f0f0f0; }
+    .model-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #9a9a9a; }
+    .model-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      background: #152238; border: 1px solid var(--primary); color: var(--primary-strong);
+      font-size: 11px; border-radius: 999px; padding: 2px 8px; cursor: pointer;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .chip:hover { background: var(--primary); color: #fff; }
+    .chip-preferred { background: var(--primary); color: #fff; }
+    .chip-off { opacity: 0.4; border-style: dashed; }
+    .route-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 11px; color: var(--muted); }
+    .route-bar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); }
+    .prio-panel {
+      background: #161616; border: 1px solid #2a2a2a; border-radius: 5px;
+      padding: 8px; margin-bottom: 8px; font-size: 11px;
+    }
+    .prio-family { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+    .prio-family-name { width: 64px; color: #c0c0c0; padding-top: 4px; }
+    .prio-family-backends { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+    .prio-be {
+      display: inline-flex; align-items: center; gap: 2px;
+      background: #1c1c1c; border: 1px solid #333; border-radius: 999px; padding: 1px 4px 1px 8px;
+    }
+    .prio-be.off { opacity: 0.4; }
+    .prio-be button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 10px; padding: 0 3px; }
+    .prio-be button:hover { color: var(--primary-strong); }
+    .prio-hint { font-size: 10px; color: #6a6a6a; margin-top: 4px; }
   </style>
 </head>
 <body>
@@ -176,7 +221,18 @@ export function generateDashboardHtml(port: number): string {
         <div id="accounts-list"><div class="empty">Loading accounts...</div></div>
       </div>
       <div id="tab-models" class="hidden">
-        <input id="model-search" class="search" oninput="filterModels()" type="text" placeholder="Search models">
+        <div class="route-bar">
+          <label><input id="prio-enabled" type="checkbox" checked onchange="togglePriority()"> Backend priority</label>
+          <button class="sync" type="button" onclick="togglePrioPanel()">Families</button>
+        </div>
+        <div id="prio-panel" class="prio-panel hidden"></div>
+        <div class="search-row">
+          <span class="search-icon" aria-hidden="true">⌕</span>
+          <input id="model-search" class="search" type="text" placeholder="Search models, accounts, providers"
+            autocomplete="off" spellcheck="false" oninput="filterModels()" aria-label="Search virtual models">
+          <button id="model-search-clear" class="search-clear hidden" type="button" onclick="clearModelSearch()" title="Clear">×</button>
+          <span id="model-search-count" class="search-count"></span>
+        </div>
         <div id="models-list"><div class="empty">Loading virtual models...</div></div>
       </div>
     </div>
@@ -213,12 +269,19 @@ export function generateDashboardHtml(port: number): string {
 
   <script>
     let cachedModels = [];
+    let cachedGroups = [];
+    let cachedPolicy = { enabled: true, families: {}, models: {} };
+    let familyLabels = {};
 
     function switchTab(tab) {
       ['accounts', 'models'].forEach(function (t) {
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== tab);
         document.getElementById('tab-btn-' + t).classList.toggle('on', t === tab);
       });
+      if (tab === 'models') {
+        var search = document.getElementById('model-search');
+        if (search) setTimeout(function () { search.focus(); }, 0);
+      }
     }
 
     function usageLevel(usedPct) {
@@ -287,7 +350,7 @@ export function generateDashboardHtml(port: number): string {
     function setGatewayStatus(online) {
       var el = document.getElementById('gw-status');
       if (!el) return;
-      el.className = online ? 'status' : 'status off';
+      el.className = online ? 'status on' : 'status off';
       el.lastChild.textContent = online ? 'Online' : 'Offline';
     }
 
@@ -309,36 +372,217 @@ export function generateDashboardHtml(port: number): string {
         document.getElementById('stat-requests').innerText = totalReqs;
         document.getElementById('stat-tokens').innerText = '—';
         document.getElementById('stat-accounts').innerText = rows.length;
-        document.getElementById('stat-models').innerText = (modRes.data || []).length;
-        renderAccountRows('accounts-list', rows);
         cachedModels = modRes.data || [];
-        renderModels(cachedModels);
+        var grouped = await fetch('/api/model-groups').then(function (r) { return r.json(); });
+        cachedPolicy = grouped.policy || cachedPolicy;
+        familyLabels = grouped.families || familyLabels;
+        cachedGroups = grouped.groups || [];
+        document.getElementById('prio-enabled').checked = !!cachedPolicy.enabled;
+        document.getElementById('stat-models').innerText = cachedGroups.length;
+        renderAccountRows('accounts-list', rows);
+        renderPrioPanel();
+        filterModels();
       } catch (e) {
         console.error('Dashboard refresh error:', e);
       }
     }
 
-    function renderModels(models) {
+    function renderModels(groups) {
       var mlist = document.getElementById('models-list');
       mlist.innerHTML = '';
-      if (!models.length) {
+      if (!groups.length) {
         mlist.innerHTML = '<div class="empty">No matching models found.</div>';
         return;
       }
-      models.forEach(function (m) {
-        var div = document.createElement('div');
-        div.className = 'model';
-        div.innerHTML = '<code title="' + m.id + '">' + m.id + '</code><button class="sync" type="button">Copy</button>';
-        div.querySelector('button').onclick = function () {
-          navigator.clipboard.writeText(m.id);
-        };
-        mlist.appendChild(div);
+      groups.forEach(function (g) {
+        var card = document.createElement('div');
+        card.className = 'model-card';
+        var head = document.createElement('div');
+        head.className = 'model-card-head';
+        var name = document.createElement('span');
+        name.className = 'model-label';
+        name.textContent = g.label;
+        var id = document.createElement('span');
+        id.className = 'model-id';
+        id.textContent = g.modelId;
+        head.appendChild(name);
+        head.appendChild(id);
+        card.appendChild(head);
+        var chips = document.createElement('div');
+        chips.className = 'model-chips';
+        g.accounts.forEach(function (a) {
+          var chip = document.createElement('button');
+          chip.className = 'chip'
+            + (a.preferred ? ' chip-preferred' : '')
+            + (a.enabled === false ? ' chip-off' : '');
+          chip.type = 'button';
+          chip.textContent = a.chipLabel;
+          chip.title = (a.preferred ? 'Preferred · ' : '') + a.virtualId + ' · shift-click to prefer';
+          chip.onclick = function (ev) {
+            if (ev.shiftKey) { preferBackend(g.modelId, a.provider); return; }
+            navigator.clipboard.writeText(a.virtualId);
+          };
+          chips.appendChild(chip);
+        });
+        card.appendChild(chips);
+        mlist.appendChild(card);
       });
     }
 
+    function compactSearchText(s) {
+      return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    }
+    function modelGroupMatchesQuery(g, query) {
+      var raw = String(query || '').trim().toLowerCase();
+      if (!raw) return true;
+      var hay = [g.label, g.modelId, g.family].concat(
+        (g.accounts || []).map(function (a) {
+          return [a.chipLabel, a.accountName, a.provider, a.virtualId].join(' ');
+        }),
+      ).join(' ').toLowerCase();
+      var compactHay = compactSearchText(hay);
+      return raw.split(/\s+/).every(function (tok) {
+        if (hay.indexOf(tok) !== -1) return true;
+        var compact = compactSearchText(tok);
+        return compact.length > 0 && compactHay.indexOf(compact) !== -1;
+      });
+    }
     function filterModels() {
-      var q = (document.getElementById('model-search').value || '').toLowerCase();
-      renderModels(cachedModels.filter(function (m) { return m.id.toLowerCase().includes(q); }));
+      var input = document.getElementById('model-search');
+      var q = input ? (input.value || '') : '';
+      var clear = document.getElementById('model-search-clear');
+      var count = document.getElementById('model-search-count');
+      var matched = cachedGroups.filter(function (g) { return modelGroupMatchesQuery(g, q); });
+      if (clear) clear.classList.toggle('hidden', !String(q).trim());
+      if (count) {
+        count.textContent = cachedGroups.length
+          ? (String(q).trim() ? matched.length + ' / ' + cachedGroups.length : String(cachedGroups.length))
+          : '';
+      }
+      renderModels(matched);
+    }
+    function clearModelSearch() {
+      var input = document.getElementById('model-search');
+      if (input) input.value = '';
+      filterModels();
+      if (input) input.focus();
+    }
+    document.addEventListener('keydown', function (ev) {
+      var tag = (ev.target && ev.target.tagName) || '';
+      var typing = tag === 'INPUT' || tag === 'TEXTAREA';
+      if (ev.key === 'Escape' && typing && ev.target && ev.target.id === 'model-search') {
+        clearModelSearch();
+        ev.preventDefault();
+        return;
+      }
+      if (ev.key === '/' && !typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        switchTab('models');
+        ev.preventDefault();
+      }
+    });
+
+    function togglePrioPanel() {
+      document.getElementById('prio-panel').classList.toggle('hidden');
+      renderPrioPanel();
+    }
+
+    function renderPrioPanel() {
+      var panel = document.getElementById('prio-panel');
+      if (!panel || panel.classList.contains('hidden')) return;
+      panel.innerHTML = '';
+      var hint = document.createElement('div');
+      hint.className = 'prio-hint';
+      hint.textContent = 'Order is left-to-right preferred. Click a name to enable/disable. Arrows reorder. Shift-click a model chip to pin that backend for the model.';
+      panel.appendChild(hint);
+      var families = cachedPolicy.families || {};
+      Object.keys(families).forEach(function (key) {
+        var fam = families[key];
+        var row = document.createElement('div');
+        row.className = 'prio-family';
+        var name = document.createElement('label');
+        name.className = 'prio-family-name';
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = fam.enabled !== false;
+        cb.onchange = function () { fam.enabled = cb.checked; savePolicy(); };
+        name.appendChild(cb);
+        name.appendChild(document.createTextNode(' ' + (familyLabels[key] || key)));
+        row.appendChild(name);
+        var list = document.createElement('div');
+        list.className = 'prio-family-backends';
+        (fam.backends || []).forEach(function (b, i) {
+          var wrap = document.createElement('span');
+          wrap.className = 'prio-be' + (b.enabled === false ? ' off' : '');
+          var lab = document.createElement('button');
+          lab.type = 'button';
+          lab.textContent = b.id;
+          lab.title = b.enabled === false ? 'Enable' : 'Disable';
+          lab.onclick = function () { b.enabled = b.enabled === false; savePolicy(); };
+          wrap.appendChild(lab);
+          var up = document.createElement('button');
+          up.type = 'button';
+          up.textContent = '↑';
+          up.onclick = function () { moveBackend(key, i, -1); };
+          var down = document.createElement('button');
+          down.type = 'button';
+          down.textContent = '↓';
+          down.onclick = function () { moveBackend(key, i, 1); };
+          wrap.appendChild(up);
+          wrap.appendChild(down);
+          list.appendChild(wrap);
+        });
+        row.appendChild(list);
+        panel.appendChild(row);
+      });
+    }
+
+    function moveBackend(family, index, dir) {
+      var fam = cachedPolicy.families[family];
+      if (!fam) return;
+      var j = index + dir;
+      if (j < 0 || j >= fam.backends.length) return;
+      var tmp = fam.backends[index];
+      fam.backends[index] = fam.backends[j];
+      fam.backends[j] = tmp;
+      savePolicy();
+    }
+
+    async function savePolicy() {
+      await fetch('/api/route-priority', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ policy: cachedPolicy }),
+      }).then(function (r) { return r.json(); }).then(function (body) {
+        if (body.policy) cachedPolicy = body.policy;
+      });
+      await reloadGroups();
+    }
+
+    async function togglePriority() {
+      cachedPolicy.enabled = document.getElementById('prio-enabled').checked;
+      await savePolicy();
+    }
+
+    async function preferBackend(modelId, provider) {
+      await fetch('/api/route-priority/prefer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: modelId, provider: provider }),
+      }).then(function (r) { return r.json(); }).then(function (body) {
+        if (body.policy) cachedPolicy = body.policy;
+      });
+      await reloadGroups();
+    }
+
+    async function reloadGroups() {
+      var grouped = await fetch('/api/model-groups').then(function (r) { return r.json(); });
+      cachedPolicy = grouped.policy || cachedPolicy;
+      familyLabels = grouped.families || familyLabels;
+      cachedGroups = grouped.groups || [];
+      document.getElementById('prio-enabled').checked = !!cachedPolicy.enabled;
+      document.getElementById('stat-models').innerText = cachedGroups.length;
+      renderPrioPanel();
+      filterModels();
     }
 
     refreshData();

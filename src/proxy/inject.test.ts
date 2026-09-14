@@ -12,17 +12,28 @@ describe('injectProxyEndpoint', () => {
       await injectProxyEndpoint('codex', env, 'http://127.0.0.1:1234', tmp, 'zai');
 
       const config = fs.readFileSync(path.join(tmp, 'codex', 'config.toml'), 'utf8');
-      expect(config).toContain('model = "glm-5.2"');
+      expect(config).toContain('model = "glm-5.3"');
       expect(config).toContain('model_provider = "asx-proxy"');
       expect(config).toContain('model_catalog_json = ');
       expect(config).toContain('env_key = "ASX_PROXY_API_KEY"');
       expect(config).toContain('requires_openai_auth = false');
       const catalog = JSON.parse(fs.readFileSync(path.join(tmp, 'codex', 'models.json'), 'utf8'));
-      expect(catalog.models[0]).toMatchObject({ slug: 'glm-5.2', display_name: 'glm-5.2', provider: 'asx-proxy', hidden: false });
+      expect(catalog.models[0]).toMatchObject({ slug: 'glm-5.3', display_name: 'glm-5.3', provider: 'asx-proxy', hidden: false });
       expect(env.ASX_PROXY_API_KEY).toBe('asx-proxy-dummy');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('does not place a missing tmpDir home under profiles/.agents', async () => {
+    const env: NodeJS.ProcessEnv = {};
+    await injectProxyEndpoint('codex', env, 'http://127.0.0.1:1234', undefined, 'zai');
+    expect(env.CODEX_HOME).toBeTruthy();
+    expect(env.CODEX_HOME).not.toMatch(/\.agents/);
+    expect(env.CODEX_HOME).not.toMatch(/-adhoc/);
+    const home = env.CODEX_HOME as string;
+    expect(fs.existsSync(path.join(home, 'config.toml'))).toBe(true);
+    fs.rmSync(home, { recursive: true, force: true });
   });
 
   it('remaps Claude built-in model slots to unique base models and enables gateway discovery', async () => {
@@ -97,11 +108,11 @@ describe('injectProxyEndpoint', () => {
       expect(provider.apiKey).toBe('asx-proxy-dummy');
       expect(Array.isArray(provider.models)).toBe(true);
       expect(provider.models.length).toBeGreaterThan(0);
-      expect(provider.models[0].id).toBe('glm-5.2'); // zai backend default first choice
+      expect(provider.models[0].id).toBe('glm-5.3'); // zai backend default first choice
 
       const settings = JSON.parse(fs.readFileSync(path.join(agentDir, 'settings.json'), 'utf8'));
       expect(settings.defaultProvider).toBe('asx-proxy');
-      expect(settings.defaultModel).toBe('glm-5.2');
+      expect(settings.defaultModel).toBe('glm-5.3');
 
       // auth.json present (stub) so pi home is complete
       expect(fs.existsSync(path.join(agentDir, 'auth.json'))).toBe(true);
@@ -125,8 +136,8 @@ describe('injectProxyEndpoint', () => {
       expect(fs.existsSync(settingsPath)).toBe(true);
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
       expect(settings.modelProvider).toBe('gemini');
-      expect(settings.model).toBe('glm-5.2');
-      expect(settings.customModels['glm-5.2'].modelName).toBe('gemini-api://127.0.0.1:4242/models/glm-5.2');
+      expect(settings.model).toBe('glm-5.3');
+      expect(settings.customModels['glm-5.3'].modelName).toBe('gemini-api://127.0.0.1:4242/models/glm-5.3');
       expect(fs.existsSync(path.join(tmp, 'bin', 'agy'))).toBe(true);
       const { execFileSync } = await import('node:child_process');
       const listed = execFileSync(env.ASX_AGY_WRAPPER as string, ['models'], {
@@ -134,7 +145,7 @@ describe('injectProxyEndpoint', () => {
         env,
         timeout: 5_000,
       });
-      expect(listed).toContain('glm-5.2');
+      expect(listed).toContain('glm-5.3');
       expect(listed).not.toMatch(/Please sign in/i);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

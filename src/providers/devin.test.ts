@@ -25,9 +25,14 @@ import {
   devinAdapter,
   devinApiKeyFromCred,
   devinServerUrlFromCred,
+  devinModelsFromTeamSettings,
+  uniqueDevinBaseModels,
+  fetchDevinLegacyModelConfigs,
   formatDevinUsageSummary,
   parseDevinCredentialsToml,
   parseDevinUserStatus,
+  snapshotDevinModelCache,
+  readDevinTeamSettings,
 } from './devin.js';
 
 const TOML = [
@@ -106,19 +111,6 @@ describe('devin credentials file', () => {
     }
   });
 
-  it('switches credentials into the XDG store and reads them back', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-'));
-    tmpDirs.push(dir);
-    process.env.XDG_DATA_HOME = dir;
-    state.saved = TOML;
-    await devinAdapter.switchTo('personal.devin');
-    const p = path.join(dir, 'devin', 'credentials.toml');
-    expect(fs.readFileSync(p, 'utf8')).toBe(TOML);
-    await expect(devinAdapter.getCurrentCredential!()).resolves.toBe(TOML);
-    await devinAdapter.clearCurrent!();
-    expect(fs.existsSync(p)).toBe(false);
-  });
-
   it('fails loudly when not logged in', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-'));
     tmpDirs.push(dir);
@@ -173,7 +165,8 @@ describe('devin usage', () => {
     expect(out).toContain('used 0.0%');
     expect(out).toContain('weekly:');
     expect(out).toContain('used 4.0%');
-    expect(out).toContain('resets 2026-09-14');
+    expect(out).toMatch(/12h 0m left/);
+    expect(out).not.toMatch(/resets \d{4}/);
   });
 
   it('fetches live status for getUsage', async () => {
@@ -327,6 +320,103 @@ describe('devin refresh', () => {
       expect(r.ok).toBe(true);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('fetches account model configs and skips legacy MODEL_ ids', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      clientModelConfigs: [
+        { label: 'Adaptive', modelOrAlias: { model: 'adaptive' } },
+        { label: 'Legacy', modelOrAlias: { model: 'MODEL_PRIVATE_2' } },
+      ],
+    }), { status: 200 }));
+    try {
+      await expect(fetchDevinLegacyModelConfigs('key')).resolves.toEqual({
+        status: 200,
+        models: [{ id: 'adaptive', label: 'Adaptive' }],
+      });
+      const init = fetchSpy.mock.calls[0][1] as RequestInit;
+      expect(String(fetchSpy.mock.calls[0][0])).toContain('/exa.api_server_pb.ApiServerService/GetCliModelConfigs');
+      expect((init.headers as any)['Connect-Protocol-Version']).toBe('1');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('collapses Devin reasoning variants to unique base model ids', () => {
+    expect(uniqueDevinBaseModels([
+      { id: 'grok-4-6-low' },
+      { id: 'grok-4-6-high' },
+      { id: 'glm-5-2' },
+      { id: 'fusion-claude-opus-5-high-sidekick-swe-2-medium' },
+      { id: 'subagent-default' },
+    ]).map((m) => m.id)).toEqual(['grok-4-6', 'glm-5-2']);
+  });
+
+  it('collapses effort-priority and effort-fast catalog ids onto the base', () => {
+    expect(uniqueDevinBaseModels([
+      { id: 'gpt-5-6-sol' },
+      { id: 'gpt-5-6-sol-high-priority' },
+      { id: 'gpt-5-6-sol-xhigh-priority' },
+      { id: 'gpt-5-6-sol-none-priority' },
+      { id: 'gpt-5-6-sol-max-priority' },
+      { id: 'gpt-5-6-sol-medium-priority' },
+      { id: 'claude-opus-4-8-high-fast' },
+      { id: 'claude-opus-4-8' },
+      { id: 'glm-5-2-max-1m' },
+      { id: 'glm-5-2-1m' },
+      { id: 'swe-1-6-fast' },
+      { id: 'swe-1-6' },
+    ]).map((m) => m.id)).toEqual([
+      'gpt-5-6-sol',
+      'claude-opus-4-8',
+      'glm-5-2-1m',
+      'swe-1-6-fast',
+      'swe-1-6',
+    ]);
+  });
+
+  it('parses cached Devin team settings model ids and filters internal ids', async () => {
+    const payload = Buffer.from('3a0e61646170746976652d6d6f64656c3a0d4d4f44454c5f50524956415445', 'hex');
+    const doc = { payload: payload.toString('base64') };
+    expect(devinModelsFromTeamSettings(doc)).toEqual([{ id: 'adaptive-model' }]);
+    expect(devinModelsFromTeamSettings(null)).toEqual([]);
+    expect(devinModelsFromTeamSettings({ payload: '!' })).toEqual([]);
+  });
+
+  it('copies vault team_settings via exec stdout into team_settings.<user>.bin', async () => {
+    const prevConfig = process.env.ASX_CONFIG_DIR;
+    const prevXdg = process.env.XDG_CACHE_HOME;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-cache-'));
+    process.env.ASX_CONFIG_DIR = dir;
+    process.env.XDG_CACHE_HOME = path.join(dir, 'xdg-cache');
+    const homeSpy = vi.spyOn(os, 'homedir').mockReturnValue(dir);
+    const payload = Buffer.from('3a0e61646170746976652d6d6f64656c3a0d4d4f44454c5f50524956415445', 'hex');
+    const raw = JSON.stringify({ payload: payload.toString('base64') });
+    const containerPath = '/home/enif/.cache/devin/cli/team_settings.abc.bin';
+    const calls: string[][] = [];
+    const exec = async (command: string[]) => {
+      calls.push(command);
+      if (command[0] === 'bash') return { code: 0, stdout: `${containerPath}\n`, stderr: '' };
+      if (command[0] === 'cat' && command[1] === containerPath) return { code: 0, stdout: raw, stderr: '' };
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+    try {
+      await snapshotDevinModelCache('enif', exec);
+      const dest = path.join(dir, 'devin-model-caches', 'team_settings.enif.bin');
+      expect(fs.existsSync(dest)).toBe(true);
+      expect(fs.existsSync(path.join(dir, 'devin-model-caches', 'enif.bin'))).toBe(false);
+      expect(fs.readFileSync(dest, 'utf8')).toBe(raw);
+      expect(calls.some((c) => c[0] === 'cat' && c[1] === containerPath)).toBe(true);
+      expect(readDevinTeamSettings()).toEqual(JSON.parse(raw));
+      expect(devinModelsFromTeamSettings(readDevinTeamSettings())).toEqual([{ id: 'adaptive-model' }]);
+    } finally {
+      homeSpy.mockRestore();
+      if (prevConfig === undefined) delete process.env.ASX_CONFIG_DIR;
+      else process.env.ASX_CONFIG_DIR = prevConfig;
+      if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdg;
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 

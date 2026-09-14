@@ -1,16 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { dlog } from '../utils/log.js';
 import { backendChoices, refreshBackendChoices } from './models.js';
-import { getAsxProfilesDir } from '../utils/platform.js';
 import { codexModelInfo } from './adapters/codex.js';
 
-// Last-resort scratch home for the injected native config when the caller did not
-// provide a home. Both real callers (exec, `asx proxy`) always pass one, so this is
-// a defensive fallback kept under the asx config dir (never /tmp).
-function fallbackAgentHome(provider: string): string {
-  const dir = path.join(getAsxProfilesDir(), '.agents', `${provider}-adhoc`);
-  fs.mkdirSync(dir, { recursive: true });
+/** Process-temp scratch when the caller omitted tmpDir. Not a persistent profile home. */
+function scratchAgentHome(provider: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-${provider}-`));
   try { fs.chmodSync(dir, 0o700); } catch {}
   return dir;
 }
@@ -59,11 +56,11 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
     codexHome = path.join(tmpDir, 'codex');
   }
   if (!codexHome) {
-    codexHome = fallbackAgentHome('codex');
+    codexHome = scratchAgentHome('codex');
     env.CODEX_HOME = codexHome;
   }
 
-  env.CODEX_HOME = codexHome; // always expose it (exec seeds it too; standalone prints it)
+  env.CODEX_HOME = codexHome;
   const cfgPath = path.join(codexHome, 'config.toml');
   const catalogPath = path.join(codexHome, 'models.json');
   fs.mkdirSync(codexHome, { recursive: true });
@@ -199,11 +196,11 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
     grokHome = path.join(tmpDir, 'grok');
   }
   if (!grokHome) {
-    grokHome = fallbackAgentHome('grok');
+    grokHome = scratchAgentHome('grok');
     env.GROK_HOME = grokHome;
   }
 
-  env.GROK_HOME = grokHome; // always expose it (exec seeds it too; standalone prints it)
+  env.GROK_HOME = grokHome;
   fs.mkdirSync(grokHome, { recursive: true });
 
   const base = proxyBaseUrl.replace(/\/+$/, '');
@@ -255,7 +252,7 @@ async function injectPiProxy(
   let agentDir = env.PI_CODING_AGENT_DIR as string | undefined;
   if (!agentDir && tmpDir) agentDir = path.join(tmpDir, 'pi-agent');
   if (!agentDir) {
-    agentDir = fallbackAgentHome('pi');
+    agentDir = scratchAgentHome('pi');
   }
   env.PI_CODING_AGENT_DIR = agentDir;
   fs.mkdirSync(agentDir, { recursive: true });
@@ -335,7 +332,7 @@ function resolveOnPath(cmd: string, pathEnv: string | undefined, skipDir?: strin
 
 async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
   // Isolate from the user's ~/.gemini and macOS Keychain (go-keyring shells out to `security`).
-  const agyHome = tmpDir || fallbackAgentHome('agy');
+  const agyHome = tmpDir || scratchAgentHome('agy');
   env.HOME = agyHome;
   delete env.GOOGLE_APPLICATION_CREDENTIALS;
   delete env.CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE;

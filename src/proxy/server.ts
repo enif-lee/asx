@@ -18,7 +18,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
 
   // Prefetch live model list (Grok/ZAI) so GET /v1/models and resolveChoice are not stuck
   // on hardcoded defaults for this session.
-  if (cred) {
+  if (cred && options.refreshModels !== false) {
     try { await refreshBackendChoices(backendProvider, { credential: cred }); }
     catch (e: any) { dlog(`[asx-proxy] model refresh failed: ${e?.message || e}`); }
   }

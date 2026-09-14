@@ -1,0 +1,232 @@
+import { getAdapter } from '../providers/index.js';
+import { ensureHarness, resolveHarnessRecipe, type HarnessEnsureResult, type HarnessIO } from '../engine/harness-install.js';
+import { execInVault, type ExecVaultOptions } from './container.js';
+import type { DockerExecResult } from './types.js';
+import { dlog } from '../utils/log.js';
+
+/** PATH that includes the image's global npm prefix so vault users can exec OAuth CLIs. */
+export const VAULT_LOGIN_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+export type VaultLoginPlan =
+  | { kind: 'oauth'; argv: string[]; bin: string; env?: Record<string, string> }
+  | { kind: 'api-token'; provider: string }
+  | { kind: 'unsupported'; message: string };
+
+export interface VaultLoginResult {
+  ok: boolean;
+  /** Process exit code from the in-vault command, or 1 for mapped missing-binary. Never 127. */
+  code: number;
+  argv?: string[];
+  error?: string;
+  skippedExec?: boolean;
+}
+
+export interface VaultLoginIO {
+  exec(command: string[], opts?: ExecVaultOptions): Promise<DockerExecResult>;
+  which(bin: string, user?: string): Promise<string | null>;
+  ensure(backend: string, user?: string): Promise<HarnessEnsureResult>;
+  loginApiToken?(provider: string, accountName: string): Promise<void>;
+}
+
+export function missingBinaryError(bin: string): string {
+  return `Vault login binary '${bin}' is not installed in the container (command not found). Rebuild the vault image (asx start) or install the harness inside asx-vault.`;
+}
+
+function canonicalVaultProvider(provider: string): string {
+  const p = provider.toLowerCase();
+  if (p === 'glm') return 'zai';
+  if (p === 'xai') return 'grok';
+  if (p === 'claude-code') return 'claude';
+  if (p === 'gemini') return 'agy';
+  return p;
+}
+
+/**
+ * Argv executed inside the vault for `asx login`.
+ * OAuth harnesses use the same login command as the host adapter (with grok
+ * forced to `grok login`, and a bare `codex` becoming `codex login`).
+ * API-key glm/zai never exec a `zai`/`glm` binary.
+ */
+export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
+  const p = canonicalVaultProvider(provider);
+  const recipe = resolveHarnessRecipe(p);
+  if (recipe?.kind === 'api-token' || p === 'zai') {
+    return { kind: 'api-token', provider: 'zai' };
+  }
+
+  let cmd: string[] | null | undefined;
+  try {
+    cmd = getAdapter(p).getLoginCommand?.() ?? null;
+  } catch {
+    cmd = null;
+  }
+
+  if (p === 'grok') cmd = ['grok', 'login'];
+  else if (p === 'claude') cmd = cmd?.length ? cmd : ['claude', 'auth', 'login'];
+  else if (p === 'codex') {
+    if (!cmd?.length) cmd = ['codex', 'login'];
+    else if (cmd.length === 1) cmd = [cmd[0], 'login'];
+  } else if (p === 'agy') cmd = cmd?.length ? cmd : ['agy', 'auth', 'login'];
+  else if (p === 'cursor') cmd = cmd?.length ? cmd : ['cursor-agent', 'login'];
+
+  if (!cmd || cmd.length === 0) {
+    return {
+      kind: 'unsupported',
+      message: `Login flow is not supported for provider '${p}' inside the vault.`,
+    };
+  }
+  // cursor-agent has no keychain in the container: force file credentials
+  // ($XDG_CONFIG_HOME/cursor/auth.json on Linux) and print the browser URL
+  // instead of opening one.
+  const env =
+    p === 'cursor'
+      ? { AGENT_CLI_CREDENTIAL_STORE: 'file', NO_OPEN_BROWSER: '1' }
+      : undefined;
+  return { kind: 'oauth', argv: cmd, bin: cmd[0], ...(env ? { env } : {}) };
+}
+
+export async function defaultWhichInVault(bin: string, user?: string): Promise<string | null> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(bin)) return null;
+  // Login shell for PATH, plus ~/.local/bin where script installers (cursor-agent) drop binaries.
+  const res = await execInVault(
+    ['bash', '-lc', `command -v ${bin} || { test -x "$HOME/.local/bin/${bin}" && echo "$HOME/.local/bin/${bin}"; }`],
+    { user, env: { PATH: VAULT_LOGIN_PATH } },
+  );
+  const p = (res.stdout || '').trim().split('\n').pop()?.trim();
+  if (res.code === 0 && p) return p;
+  return null;
+}
+
+/** Grok's official installer cannot be run as the unprivileged vault user with
+ * GROK_BIN_DIR=/usr/local/bin (it cannot create the symlink). Run the installer
+ * as root, then copy the resolved binary over that symlink. This avoids the
+ * root-home traversal failure shown to vault users as "Permission denied".
+ */
+async function installGrokCliForVaultUser(_user: string): Promise<void> {
+  const install = await execInVault(
+    ['bash', '-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'],
+    {
+      env: {
+        PATH: VAULT_LOGIN_PATH,
+        HOME: '/root',
+        GROK_BIN_DIR: '/usr/local/bin',
+      },
+    },
+  );
+  if (install.code !== 0) {
+    throw new Error(install.stderr || install.stdout || 'grok installer failed in vault');
+  }
+  const normalize = await execInVault([
+    'bash',
+    '-lc',
+    'set -e; bin=/usr/local/bin/grok; target=$(readlink -f "$bin"); tmp="${bin}.asx-copy"; rm -f "$tmp"; cp "$target" "$tmp"; chmod 755 "$tmp"; mv -f "$tmp" "$bin"; chmod 755 "$bin"',
+  ]);
+  if (normalize.code !== 0) {
+    throw new Error(normalize.stderr || normalize.stdout || 'failed to make grok executable by vault users');
+  }
+}
+
+export function defaultVaultLoginIO(): VaultLoginIO {
+  const harnessIoFor = (user?: string): HarnessIO => ({
+    which: (bin) => defaultWhichInVault(bin, user),
+    npmInstall: async (pkg) => {
+      const r = await execInVault(['npm', 'install', '-g', pkg], { env: { PATH: VAULT_LOGIN_PATH } });
+      if (r.code !== 0) {
+        throw new Error(r.stderr || r.stdout || `npm install -g ${pkg} failed`);
+      }
+    },
+    // Script installers (cursor-agent) are per-user: run as the vault user with
+    // an explicit HOME so binaries land in ~/.local/bin (see defaultWhichInVault).
+    // Grok differs: its installer writes a compressed ~135MB artifact and login
+    // users usually lack /usr/local write permission. Install as root with
+    // GROK_BIN_DIR=/usr/local/bin, then normalize the root-home symlink it
+    // creates so vault users can execute it.
+    installGrokCli: user ? () => installGrokCliForVaultUser(user) : undefined,
+    runScript: async (script) => {
+      const home = user ? `/home/${user}` : undefined;
+      const r = await execInVault(['sh', '-c', script], {
+        ...(user ? { user } : {}),
+        env: { PATH: VAULT_LOGIN_PATH, ...(home ? { HOME: home } : {}) },
+      });
+      if (r.code !== 0) {
+        throw new Error(r.stderr || r.stdout || 'harness install script failed');
+      }
+    },
+  });
+  return {
+    exec: (command, opts) => execInVault(command, {
+      ...opts,
+      env: { PATH: VAULT_LOGIN_PATH, ...(opts?.env || {}) },
+    }),
+    which: defaultWhichInVault,
+    ensure: (backend, user) => ensureHarness(backend, harnessIoFor(user)),
+  };
+}
+
+/**
+ * Resolve and (for OAuth) execute the vault login command. Missing binaries
+ * become a clear error with code 1 — never a raw 127.
+ */
+export async function performVaultLogin(
+  provider: string,
+  opts: { name?: string; vaultUser?: string; io?: VaultLoginIO } = {},
+): Promise<VaultLoginResult> {
+  const plan = resolveVaultLoginPlan(provider);
+  const io = opts.io || defaultVaultLoginIO();
+
+  if (plan.kind === 'unsupported') {
+    return { ok: false, code: 1, error: plan.message, skippedExec: true };
+  }
+
+  if (plan.kind === 'api-token') {
+    if (io.loginApiToken && opts.name) {
+      try {
+        await io.loginApiToken(plan.provider, opts.name);
+      } catch (e: any) {
+        return { ok: false, code: 1, error: e?.message || String(e), skippedExec: true };
+      }
+    }
+    return { ok: true, code: 0, skippedExec: true };
+  }
+
+  let pathToBin = await io.which(plan.bin, opts.vaultUser);
+  if (!pathToBin) {
+    try {
+      await io.ensure(canonicalVaultProvider(provider), opts.vaultUser);
+    } catch (e: any) {
+      dlog(`[asx vault] ensure ${plan.bin}: ${e?.message || e}`);
+    }
+    pathToBin = await io.which(plan.bin, opts.vaultUser);
+  }
+  if (!pathToBin) {
+    return { ok: false, code: 1, argv: plan.argv, error: missingBinaryError(plan.bin) };
+  }
+
+  // Exec the resolved absolute path, not the bare bin name: per-user installs
+  // (e.g. cursor-agent in ~/.local/bin) are found by `which` but are NOT on
+  // the exec PATH, so a bare name dies with OCI "not found in $PATH".
+  const execArgv = [pathToBin, ...plan.argv.slice(1)];
+  // The image leaks a container-wide XDG_CONFIG_HOME=/root/.config (baked in
+  // at build time). Linux file-store harnesses (cursor-agent writes
+  // $XDG_CONFIG_HOME/<app>/auth.json) would then try to write into /root as
+  // the vault user and fail with EACCES. Point XDG at the vault user's home.
+  const home = opts.vaultUser ? `/home/${opts.vaultUser}` : undefined;
+  const res = await io.exec(execArgv, {
+    user: opts.vaultUser,
+    interactive: true,
+    env: {
+      PATH: VAULT_LOGIN_PATH,
+      ...(home ? { HOME: home, XDG_CONFIG_HOME: `${home}/.config` } : {}),
+      ...(plan.env || {}),
+    },
+  });
+  if (res.code === 127) {
+    return { ok: false, code: 1, argv: plan.argv, error: missingBinaryError(plan.bin) };
+  }
+  return {
+    ok: res.code === 0,
+    code: res.code ?? 1,
+    argv: plan.argv,
+    error: res.code === 0 ? undefined : (res.stderr || `Login process exited with code ${res.code}`),
+  };
+}

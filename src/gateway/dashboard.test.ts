@@ -48,6 +48,12 @@ describe('generateDashboardHtml', () => {
     expect(html).not.toContain("textContent = 'Sync'");
   });
 
+  it('paints the gateway Online pill green', () => {
+    expect(html).toMatch(/\.status\s*\{[^}]*color:\s*var\(--ok\)/);
+    expect(html).toMatch(/\.status\.off\s*\{[^}]*color:\s*var\(--danger\)/);
+    expect(html).toContain('gw-status');
+  });
+
   it('exposes reset and depletion/pace slots in the template', () => {
     expect(html).toContain('win-reset');
     expect(html).toContain('usage-pace');
@@ -58,5 +64,22 @@ describe('generateDashboardHtml', () => {
     expect(html).not.toContain('id="tab-usage"');
     expect(html).toContain('gw-status');
     expect(html).toContain('/healthz');
+  });
+
+  it('groups virtual models by real model id', () => {
+    expect(html).toContain('model-card');
+    expect(html).toContain('model-chips');
+    expect(html).toContain('/api/model-groups');
+    expect(html).toContain('Search models, accounts, providers');
+  });
+
+  it('shows account list and usage together without a separate Usage tab', () => {
+    expect(html).not.toContain('id="tab-usage"');
+    expect(html).not.toContain('id="tab-btn-usage"');
+    expect(html).not.toContain("switchTab('usage')");
+    expect(html).toContain('id="tab-accounts"');
+    expect(html).toContain('usage-bar-track');
+    expect(html).toContain('usage-bar-fill');
+    expect(html).toContain('/api/usage');
   });
 });

@@ -6,7 +6,7 @@ The core paths are:
 
 ```mermaid
 flowchart LR
-  Login["asx login<br/>vault stdio proxy (default)<br/>or --host native"]
+  Login["asx login<br/>vault stdio proxy"]
   VaultStore["ASX vault store<br/>0600 profile credential"]
   Dashboard["Dashboard<br/>per-window quota bars"]
   Harness["asx [harness]<br/>host agent binary"]
@@ -66,13 +66,10 @@ flowchart TD
 
 Main commands:
 
-- `load`: snapshot the current native provider credential into ASX.
-- `login`: run a provider login flow inside the Docker vault by default (`--host` for native host login) and store the result.
-- `switch`: write a stored credential back to the provider's native location.
+- `login`: log in through the Docker credential vault and store the result as a vault profile.
 - `list` / `ls`: compact account table, with live quota bars via `-u`.
-- `start` / `stop` / `status`: manage the Docker vault + gateway stack.
+- `start` / `stop` / `status`: manage the full stack (Docker vault + gateway + macOS menubar app; PID-tracked in `src/gateway/menubar.ts`).
 - `vault`: manage Linux users inside the vault container.
-- `dashboard` / `desktop`: open the web dashboard / launch the macOS menubar app.
 - `asx [harness]`: launch a host coding CLI pointed at the gateway.
 
 The CLI does orchestration only. Provider-specific credential rules live in provider adapters.
@@ -91,15 +88,14 @@ The full on-disk profile structure:
 ```mermaid
 flowchart TD
   Config["ASX config dir<br/>macOS: ~/Library/Application Support/asx"]
-  Accounts["accounts.json<br/>provider, name, label, email, profileType, share, addedAt"]
+  Accounts["accounts.json<br/>provider, name, label, email, profileType, addedAt"]
   Active[".active.json<br/>provider -> active profile name"]
   Profiles["profiles/"]
 
-  subgraph ProfileHomeDir["profile home: profiles/&lt;provider&gt;-&lt;name&gt;/ (0700)"]
+  subgraph ProfileHomeDir["host credential mirror: profiles/&lt;provider&gt;-&lt;name&gt;/ (0700)"]
     Credential["native auth file<br/>0600 credential (auth.json / .credentials.json / credential)"]
   end
 
-  SystemHome["provider system home<br/>~/.claude ~/.codex ~/.grok ...<br/>(system profiles run here directly)"]
   Keychain["Claude macOS exception<br/>Keychain: Claude Code-credentials-&lt;sha256(home)[:8]&gt;"]
   VaultUser["vault container user<br/>/home/&lt;user&gt; (isolated login)"]
 
@@ -107,8 +103,6 @@ flowchart TD
   Config --> Active
   Config --> Profiles
   Profiles --> ProfileHomeDir
-  Accounts -- "profileType: system" --> SystemHome
-  Accounts -- "profileType: isolated" --> ProfileHomeDir
   Accounts -- "profileType: vault" --> VaultUser
   VaultUser -- "captured credential" --> ProfileHomeDir
   Credential -. "claude on macOS lives in" .-> Keychain
@@ -135,37 +129,35 @@ Windows: %APPDATA%/asx/profiles/
 
 There is no `vault.json`, migration layer, or `/tmp` credential copy in the current storage model. Claude on macOS is the exception to file storage: ASX uses Claude Code's profile-specific Keychain service.
 
-### System Profiles vs Isolated Profiles
+### Vault Profiles
 
-ASX has three profile types:
+Current logins create a **vault profile**: an isolated Linux user inside the Docker credential vault, mirrored to the host secure store. Launch does not symlink provider-home categories (sessions/skills/agents/hooks/settings) and does not keep a persistent host-side harness home.
 
-- **system profile**: registered by `asx load`; uses the provider's normal user-level home path.
-- **isolated profile**: created by `asx login --host`; uses an ASX-owned profile home.
-- **vault profile**: created by `asx login` (default); the native login runs inside the Docker vault container under an isolated Linux user with stdio proxied to the terminal.
+Old account records may still carry leftover `profileType` or `share` fields; those values are ignored at launch. Re-run `asx login` to rewrite the account as vault.
 
 Provider-native state is what the original tool reads when it runs normally without ASX.
 
 ```mermaid
 flowchart TD
-  ProfileHome["ASX profile home<br/>native auth file or hashed Keychain key"]
+  VaultHome["Vault profile home<br/>/home/&lt;user&gt; in asx-vault + host secure-store mirror"]
 
   ClaudeNative["Claude native state<br/>macOS Keychain or .credentials.json"]
   CodexNative["Codex native state<br/>~/.codex/auth.json"]
   GrokNative["Grok native state<br/>~/.grok/auth.json"]
   ZaiNative["ZAI<br/>no native agent state"]
 
-  ProfileHome -- "switch claude" --> ClaudeNative
-  ProfileHome -- "switch codex" --> CodexNative
-  ProfileHome -- "switch grok" --> GrokNative
-  ProfileHome -- "switch zai updates ASX marker/env only" --> ZaiNative
+  VaultHome -- "gateway serves credential<br/>native runs use provider defaults" --> ClaudeNative
+  VaultHome -- "gateway serves credential" --> CodexNative
+  VaultHome -- "gateway serves credential" --> GrokNative
+  VaultHome -- "gateway serves credential" --> ZaiNative
 
-  ClaudeNative -- "load registers system profile" --> ProfileHome
-  CodexNative -- "load registers system profile" --> ProfileHome
-  GrokNative -- "load registers system profile" --> ProfileHome
-  ZaiNative -- "login API key" --> ProfileHome
+  ClaudeNative -- "vault login captures container credential" --> VaultHome
+  CodexNative -- "vault login captures container credential" --> VaultHome
+  GrokNative -- "vault login captures container credential" --> VaultHome
+  ZaiNative -- "login API key into vault" --> VaultHome
 ```
 
-`asx login` captures into a vault profile by default (native login inside the vault container); `asx login --host` uses an isolated profile home instead. `asx switch` is the only command that writes a stored profile back to provider-native state.
+`asx login` captures into a vault profile (native login inside the vault container). Stored profiles are never written back to provider-native state.
 
 ### Provider Adapters
 
@@ -174,7 +166,6 @@ Provider adapters implement `ProviderAdapter` from `src/providers/base.ts`.
 Common responsibilities:
 
 - `loadCurrent(name)`: read the live provider credential and store it in ASX.
-- `switchTo(name)`: make a stored profile active for normal native provider use.
 - `getCurrentCredential()`: read the live provider credential for `list` matching.
 - `getUsage(name)`: return displayable quota text (`used X% - resets ...` bars).
 - `getQuotas(name)`: return structured quota windows (label, used, limit, resetsAt, real windowStart) for the dashboard.
@@ -195,27 +186,25 @@ Current provider mapping:
 
 ## Credential Flows
 
-`asx login` runs the native login inside the Docker vault container by default (`docker exec -it` under an isolated Linux user, stdio-proxied), then captures the provider's credential file into a vault profile. `asx login --host` keeps the legacy flow: native login on the host into an isolated profile home.
+`asx login` runs the native login inside the Docker vault container (`docker exec -it` under an isolated Linux user, stdio-proxied), then captures the provider's credential file into a vault profile.
 
 ### Claude
 
-Vault login runs `claude auth login` in the container; host login (`--host`) sets `CLAUDE_CONFIG_DIR` to the profile home first. On macOS, Claude stores OAuth credentials in the Keychain service `Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[:8]>`; on Linux/Windows, it uses `.credentials.json`. If the target profile is current in system, ASX does not override `CLAUDE_CONFIG_DIR`.
+`asx login claude` runs `claude auth login` inside the vault container as the profile's isolated Linux user. The captured credential is mirrored to the host secure store.
 
-Normal Claude profiles store access/refresh credentials in the provider-native store: macOS Keychain for Claude Code, `.credentials.json` on Linux/Windows. Claude long-lived profiles (host-only `asx login claude --long-lived`) store a wrapper containing `CLAUDE_CODE_OAUTH_TOKEN`.
-
-Profile homes are stable, so concurrent Claude sessions for the same ASX profile share Claude's own credential file.
+Claude long-lived profiles (`--long-lived`) store a pasted-token wrapper containing `CLAUDE_CODE_OAUTH_TOKEN` in the vault instead of OAuth tokens.
 
 ### Codex
 
 Codex reads and writes `auth.json` under `CODEX_HOME`.
 
-ASX snapshots the current `auth.json` into the profile home. The profile home doubles as `CODEX_HOME` for native refresh flows, so refreshed tokens persist in place.
+`asx login codex` runs the native login inside the vault container as the profile's Linux user; the captured `auth.json` is mirrored to the host secure store.
 
 ### Grok
 
-Grok native login runs `grok login`.
+`asx login grok` runs `grok login` inside the vault container as the profile's Linux user.
 
-ASX snapshots the full `auth.json` under `GROK_HOME` or `~/.grok` into the profile home, preserving the issuer wrapper. `switch` writes the stored Grok auth back to `auth.json`.
+ASX captures the full auth file into the vault, preserving the issuer wrapper.
 
 For usage and proxy calls, ASX extracts the bearer token from either the full Grok auth wrapper or a bare token.
 
@@ -243,9 +232,9 @@ ZAI has no native agent login in ASX. `asx login zai` asks for an API key, verif
 GET https://api.z.ai/api/coding/paas/v4/models
 ```
 
-Then it stores the key in the profile home.
+Then it stores the key in the vault (mirrored to the host secure store).
 
-`asx load zai` can also read `ZAI_API_KEY` or `ZAI_KEY` from the environment.
+`ASX_ZAI_API_KEY` is also accepted instead of the interactive prompt.
 
 `asx list zai -u` reads 5-hour quota from:
 
@@ -253,14 +242,51 @@ Then it stores the key in the profile home.
 GET https://api.z.ai/api/monitor/usage/quota/limit
 ```
 
-ZAI `switch` cannot write to a native agent config because ASX does not manage a ZAI native agent. It updates ASX's active marker and exposes `ZAI_API_KEY` inside the current process.
+ZAI has no native agent state; the gateway serves the vault-stored key and marks the account active.
+
+### Cursor
+
+Cursor sessions come from two live sources (IDE state DB first, agent file fallback):
+
+```text
+macOS:   ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb
+Linux:   ~/.config/Cursor/User/globalStorage/state.vscdb
+agent:   ~/.cursor/auth.json  (AGENT_CLI_CREDENTIAL_STORE=file)
+```
+
+Key `cursorAuth/accessToken` (a WorkOS JWT) plus optional `cursorAuth/refreshToken`
+and `cursorAuth/cachedEmail`. Stored normalized as
+`{ accessToken, refreshToken?, email?, userId? }`.
+
+`asx login cursor` installs `cursor-agent` in the vault container when missing
+(`curl https://cursor.com/install -fsS | bash`, per vault user) and runs
+`cursor-agent login` with `AGENT_CLI_CREDENTIAL_STORE=file` (tokens land in
+`/home/<user>/.cursor/auth.json`) and `NO_OPEN_BROWSER=1` (prints the browser
+URL for the host). Headless alternative: paste a `WorkosCursorSessionToken`
+cookie (`CURSOR_SESSION_TOKEN`) instead.
+
+`asx list cursor -u` reads plan spend from:
+
+```text
+POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage
+```
+
+The gateway can also serve Cursor subscriptions to other harnesses through the
+**experimental** Connect-RPC backend (`src/proxy/adapters/cursor.ts`):
+framed-protobuf `ChatService/StreamUnifiedChatWithTools` with the Jyh-cipher
+checksum. One request per agent turn; tool results ride the next turn's
+history. Response field numbers are community RE and may need adjusting if
+Cursor changes its schema — verify a cursor-backed run before relying on it.
 
 ## Gateway + Harness Launch
 
 `asx start` brings up the Docker vault container, which hosts the ASX gateway
 (`src/gateway/server.ts`) on 127.0.0.1:8080. The gateway serves the dashboard,
 per-account quota (`/api/usage`), virtual models (`/v1/models`), and proxied
-inference for launched harnesses.
+inference for launched harnesses. The vault image caches OS packages and auth
+CLIs; host `dist/` is bind-mounted so JS edits restart the gateway instead of
+rebuilding the image. Image rebuilds only when the Dockerfile, npm lockfile, or
+harness installer recipes change.
 
 `asx [harness]` (claude, codex, agy, grok, pi) ensures the gateway is running,
 injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),
@@ -281,9 +307,8 @@ flowchart LR
 ```
 
 Provider home env vars (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
-`XDG_DATA_HOME`, ...) select where a native CLI reads its config. ASX uses
-them for `--host` login isolation; `asx switch` writes directly to the
-provider's normal home instead.
+`XDG_DATA_HOME`, ...) select where a native CLI reads its config. ASX points the
+vault login shell and local credential readers at the right homes.
 
 ### Dashboard Quota
 
@@ -294,12 +319,13 @@ others fall back to parsing `getUsage()` text. Rows render one bar per window
 with the same encoding as the CLI: used fill in level colors, elapsed-window
 shading, and a dimmed over-pace segment.
 
-The legacy `share` metadata field is retained in account records but currently
-has no effect on launch flows.
+Leftover `share` / non-vault `profileType` fields on old records are ignored at launch.
 
 ## ASX Proxy
 
 ASX Proxy is the wire-conversion layer hosted by the gateway. Launched harnesses send provider-native requests to it; it converts them to COMMON requests, calls the backend upstream, and streams COMMON events back framed for the agent. Stored backend credentials never leave the gateway.
+
+The planned same-schema passthrough path and COMMON part expansion (thinking, images, builtin tools) are in [Proxy Protocol](./docs/PROXY_PROTOCOL.md). Until that lands, every inference request still goes through COMMON.
 
 The proxy shape is:
 
@@ -434,14 +460,13 @@ For credential management:
 
 1. Add a `ProviderAdapter` implementation in `src/providers`.
 2. Register it in `src/providers/index.ts`.
-3. Add an `AGENT_SPEC` entry in `src/cli.ts` when the provider has a native CLI home (used for `--host` login isolation).
-4. Add focused tests for load, login, switch, usage, quotas, or refresh behavior.
+3. Add focused tests for login, usage, quotas, or refresh behavior.
 
 For vault login support (default `asx login` path):
 
-1. Map the container login argv in `vaultLoginCommand()` in `src/cli.ts`.
+1. Map the container login plan in `resolveVaultLoginPlan()` (`src/docker/vault-login.ts`).
 2. Map the container credential path in `getProviderCredPath()` (`src/docker/credentials.ts`).
-3. Add an install recipe in `src/engine/harness-install.ts` (npm package or curl installer) so the auth CLI exists in the vault image.
+3. Add an install recipe in `src/engine/harness-install.ts` (npm package, curl installer, or install script) so the auth CLI exists in the vault image.
 
 For proxy backend support:
 

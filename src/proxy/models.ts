@@ -16,27 +16,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getAsxConfigDir, getGrokVersion } from '../utils/platform.js';
+import { devinApiKeyFromCred, devinServerUrlFromCred, fetchDevinModels as fetchDevinModelsPublic } from '../providers/devin.js';
 import { splitCursorVariant } from './adapters/cursor-proto.js';
 import { dlog } from '../utils/log.js';
+import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting } from './model-id.js';
+
+export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting };
 
 export interface BackendChoice {
   id: string;        // shown to the agent / picker — unique base model, not an effort variant
   model: string;     // real upstream model id
   effort?: string;   // default effort when the request does not send one
-}
-
-/** Reasoning-effort tokens that used to be exploded into picker rows. Longest first. */
-export const KNOWN_EFFORTS = ['extra-high', 'xhigh', 'ultra', 'minimal', 'medium', 'high', 'low', 'none', 'max'] as const;
-
-/** Split a legacy `model-effort` picker id. `glm-4.5-air` is not an effort variant. */
-export function splitEffortSuffix(id: string): { model: string; effort?: string } {
-  const lower = id.toLowerCase();
-  for (const e of KNOWN_EFFORTS) {
-    if (lower.endsWith(`-${e}`)) {
-      return { model: id.slice(0, -(e.length + 1)), effort: e };
-    }
-  }
-  return { model: id };
+  name?: string;     // optional human label from the provider catalog
 }
 
 function isEffortAlias(c: BackendChoice): boolean {
@@ -49,12 +40,19 @@ export function uniquePickerChoices(list: BackendChoice[]): BackendChoice[] {
   const seen = new Set<string>();
   const out: BackendChoice[] = [];
   for (const c of list) {
-    if (seen.has(c.model)) continue;
-    seen.add(c.model);
-    if (isEffortAlias(c)) {
-      out.push({ id: c.model, model: c.model });
+    const raw = c.model || c.id;
+    const base = stripEffortRouting(raw);
+    if (seen.has(base)) continue;
+    seen.add(base);
+    if (isEffortAlias(c) || base !== raw) {
+      out.push({ id: base, model: base, ...(c.name ? { name: c.name } : {}) });
     } else {
-      out.push({ id: c.id, model: c.model, effort: c.effort });
+      out.push({
+        id: c.id,
+        model: c.model,
+        ...(c.effort ? { effort: c.effort } : {}),
+        ...(c.name ? { name: c.name } : {}),
+      });
     }
   }
   return out;
@@ -144,6 +142,16 @@ function defaults(provider: string): BackendChoice[] {
       { id: 'gemini-2.5-flash', model: 'gemini-2.5-flash' },
       { id: 'gemini-2.0-flash', model: 'gemini-2.0-flash' },
       { id: 'gemini-1.5-pro', model: 'gemini-1.5-pro' },
+    ];
+  }
+  if (p === 'devin') {
+    // Devin's account model catalog is fetched from its Connect-RPC endpoint.
+    return [
+      { id: 'adaptive', model: 'adaptive' },
+      { id: 'swe-2-high', model: 'swe-2-high' },
+      { id: 'swe-1.7-lightning', model: 'swe-1.7-lightning' },
+      { id: 'claude-sonnet-5-medium', model: 'claude-sonnet-5-medium' },
+      { id: 'gpt-5-6-sol-medium', model: 'gpt-5-6-sol-medium' },
     ];
   }
   if (p === 'cursor') {
@@ -313,6 +321,8 @@ export type RefreshModelsOpts = {
   credential?: string;
   /** Optional fetch override (tests). */
   fetchImpl?: typeof fetch;
+  /** Optional Devin team-settings reader (tests isolate the host cache). */
+  readTeamSettings?: () => any | null;
 };
 
 /**
@@ -363,6 +373,7 @@ async function fetchRemoteChoices(
   if (p === 'codex') return fetchCodexModels(opts);
   if (p === 'agy' || p === 'gemini') return fetchAgyModels(opts);
   if (p === 'cursor') return fetchCursorModels(opts);
+  if (p === 'devin') return fetchDevinModels(opts);
   return undefined;
 }
 
@@ -398,6 +409,14 @@ function grokAuthHeaders(token: string): Record<string, string> {
   };
 }
 
+function grokDisplayName(m: any, model: string, baseId: string): string | undefined {
+  for (const key of ['display_name', 'displayName', 'name']) {
+    const v = m?.[key];
+    if (typeof v === 'string' && v.trim() && v !== model && v !== baseId) return v.trim();
+  }
+  return undefined;
+}
+
 /** One BackendChoice per Grok model. Do not explode reasoning_efforts[] into picker rows. */
 export function grokModelsToChoices(data: any[]): BackendChoice[] {
   const out: BackendChoice[] = [];
@@ -408,9 +427,14 @@ export function grokModelsToChoices(data: any[]): BackendChoice[] {
       : null;
     if (!model) continue;
     const baseId = typeof m.id === 'string' && m.id ? m.id : model;
-    out.push({ id: baseId, model });
+    const name = grokDisplayName(m, model, baseId);
+    out.push(name ? { id: baseId, model, name } : { id: baseId, model });
   }
   return uniquePickerChoices(out);
+}
+
+function grokIsOidcToken(token: string): boolean {
+  return token.startsWith('ey');
 }
 
 async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
@@ -420,9 +444,14 @@ async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[]
     return undefined;
   }
   const fetchImpl = opts.fetchImpl || fetch;
-  const res = await fetchImpl('https://cli-chat-proxy.grok.com/v1/models', withFetchTimeout({
-    headers: grokAuthHeaders(token),
-  }));
+  const oidc = grokIsOidcToken(token);
+  const url = oidc
+    ? 'https://cli-chat-proxy.grok.com/v1/models'
+    : 'https://api.x.ai/v1/models';
+  const headers = oidc
+    ? grokAuthHeaders(token)
+    : { Authorization: `Bearer ${token}` };
+  const res = await fetchImpl(url, withFetchTimeout({ headers }));
   if (!res.ok) {
     dlog(`[asx-models] grok: /v1/models -> ${res.status}`);
     return undefined;
@@ -433,6 +462,39 @@ async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[]
   const choices = grokModelsToChoices(list);
   return choices.length ? choices : undefined;
 }
+
+// --- Devin CLI ---------------------------------------------------------------
+// POST Connect-RPC /exa.api_server_pb.ApiServerService/GetCliModelConfigs
+// This endpoint returns account-enabled model configs. Devin CLI additionally
+// merges internal team settings; those IDs are not available through a stable
+// public HTTP endpoint, so API configs are authoritative where present.
+
+async function fetchDevinModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
+  const cred = opts.credential;
+  const apiKey = devinApiKeyFromCred(cred);
+  if (!apiKey) {
+    dlog('[asx-models] devin: no credential, skip remote models');
+    return undefined;
+  }
+  try {
+    const models = await fetchDevinModelsPublic(
+      apiKey,
+      devinServerUrlFromCred(cred),
+      opts.fetchImpl || fetch,
+      opts.readTeamSettings ?? (opts.fetchImpl ? () => null : undefined),
+    );
+    const choices = models.map((m) => (
+      m.label && m.label !== m.id
+        ? { id: m.id, model: m.id, name: m.label }
+        : { id: m.id, model: m.id }
+    ));
+    return choices.length ? choices : undefined;
+  } catch (e: any) {
+    dlog(`[asx-models] devin: remote fetch failed: ${e?.message || e}`);
+    return undefined;
+  }
+}
+
 
 // --- Z.AI coding API ---------------------------------------------------------
 // GET https://api.z.ai/api/coding/paas/v4/models  Authorization: Bearer <key>

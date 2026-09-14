@@ -54,7 +54,7 @@ export function buildUsageRows(
         label: q.label || '',
         usedPct: Math.min(100, pace.utilization * 100),
         elapsedPct: pace.evenPacePct ?? null,
-        resetLabel: q.resetsAt ? formatReset(q.resetsAt) : '',
+        resetLabel: q.resetsAt ? formatReset(q.resetsAt, now ?? Date.now()) : '',
         note: pace.note,
       };
     });

@@ -34,7 +34,7 @@ export interface AccountUsageStats {
 }
 
 export interface VirtualModelInfo {
-  id: string;             // e.g. "work--gpt-4o"
+  id: string;             // presented label, e.g. "ed.codex GPT 5.6 Sol"
   accountName: string;
   provider: string;
   realModel: string;

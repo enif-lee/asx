@@ -1,27 +1,47 @@
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildVaultRunArgs,
   planVaultContainerAction,
   publishedPortFromBindings,
   bindsIncludeConfigMount,
-  imageStaleVsHostDist,
+  bindsIncludeDistMount,
+  hashImageInputs,
+  imageInputsStale,
+  shouldRebuildVaultImage,
+  shouldReloadGatewayCode,
+  latestDistJsMtimeMs,
   vaultUserExecEnv,
   vaultHasBinary,
   CONTAINER_CONFIG_MOUNT,
+  CONTAINER_DIST_MOUNT,
   DEFAULT_VAULT_VOLUME,
+  VAULT_DEFAULT_PATH,
 } from './container.js';
 import { getAsxConfigDir } from '../utils/platform.js';
 
 describe('vault container run plan', () => {
+  it('keeps docker build context to package files and dist', () => {
+    const ignore = fs.readFileSync(path.resolve(__dirname, '../../.dockerignore'), 'utf8');
+    expect(ignore).toMatch(/^\*\s*$/m);
+    expect(ignore).toContain('!dist');
+    expect(ignore).toContain('!package.json');
+    expect(ignore).not.toContain('!node_modules');
+  });
+
   it('bind-mounts the host ASX config dir at the Linux path the gateway reads', () => {
     const hostDir = getAsxConfigDir();
     const args = buildVaultRunArgs({ port: 8080, hostConfigDir: hostDir });
     expect(args).toContain('-v');
     expect(args).toContain(`${hostDir}:${CONTAINER_CONFIG_MOUNT}`);
+    expect(args.some((a) => a.includes(`${CONTAINER_DIST_MOUNT}:ro`))).toBe(true);
     expect(args).toContain(`${DEFAULT_VAULT_VOLUME}:/home`);
     expect(args).toContain('127.0.0.1:8080:8080');
     expect(args).toContain('XDG_CONFIG_HOME=/root/.config');
     expect(CONTAINER_CONFIG_MOUNT).toBe('/root/.config/asx');
+    expect(VAULT_DEFAULT_PATH.split(':')).toContain('/usr/local/bin');
   });
 
   it('overrides inherited /root XDG paths when execing as a vault user', () => {
@@ -56,22 +76,58 @@ describe('vault container run plan', () => {
     })).toBe('recreate');
   });
 
-  it('rebuilds the image when host dist is newer than the labeled image', () => {
-    expect(imageStaleVsHostDist({
+  it('rebuilds the image only when Dockerfile/deps/harness hash changes', () => {
+    expect(imageInputsStale({ labeled: true, imageHash: 'abc', currentHash: 'abc' })).toBe(false);
+    expect(imageInputsStale({ labeled: true, imageHash: 'abc', currentHash: 'def' })).toBe(true);
+    expect(imageInputsStale({ labeled: true, currentHash: 'abc' })).toBe(true);
+    expect(imageInputsStale({ labeled: false, imageHash: 'abc', currentHash: 'abc' })).toBe(true);
+  });
+
+  it('keeps a pre-hash vault image and rebuilds only after inputs change', () => {
+    expect(shouldRebuildVaultImage({ labeled: true, currentHash: 'aaa' })).toBe('migrate');
+    expect(shouldRebuildVaultImage({ labeled: true, currentHash: 'aaa', stampHash: 'aaa' })).toBe('skip');
+    expect(shouldRebuildVaultImage({ labeled: true, currentHash: 'bbb', stampHash: 'aaa' })).toBe('rebuild');
+    expect(shouldRebuildVaultImage({ labeled: false, currentHash: 'aaa', stampHash: 'aaa' })).toBe('rebuild');
+  });
+
+  it('hashes image input files stably and changes when content changes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-img-hash-'));
+    const file = path.join(dir, 'Dockerfile');
+    fs.writeFileSync(file, 'FROM node:20\n');
+    const a = hashImageInputs([file]);
+    expect(hashImageInputs([file])).toBe(a);
+    fs.appendFileSync(file, '# change\n');
+    expect(hashImageInputs([file])).not.toBe(a);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('restarts a running container when mounted JS is newer than the last loaded copy', () => {
+    expect(shouldReloadGatewayCode({ running: true, latestCodeMs: 2_000, loadedCodeMs: 1_000 })).toBe(true);
+    expect(shouldReloadGatewayCode({ running: true, latestCodeMs: 1_000, loadedCodeMs: 1_000 })).toBe(false);
+    expect(shouldReloadGatewayCode({ running: false, latestCodeMs: 2_000, loadedCodeMs: 1_000 })).toBe(false);
+    expect(shouldReloadGatewayCode({ running: true, latestCodeMs: 2_000 })).toBe(true);
+    expect(planVaultContainerAction({
+      exists: true,
+      status: 'running',
       labeled: true,
-      imageCreatedMs: 1_000,
-      hostArtifactMtimesMs: [900, 1_100],
-    })).toBe(true);
-    expect(imageStaleVsHostDist({
+      publishedPort: 8080,
+      hasConfigMount: true,
+      hasDistMount: true,
+      requestedPort: 8080,
+      codeStale: true,
+    })).toBe('restart');
+  });
+
+  it('recreates a running container that is missing the dist bind-mount', () => {
+    expect(planVaultContainerAction({
+      exists: true,
+      status: 'running',
       labeled: true,
-      imageCreatedMs: 2_000,
-      hostArtifactMtimesMs: [900, 1_100],
-    })).toBe(false);
-    expect(imageStaleVsHostDist({
-      labeled: false,
-      imageCreatedMs: 2_000,
-      hostArtifactMtimesMs: [100],
-    })).toBe(true);
+      publishedPort: 8080,
+      hasConfigMount: true,
+      hasDistMount: false,
+      requestedPort: 8080,
+    })).toBe('recreate');
   });
 
   it('recreates when the running container is not the current image', () => {
@@ -111,6 +167,25 @@ describe('vault container run plan', () => {
       hostDir,
     )).toBe(true);
     expect(bindsIncludeConfigMount(['asx-vault-home:/home'], hostDir)).toBe(false);
+    const distDir = '/opt/asx/dist';
+    expect(bindsIncludeDistMount([`${distDir}:${CONTAINER_DIST_MOUNT}:ro`], distDir)).toBe(true);
+    expect(bindsIncludeDistMount([`/host_mnt${distDir}:${CONTAINER_DIST_MOUNT}:ro`], distDir)).toBe(true);
+    expect(bindsIncludeDistMount(['asx-vault-home:/home'], distDir)).toBe(false);
+  });
+
+  it('latestDistJsMtimeMs walks nested js files', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-dist-mtime-'));
+    fs.mkdirSync(path.join(dir, 'gateway'), { recursive: true });
+    const older = path.join(dir, 'gateway', 'bin.js');
+    const newer = path.join(dir, 'gateway', 'dashboard-html.js');
+    fs.writeFileSync(older, '1');
+    fs.writeFileSync(newer, '2');
+    const t0 = Date.now() - 60_000;
+    fs.utimesSync(older, t0 / 1000, t0 / 1000);
+    const t1 = Date.now();
+    fs.utimesSync(newer, t1 / 1000, t1 / 1000);
+    expect(latestDistJsMtimeMs(dir)).toBeGreaterThanOrEqual(t1 - 2000);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('vaultHasBinary resolves bins via the container shell', async () => {

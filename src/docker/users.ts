@@ -110,10 +110,10 @@ export async function inspectUserCredentials(username: string): Promise<VaultUse
     ([ -f /home/${username}/.gemini/oauth_creds.json ] || [ -f /home/${username}/.gemini/antigravity-cli/settings.json ]) && echo "1" || echo "0"
 
     echo -n "grok:"
-    [ -f /home/${username}/.grok/credentials.json ] && echo "1" || echo "0"
+    ([ -f /home/${username}/.grok/auth.json ] || [ -f /home/${username}/.grok/credentials.json ]) && echo "1" || echo "0"
 
     echo -n "cursor:"
-    ([ -f /home/${username}/.config/cursor/auth.json ] || [ -f /home/${username}/.cursor/auth.json ]) && echo "1" || echo "0"
+    ([ -f /home/${username}/.config/cursor/auth.json ] || [ -f /home/${username}/.cursor/auth.json ] || [ -f /home/${username}/.cursor/settings.json ]) && echo "1" || echo "0"
   `;
 
   const res = await execInVault(['bash', '-c', checkCmd], { user: username });

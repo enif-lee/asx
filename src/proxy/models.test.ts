@@ -17,6 +17,7 @@ import {
   sortZaiChoices,
   uniquePickerChoices,
   splitEffortSuffix,
+  canonicalizeModelId,
   modelCacheFilePath,
 } from './models.js';
 
@@ -134,6 +135,13 @@ describe('grokModelsToChoices', () => {
     expect(choices[0]).toEqual({ id: 'grok-4.5', model: 'grok-4.5' });
   });
 
+  it('keeps provider display names when present', () => {
+    const choices = grokModelsToChoices([
+      { id: 'grok-4.5', model: 'grok-4.5', display_name: 'Grok 4.5' },
+    ]);
+    expect(choices[0]).toEqual({ id: 'grok-4.5', model: 'grok-4.5', name: 'Grok 4.5' });
+  });
+
   it('uniquePickerChoices collapses effort-suffixed duplicates', () => {
     const collapsed = uniquePickerChoices([
       { id: 'gpt-5.6-sol-high', model: 'gpt-5.6-sol', effort: 'high' },
@@ -144,6 +152,50 @@ describe('grokModelsToChoices', () => {
     expect(collapsed.map((c) => c.id)).toEqual(['gpt-5.6-sol', 'glm-5.2']);
     expect(splitEffortSuffix('gpt-5.6-sol-high')).toEqual({ model: 'gpt-5.6-sol', effort: 'high' });
     expect(splitEffortSuffix('glm-4.5-air')).toEqual({ model: 'glm-4.5-air' });
+  });
+
+  it('uniquePickerChoices folds Devin effort-priority catalog ids onto the base', () => {
+    const collapsed = uniquePickerChoices([
+      { id: 'gpt-5-6-sol-high-priority', model: 'gpt-5-6-sol-high-priority' },
+      { id: 'gpt-5-6-sol-xhigh-priority', model: 'gpt-5-6-sol-xhigh-priority' },
+      { id: 'gpt-5-6-sol', model: 'gpt-5-6-sol' },
+      { id: 'glm-5-2-max-1m', model: 'glm-5-2-max-1m' },
+      { id: 'glm-5-2-1m', model: 'glm-5-2-1m' },
+      { id: 'swe-1-6-fast', model: 'swe-1-6-fast' },
+      { id: 'swe-1-6', model: 'swe-1-6' },
+    ]);
+    expect(collapsed.map((c) => c.id)).toEqual([
+      'gpt-5-6-sol',
+      'glm-5-2-1m',
+      'swe-1-6-fast',
+      'swe-1-6',
+    ]);
+  });
+
+  it('canonicalizes hyphen versions, Devin effort, and priority suffixes', () => {
+    expect(canonicalizeModelId('GLM-5-3')).toBe('glm-5.3');
+    expect(canonicalizeModelId('glm-5.3')).toBe('glm-5.3');
+    expect(canonicalizeModelId('glm-5-3')).toBe('glm-5.3');
+    expect(canonicalizeModelId('glm-5-3-max')).toBe('glm-5.3');
+    expect(canonicalizeModelId('gpt-5.6-sol-high-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-high-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-xhigh-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-none-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-max-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-medium-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5-6-sol-low-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5.6-sol-xhigh')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('gpt-5.6-sol-none-priority')).toBe('gpt-5.6-sol');
+    expect(canonicalizeModelId('claude-opus-4-8-high-fast')).toBe('claude-opus-4.8');
+    expect(canonicalizeModelId('claude-opus-4-8-xhigh-fast')).toBe('claude-opus-4.8');
+    expect(canonicalizeModelId('glm-4.5-air')).toBe('glm-4.5-air');
+    expect(canonicalizeModelId('glm-5.2[1m]')).toBe('glm-5.2-1m');
+    expect(canonicalizeModelId('glm-5-2-1m')).toBe('glm-5.2-1m');
+    expect(canonicalizeModelId('glm-5-2-max-1m')).toBe('glm-5.2-1m');
+    expect(canonicalizeModelId('glm-5-2-none-1m')).toBe('glm-5.2-1m');
+    expect(canonicalizeModelId('swe-1-6-fast')).toBe('swe-1.6-fast');
+    expect(canonicalizeModelId('swe-1-6')).toBe('swe-1.6');
+    expect(canonicalizeModelId('kimi-k2-6')).toBe('kimi-k2.6');
   });
 });
 
@@ -228,6 +280,17 @@ describe('refreshBackendChoices — remote Grok API', () => {
     expect(resolveChoice('grok', 'grok-4.5-low')).toMatchObject({ id: 'grok-4.5', model: 'grok-4.5', effort: 'low' });
   });
 
+  it('loads API-key accounts from api.x.ai/v1/models', async () => {
+    let seen = '';
+    const fetchImpl = (async (url: string) => {
+      seen = String(url);
+      return new Response(JSON.stringify({ data: [{ id: 'grok-3' }] }), { status: 200 });
+    }) as any;
+    const c = await refreshBackendChoices('grok', { credential: 'xai-test-key', fetchImpl });
+    expect(seen).toBe('https://api.x.ai/v1/models');
+    expect(c.map((x) => x.id)).toEqual(['grok-3']);
+  });
+
   it('does not call the API when ASX_GROK_MODELS is set', async () => {
     process.env.ASX_GROK_MODELS = 'pinned-model';
     let calls = 0;
@@ -242,6 +305,36 @@ describe('refreshBackendChoices — remote Grok API', () => {
     const fetchImpl = (async () => { throw new Error('network down'); }) as any;
     const c = await refreshBackendChoices('grok', { credential: 'tok', fetchImpl });
     expect(c.map((x) => x.id)).toEqual(['grok-build']);
+  });
+});
+
+describe('refreshBackendChoices — remote Devin API', () => {
+  it('loads account model configs and caches them', async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      clientModelConfigs: [
+        { label: 'Adaptive', modelOrAlias: { model: 'adaptive' } },
+        { label: 'Legacy', modelOrAlias: { model: 'MODEL_PRIVATE_2' } },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as any;
+    const c = await refreshBackendChoices('devin', {
+      credential: 'windsurf_api_key = "devin-key"',
+      fetchImpl,
+      readTeamSettings: () => null,
+    });
+    expect(c.map((x) => x.id)).toEqual(['adaptive']);
+    expect(c[0]).toMatchObject({ id: 'adaptive', model: 'adaptive', name: 'Adaptive' });
+    expect(backendChoices('devin').map((x) => x.id)).toEqual(['adaptive']);
+  });
+
+  it('falls back to defaults when the API rejects the session', async () => {
+    isolatedCache();
+    const fetchImpl = (async () => new Response('{}', { status: 403 })) as any;
+    const c = await refreshBackendChoices('devin', {
+      credential: 'windsurf_api_key = "devin-key"',
+      fetchImpl,
+      readTeamSettings: () => null,
+    });
+    expect(c[0].id).toBe('adaptive');
   });
 });
 

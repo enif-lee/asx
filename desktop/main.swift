@@ -67,7 +67,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         <html><body style="margin:0;background:#111;color:#c8c8c8;font:13px -apple-system,sans-serif;padding:24px;">
         <h1 style="font-size:15px;color:#f0f0f0;">ASX Gateway offline</h1>
         <p>Nothing is answering <code style="color:#e6e6e6;">http://127.0.0.1:\(port)/dashboard</code>.</p>
-        <p>Start Docker Desktop, then run <code style="color:#e6e6e6;">asx gateway start</code> or <code style="color:#e6e6e6;">asx desktop</code>.</p>
+        <p>Start Docker Desktop, then run <code style="color:#e6e6e6;">asx start</code>.</p>
         </body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)

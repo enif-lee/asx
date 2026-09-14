@@ -10,9 +10,9 @@ import { renderUsageBar, formatReset, elapsedFromEndAndWindow } from '../utils/b
 import { decodeJwtClaims } from '../utils/jwt.js';
 
 // Codex windows report reset_at (unix seconds) or reset_after_seconds (relative).
-function codexReset(w: any): string {
-  if (w?.reset_at) return formatReset(w.reset_at * 1000);
-  if (w?.reset_after_seconds) return formatReset(Date.now() + w.reset_after_seconds * 1000);
+function codexReset(w: any, nowMs = Date.now()): string {
+  if (w?.reset_at) return formatReset(w.reset_at * 1000, nowMs);
+  if (w?.reset_after_seconds) return formatReset(nowMs + w.reset_after_seconds * 1000, nowMs);
   return '';
 }
 
@@ -190,13 +190,13 @@ async function fetchAndFormatCodexUsage(
   const nowMs = Date.now();
   if (primary && typeof primary.used_percent === 'number') {
     const used = primary.used_percent;
-    const r = codexReset(primary);
+    const r = codexReset(primary, nowMs);
     const elapsed = codexWindowElapsed(primary, nowMs);
     output += `\n  ${codexWindowLabel(primary, '5h')}: ${renderUsageBar(used, elapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`;
   }
   if (secondary && typeof secondary.used_percent === 'number') {
     const used = secondary.used_percent;
-    const r = codexReset(secondary);
+    const r = codexReset(secondary, nowMs);
     const elapsed = codexWindowElapsed(secondary, nowMs);
     output += `\n  ${codexWindowLabel(secondary, '7d')}: ${renderUsageBar(used, elapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`;
   }
@@ -213,13 +213,6 @@ export const codexAdapter: ProviderAdapter = {
     await setSecret(P, name, cur);
 
     addAccount({ provider: P, name, label: label || name, email });
-  },
-  async switchTo(name: string) {
-    const s = await getSecret(P, name);
-    if (!s) throw new Error('Account not found');
-    writeCodexAuth(s);
-    const { setActive } = await import('../storage/account-store.js');
-    setActive(P, name);
   },
   async isExpired(accountName?: string) {
     const raw = await getSecret(P, accountName || '');

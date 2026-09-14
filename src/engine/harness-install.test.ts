@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   ensureHarness,
   ensureOAuthHarnesses,
+  normalizeGrokBinaries,
   oauthHarnessIds,
   shouldEnsureHarness,
   resolveHarnessRecipe,
@@ -20,6 +21,8 @@ describe('harness install policy', () => {
     expect(resolveHarnessRecipe('grok')).toMatchObject({ bin: 'grok', installer: 'grok-cli' });
     expect(resolveHarnessRecipe('agy')).toMatchObject({ bin: 'agy', installer: 'agy-cli' });
     expect(resolveHarnessRecipe('pi')).toMatchObject({ bin: 'pi', npmPackage: '@earendil-works/pi-coding-agent' });
+    expect(resolveHarnessRecipe('claude')?.npmPackage).toBe('@anthropic-ai/claude-code');
+    expect(resolveHarnessRecipe('codex')?.npmPackage).toBe('@openai/codex');
   });
 
   it('does not install zai or other API-token backends as harnesses', () => {
@@ -107,6 +110,25 @@ describe('harness install policy', () => {
     expect(calls).toEqual(['which:devin', 'devin-cli', 'which:devin']);
   });
 
+  it('normalizes a grok symlink into a vault-user executable copy', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-grok-install-'));
+    const artifact = path.join(tmp, 'grok-linux-test');
+    const bin = path.join(tmp, 'bin', 'grok');
+    const alias = path.join(tmp, 'bin', 'agent');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(artifact, '#!/bin/sh\necho grok\n', { mode: 0o755 });
+    fs.symlinkSync(artifact, bin);
+    await normalizeGrokBinaries(bin, alias);
+    expect(fs.statSync(bin).isSymbolicLink()).toBe(false);
+    expect(fs.readFileSync(bin, 'utf8')).toContain('echo grok');
+    expect(fs.statSync(alias).isSymbolicLink()).toBe(false);
+    expect(fs.statSync(bin).mode & 0o111).toBeTruthy();
+    expect(fs.statSync(alias).mode & 0o111).toBeTruthy();
+  });
+
   it('installs grok and agy via their official CLI installers when missing', async () => {
     for (const [id, bin, key] of [['grok', 'grok', 'installGrokCli'], ['agy', 'agy', 'installAgyCli']] as const) {
       const calls: string[] = [];
@@ -144,5 +166,20 @@ describe('harness install policy', () => {
     expect(result.skipped).toBe(false);
     expect(result.installed).toBe(true);
     expect(calls).toEqual(['which:pi', 'npm:@earendil-works/pi-coding-agent', 'which:pi']);
+  });
+
+  it('installs cursor-agent from the install script when no dedicated installer IO exists', async () => {
+    const scripts: string[] = [];
+    let installed = false;
+    const io: HarnessIO = {
+      which: async () => (installed ? '/root/.local/bin/cursor-agent' : null),
+      npmInstall: async () => { throw new Error('no npm for cursor'); },
+      runScript: async (s) => { scripts.push(s); installed = true; },
+    };
+    const result = await ensureHarness('cursor', io);
+    expect(result.skipped).toBe(false);
+    expect(result.installed).toBe(true);
+    expect(result.path).toBe('/root/.local/bin/cursor-agent');
+    expect(scripts).toEqual(['curl https://cursor.com/install -fsS | bash']);
   });
 });

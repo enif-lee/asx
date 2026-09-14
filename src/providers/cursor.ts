@@ -199,7 +199,7 @@ export function parseCursorUsageSummary(body: any): CursorUsageSnapshot {
 /** Render a usage-summary snapshot in asx's `used X%` bar style. */
 export function formatCursorUsageSummary(snap: CursorUsageSnapshot, nowMs = Date.now()): string {
   const base = `plan=${snap.planType || 'unknown'}${snap.isUnlimited ? ' (unlimited)' : ''}`;
-  const reset = snap.billingCycleEnd ? formatReset(snap.billingCycleEnd) : '';
+  const reset = snap.billingCycleEnd ? formatReset(snap.billingCycleEnd, nowMs) : '';
   const resetSuffix = reset ? ` - ${reset}` : '';
   const elapsed = elapsedFromRange(nowMs, snap.billingCycleStart, snap.billingCycleEnd);
   const lines: string[] = [base];
@@ -257,12 +257,6 @@ export const cursorAdapter: ProviderAdapter = {
     const t = token.trim();
     if (!t) throw new Error('Cursor access token cannot be empty');
     await storeCursorAccount(accountName, { accessToken: t });
-  },
-
-  async switchTo(name: string) {
-    const s = await getSecret(P, name);
-    if (!s || !cursorTokenFromCred(s)) throw new Error('No account stored for cursor');
-    setActive(P, name);
   },
 
   async getCurrentEmail() {

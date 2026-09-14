@@ -1,46 +1,74 @@
 import { listAccounts, getActive } from '../storage/account-store.js';
-import { backendChoices } from '../proxy/models.js';
+import { getSecret } from '../storage/secure-store.js';
+import { readVaultCredential } from '../docker/credentials.js';
+import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId } from '../proxy/models.js';
+import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
 
-export function getProviderChoices(provider: string): Array<{ id: string; name?: string }> {
-  const norm = provider.toLowerCase();
-  try {
-    const choices = backendChoices(norm);
-    if (choices && choices.length > 0) {
-      return choices.map((c) => ({ id: c.id, name: (c as any).displayName || c.id }));
-    }
-  } catch {}
+const ACRONYMS = new Set(['gpt', 'glm', 'o1', 'o3', 'o4', 'swe', 'tpu', 'api']);
 
-  // Fallback defaults if choices not available
-  switch (norm) {
-    case 'claude':
-    case 'claude-code':
-      return [
-        { id: 'claude-3-7-sonnet', name: 'Claude 3.7 Sonnet' },
-        { id: 'claude-3-5-sonnet', name: 'Claude 3.5 Sonnet' },
-        { id: 'claude-3-5-haiku', name: 'Claude 3.5 Haiku' },
-      ];
-    case 'codex':
-    case 'openai':
-      return [
-        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol' },
-        { id: 'gpt-4o', name: 'GPT-4o' },
-        { id: 'o3-mini', name: 'o3-mini' },
-      ];
-    case 'agy':
-    case 'gemini':
-      return [
-        { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
-        { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
-      ];
-    case 'grok':
-      return [
-        { id: 'grok-2-latest', name: 'Grok 2' },
-        { id: 'grok-beta', name: 'Grok Beta' },
-      ];
-    default:
-      return [{ id: 'default', name: 'Default Model' }];
+function titleToken(tok: string): string {
+  if (/^\d+(\.\d+)*$/.test(tok)) return tok;
+  const lower = tok.toLowerCase();
+  if (ACRONYMS.has(lower)) return tok.toUpperCase();
+  return tok.charAt(0).toUpperCase() + tok.slice(1);
+}
+
+function mergeNumericTokens(tokens: string[]): string[] {
+  const out: string[] = [];
+  for (const t of tokens) {
+    if (/^\d+(\.\d+)*$/.test(t) && out.length && /^\d+(\.\d+)*$/.test(out[out.length - 1])) {
+      out[out.length - 1] = `${out[out.length - 1]}.${t}`;
+    } else {
+      out.push(t);
+    }
   }
+  return out;
+}
+
+/** Short human name: `glm-5.3` → `GLM5.3`, `gpt-5.6-sol` → `GPT 5.6 Sol`. */
+export function humanModelName(modelId: string, displayName?: string): string {
+  const given = displayName?.trim();
+  if (given && given !== modelId && canonicalizeModelId(given) !== canonicalizeModelId(modelId)) {
+    return given.replace(/\s+/g, ' ');
+  }
+  let id = canonicalizeModelId(modelId);
+  let bracket = '';
+  const bm = id.match(/^(.*)\[([^\]]+)\]$/);
+  if (bm) {
+    id = bm[1];
+    bracket = bm[2];
+  }
+  const glm = id.match(/^glm-(\d+(?:\.\d+)?)(?:-(.*))?$/i);
+  if (glm) {
+    const rest = [glm[2] ? mergeNumericTokens(glm[2].split(/[-_]+/).filter(Boolean)).map(titleToken).join(' ') : '', bracket ? bracket.toUpperCase() : '']
+      .filter(Boolean)
+      .join(' ');
+    return `GLM${glm[1]}${rest ? ` ${rest}` : ''}`;
+  }
+  const tokens = mergeNumericTokens(id.split(/[-_]+/).filter(Boolean)).map(titleToken);
+  if (bracket) tokens.push(bracket.toUpperCase());
+  return tokens.join(' ');
+}
+
+export function presentedModelLabel(accountName: string, modelId: string, displayName?: string): string {
+  return `${accountName} ${humanModelName(modelId, displayName)}`;
+}
+
+export function comparePresentedLabel(a: string, b: string): number {
+  return a.localeCompare(b, 'en-US', { numeric: true, sensitivity: 'base' });
+}
+
+export function sortVirtualModelsByLabel(models: VirtualModelInfo[]): VirtualModelInfo[] {
+  return [...models].sort((a, b) => comparePresentedLabel(a.id, b.id) || a.realModel.localeCompare(b.realModel, 'en-US'));
+}
+
+export function getProviderChoices(provider: string): Array<{ id: string; name?: string }> {
+  const choices = backendChoices(provider);
+  return choices.map((c) => ({
+    id: c.id,
+    name: c.name && c.name !== c.id ? c.name : humanModelName(c.model || c.id, c.name),
+  }));
 }
 
 /** Virtual model ids to inject into a harness picker. Union of every stored account; named account first. */
@@ -64,15 +92,21 @@ export function buildVirtualModelsFrom(
   choicesFor: (provider: string) => Array<{ id: string; name?: string }> = getProviderChoices,
 ): VirtualModelInfo[] {
   const models: VirtualModelInfo[] = [];
+  const used = new Set<string>();
   for (const acct of accounts) {
     const choices = choicesFor(acct.provider);
     for (const c of choices) {
+      const realModel = c.id;
+      const pretty = humanModelName(realModel, c.name);
+      let id = presentedModelLabel(acct.name, realModel, pretty);
+      if (used.has(id)) id = `${acct.name} ${pretty} (${realModel})`;
+      used.add(id);
       models.push({
-        id: `${acct.name}--${c.id}`,
+        id,
         accountName: acct.name,
         provider: acct.provider,
-        realModel: c.id,
-        displayName: `[${acct.name}] ${c.name || c.id}`,
+        realModel,
+        displayName: id,
       });
     }
   }
@@ -83,22 +117,63 @@ export function buildVirtualModels(): VirtualModelInfo[] {
   return buildVirtualModelsFrom(listAccounts());
 }
 
+/**
+ * Refresh live backend model lists for every stored account's provider, then
+ * build virtual models. Failures leave cache/defaults in place.
+ */
+export async function refreshAndBuildVirtualModels(
+  accounts: Array<{ name: string; provider: string; vaultUser?: string }> = listAccounts(),
+  opts: {
+    getCredential?: (provider: string, name: string, vaultUser?: string) => Promise<string | null>;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<VirtualModelInfo[]> {
+  const jobs = accounts.map(async (acct) => {
+    const p = canonicalModelProvider(acct.provider);
+    try {
+      const cred = opts.getCredential
+        ? await opts.getCredential(acct.provider, acct.name, acct.vaultUser)
+        : await (acct.vaultUser
+          ? readVaultCredential(acct.vaultUser, acct.provider).catch(() => null)
+          : Promise.resolve(null))
+            .then((vaultCred) => vaultCred || getSecret(acct.provider, acct.name));
+      await refreshBackendChoices(p, {
+        credential: cred || undefined,
+        fetchImpl: opts.fetchImpl,
+      });
+    } catch (e: any) {
+      dlog(`[asx-gateway] model refresh ${p}/${acct.name}: ${e?.message || e}`);
+    }
+  });
+  await Promise.all(jobs);
+  return buildVirtualModelsFrom(accounts);
+}
+
 export interface ParsedModelRoute {
   accountName?: string;
   realModel: string;
 }
 
-export function parseModelRoute(requestedModel: string, headerProfile?: string): ParsedModelRoute {
+export function parseModelRoute(
+  requestedModel: string,
+  headerProfile?: string,
+  catalog: VirtualModelInfo[] = buildVirtualModels(),
+): ParsedModelRoute {
   if (!requestedModel) {
     return { accountName: headerProfile, realModel: 'default' };
   }
 
-  // Claude Code gateway discovery wraps non-claude ids; unwrap before account--model split.
+  // Claude Code gateway discovery wraps non-claude ids; unwrap before routing.
   if (requestedModel.startsWith('claude-asx-')) {
     requestedModel = requestedModel.slice('claude-asx-'.length);
   }
 
-  // Check for composite syntax: account--model
+  const presented = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel);
+  if (presented) {
+    return { accountName: presented.accountName, realModel: presented.realModel };
+  }
+
+  // Legacy composite syntax: account--model
   if (requestedModel.includes('--')) {
     const parts = requestedModel.split('--');
     const accountName = parts[0];
@@ -112,6 +187,19 @@ export function parseModelRoute(requestedModel: string, headerProfile?: string):
     const accountName = parts[0];
     const realModel = parts.slice(1).join(':');
     return { accountName, realModel };
+  }
+
+  // `$profile $name` even when the catalog is empty (tests / stale caches).
+  const space = requestedModel.indexOf(' ');
+  if (space > 0) {
+    const accountName = requestedModel.slice(0, space);
+    const pretty = requestedModel.slice(space + 1);
+    const fromPretty = catalog.find((m) => m.accountName === accountName && humanModelName(m.realModel) === pretty);
+    if (fromPretty) return { accountName: fromPretty.accountName, realModel: fromPretty.realModel };
+    if (headerProfile === accountName || !headerProfile) {
+      // Last resort: keep the profile, leave pretty text as model (resolveChoice will map).
+      return { accountName, realModel: pretty };
+    }
   }
 
   // Fallback to header or default

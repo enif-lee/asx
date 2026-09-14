@@ -5,9 +5,6 @@ export interface ProviderAdapter {
   // (Replaces the previous "add" snapshot behavior.)
   loadCurrent(accountName: string, label?: string): Promise<void>;
 
-  // Make the named account the active one for the provider (mutate OS store / keychain / file)
-  switchTo(accountName: string): Promise<void>;
-
   // Try to extract email from current login (used for auto-naming and metadata)
   getCurrentEmail?(): Promise<string | undefined>;
 

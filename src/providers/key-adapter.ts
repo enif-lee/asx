@@ -134,6 +134,32 @@ function parsePercent(value: any): number | null {
   return n <= 1 && !String(value).trim().endsWith('%') ? n * 100 : n;
 }
 
+export interface ZaiQuotaWindow {
+  remainingPct: number;
+  usedPct: number;
+  resetsAt?: string;
+}
+
+/**
+ * Z.AI monitor `percentage` is remaining quota, not consumed.
+ * Convert at this boundary so CLI bars and gateway windows share one mapping.
+ */
+export function mapZaiRemainingToUsed(tokenLimit: any): ZaiQuotaWindow | null {
+  const remainingPct = parsePercent(tokenLimit?.percentage);
+  if (remainingPct == null) return null;
+  const usedPct = Math.max(0, Math.min(100, 100 - remainingPct));
+  const resetsAt = typeof tokenLimit?.nextResetTime === 'string' && tokenLimit.nextResetTime
+    ? tokenLimit.nextResetTime
+    : undefined;
+  return { remainingPct, usedPct, resetsAt };
+}
+
+export function zaiQuotaFromMonitorPayload(payload: any): ZaiQuotaWindow | null {
+  const limits = payload?.data?.limits || payload?.limits || [];
+  const tokenLimit = Array.isArray(limits) ? limits.find((x: any) => x?.type === 'TOKENS_LIMIT') : null;
+  return mapZaiRemainingToUsed(tokenLimit);
+}
+
 /** Parse an xAI amount which may be a number, a numeric string, or `{ val }`. */
 export function grokNumVal(v: any): number | null {
   if (v == null) return null;
@@ -227,13 +253,13 @@ function shortGrokProduct(name: string): string {
 }
 
 /** Render a billing snapshot in asx's `used X%` bar style (weekly first). */
-export function formatGrokBilling(snap: GrokBillingSnapshot, tierSuffix = '', nowMs = Date.now()): string {
+export function formatGrokBilling(snap: GrokBillingSnapshot, nowMs = Date.now()): string {
   const lines: string[] = [];
   const weeklyElapsed = elapsedFromRange(nowMs, snap.weeklyStart, snap.weeklyEnd);
   if (snap.weeklyPct != null) {
     const used = snap.weeklyPct;
-    const r = snap.weeklyEnd ? formatReset(snap.weeklyEnd) : '';
-    lines.push(`7d: ${renderUsageBar(used, weeklyElapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}${tierSuffix}`);
+    const r = snap.weeklyEnd ? formatReset(snap.weeklyEnd, nowMs) : '';
+    lines.push(`7d: ${renderUsageBar(used, weeklyElapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`);
     for (const p of snap.products) {
       lines.push(`7d/${shortGrokProduct(p.name)}: ${renderUsageBar(p.pct, weeklyElapsed)} used ${p.pct.toFixed(1)}%`);
     }
@@ -243,10 +269,9 @@ export function formatGrokBilling(snap: GrokBillingSnapshot, tierSuffix = '', no
     const limit = snap.monthlyLimitCents;
     const usedPct = Math.min(100, (used / limit) * 100);
     const monthlyElapsed = elapsedFromRange(nowMs, snap.monthlyStart, snap.monthlyEnd);
-    const r = snap.monthlyEnd ? formatReset(snap.monthlyEnd) : '';
+    const r = snap.monthlyEnd ? formatReset(snap.monthlyEnd, nowMs) : '';
     const dollars = `($${(used / 100).toFixed(2)}/$${(limit / 100).toFixed(2)})`;
-    const prefix = lines.length === 0 && tierSuffix ? tierSuffix : '';
-    lines.push(`monthly: ${renderUsageBar(usedPct, monthlyElapsed)} used ${usedPct.toFixed(1)}% ${dollars}${r ? ` - ${r}` : ''}${prefix}`);
+        lines.push(`monthly: ${renderUsageBar(usedPct, monthlyElapsed)} used ${usedPct.toFixed(1)}% ${dollars}${r ? ` - ${r}` : ''}`);
   }
   if (snap.prepaidCents != null && snap.prepaidCents > 0) {
     lines.push(`balance=$${(snap.prepaidCents / 100).toFixed(2)}`);
@@ -341,6 +366,37 @@ async function fetchGrokQuotas(accountName: string): Promise<Array<{
   return out;
 }
 
+async function fetchZaiQuotas(accountName: string): Promise<Array<{
+  label?: string;
+  used: number;
+  limit: number;
+  resetsAt?: string;
+  windowStart?: string;
+}>> {
+  const key = await resolveKeyAdapterSecret('zai', accountName);
+  if (!key) return [];
+  try {
+    const res = await fetch(ZAI_QUOTA_URL, {
+      headers: {
+        Authorization: key,
+        'Accept-Language': 'en-US,en',
+        'Content-Type': 'application/json',
+      },
+    });
+    if (!res.ok) return [];
+    const q = zaiQuotaFromMonitorPayload(await res.json());
+    if (!q) return [];
+    return [{
+      label: '5h',
+      used: q.usedPct,
+      limit: 100,
+      resetsAt: q.resetsAt,
+    }];
+  } catch {
+    return [];
+  }
+}
+
 export function createKeyAdapter(provider: string): ProviderAdapter {
   return {
     name: provider,
@@ -379,19 +435,6 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       addAccount({ provider, name: accountName, label: label || accountName });
       setActive(provider, accountName);
     },
-    async switchTo(accountName: string) {
-      const v = await getSecret(provider, accountName);
-      if (!v) throw new Error(`No key for ${provider}/${accountName}`);
-      if (provider === 'grok') {
-        writeGrokAuth(v);
-        process.env.XAI_API_KEY = grokBearer(v);
-      } else {
-        // For pure key providers we just set in process or print export advice
-        process.env[`${provider.toUpperCase()}_API_KEY`] = v;
-      }
-      console.log(`[as] ${provider} key for ${accountName} is now active in this process.`);
-      setActive(provider, accountName);
-    },
     async getUsage(accountName?: string) {
       let key = await resolveKeyAdapterSecret(provider, accountName);
       if (!key) return 'API key (no live quota data)';
@@ -403,12 +446,6 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       try {
         if (isGrok) {
           const isGrokJwt = key.startsWith('ey');
-          const tokenInfo = parseGrokTokenInfo(key);
-          const shortTeam = typeof tokenInfo?.team_id === 'string' && tokenInfo.team_id
-            ? ` team=${tokenInfo.team_id.slice(0, 8)}`
-            : '';
-          const tierInfo = tokenInfo ? ` tier=${tokenInfo.tier ?? '?'}${shortTeam}` : '';
-
           if (isGrokJwt) {
             // Subscription (OIDC) accounts: cli-chat-proxy billing is the source
             // of truth — monthly allowance at /v1/billing plus the rolling
@@ -417,16 +454,16 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
             const { defBody, credBody, rejectedStatus, unreachable } = await fetchGrokBillingBodies(key);
 
             if (rejectedStatus) {
-              return `Grok session rejected (HTTP ${rejectedStatus})${tierInfo} — run \`grok login\` then \`asx load grok\``;
+              return `Grok session rejected (HTTP ${rejectedStatus}) — run \`grok login\` then \`asx login grok\``;
             }
             if (defBody || credBody) {
               const snap = parseGrokBilling(defBody, credBody);
-              const out = formatGrokBilling(snap, tierInfo);
+              const out = formatGrokBilling(snap);
               if (out) return out;
             }
             // Fall through to a graceful message (network or unexpected shape).
-            if (unreachable) return `Grok usage fetch error: network unreachable${tierInfo}`;
-            return `Grok subscription (no quota data returned)${tierInfo}`;
+            if (unreachable) return `Grok usage fetch error: network unreachable`;
+            return `Grok subscription (no quota data returned)`;
           }
 
           // Pure xAI API keys (xai-…): /v1/api-key carries key metadata only
@@ -484,7 +521,7 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
           } catch {}
 
           if (lines.length === 0) {
-            return `Grok key${tierInfo} (no live quota — set XAI_MANAGEMENT_KEY + XAI_TEAM_ID for prepaid balance)`;
+            return `Grok key (no live quota — set XAI_MANAGEMENT_KEY + XAI_TEAM_ID for prepaid balance)`;
           }
           return lines.join('\n');
         }
@@ -500,13 +537,10 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
           if (!res.ok) return `ZAI usage fetch failed: ${res.status}`;
 
           const payload: any = await res.json();
-          const limits = payload?.data?.limits || payload?.limits || [];
-          const tokenLimit = Array.isArray(limits) ? limits.find((x: any) => x?.type === 'TOKENS_LIMIT') : null;
-          const usedPct = parsePercent(tokenLimit?.percentage);
-          if (usedPct == null) return 'ZAI usage (no token quota returned)';
-
-          const used = Math.max(0, Math.min(100, usedPct));
-          return `5h: ${renderUsageBar(used)} used ${used.toFixed(1)}%`;
+          const q = zaiQuotaFromMonitorPayload(payload);
+          if (!q) return 'ZAI usage (no token quota returned)';
+          const reset = q.resetsAt ? formatReset(q.resetsAt) : '';
+          return `5h: ${renderUsageBar(q.usedPct)} used ${q.usedPct.toFixed(1)}%${reset ? ` - ${reset}` : ''}`;
         }
 
         // generic key provider - minimal info
@@ -516,9 +550,8 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       }
     },
 
-    // Only grok defines getQuotas (window billing); zai etc. have no window
-    // quota, so the gateway falls back to parsing their getUsage text.
     ...(provider === 'grok' ? { getQuotas: fetchGrokQuotas } : {}),
+    ...(provider === 'zai' ? { getQuotas: fetchZaiQuotas } : {}),
 
     async getCurrentEmail() {
       if (provider === 'grok') {
@@ -600,9 +633,8 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       }
       await setSecret(provider, name, newRaw);
 
-      // System profiles use the shared ~/.grok/auth.json as their home (the native grok
-      // binary reads it directly), so a refresh must write back there too. Isolated
-      // profiles own a separate profile home and must not touch the system file.
+      // Leftover system-typed records used ~/.grok/auth.json as the native home.
+      // Vault accounts keep the credential in the secure store only.
       let syncedNative = false;
       try {
         const acc = getAccount(provider, name);

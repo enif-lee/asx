@@ -83,10 +83,35 @@ function grokToken(cred: string): string {
   try { const d = JSON.parse(cred); const e = d[Object.keys(d)[0]]; return e?.key || d.key || cred; } catch { return cred; }
 }
 
+function grokUpstream(cred: string, model: string): { url: string; headers: Record<string, string> } {
+  const token = grokToken(cred);
+  if (token.startsWith('ey')) {
+    const GROK_VERSION = getGrokVersion();
+    return {
+      url: GROK_URL,
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-XAI-Token-Auth': 'xai-grok-cli',
+        'x-grok-client-version': GROK_VERSION,
+        'x-grok-client-identifier': 'grok-shell',
+        'User-Agent': `grok-shell/${GROK_VERSION} (macos; aarch64)`,
+        'x-grok-model-override': model,
+      },
+    };
+  }
+  return {
+    url: 'https://api.x.ai/v1/chat/completions',
+    headers: {
+      'content-type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+  };
+}
+
 export const grokBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
     const choice = resolveChoice('grok', req.model);
-    const GROK_VERSION = getGrokVersion();
     const messages = chatMessagesFromCommon(req.system, req.messages);
     const body: any = { model: choice.model, messages, stream: true };
     const effort = req.reasoningEffort || choice.effort;
@@ -97,17 +122,10 @@ export const grokBackend: BackendAdapter = {
       if (req.toolChoice) body.tool_choice = req.toolChoice;
       if (req.parallelToolCalls != null) body.parallel_tool_calls = req.parallelToolCalls;
     }
+    const upstream = grokUpstream(cred, choice.model);
     return {
-      url: GROK_URL,
-      headers: {
-        'content-type': 'application/json',
-        Authorization: `Bearer ${grokToken(cred)}`,
-        'X-XAI-Token-Auth': 'xai-grok-cli',
-        'x-grok-client-version': GROK_VERSION,
-        'x-grok-client-identifier': 'grok-shell',
-        'User-Agent': `grok-shell/${GROK_VERSION} (macos; aarch64)`,
-        'x-grok-model-override': choice.model,
-      },
+      url: upstream.url,
+      headers: upstream.headers,
       body: JSON.stringify(body),
     };
   },

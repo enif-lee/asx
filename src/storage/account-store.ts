@@ -9,8 +9,7 @@ const AccountSchema = z.object({
   label: z.string().optional(),
   email: z.string().optional(), // extracted from login info
   addedAt: z.string(),
-  // Which state categories this isolated profile shares from the provider's system home
-  // (see shared-state.ts). Absent => share all (default). [] => fully isolated.
+  // Leftover on old records only. Launch ignores it; new logins do not write it.
   share: z.array(z.string()).optional(),
   profileType: z.enum(['system', 'isolated', 'vault']).optional(),
   vaultUser: z.string().optional(),
@@ -85,25 +84,13 @@ export function getAccount(provider: string, name: string): AccountRecord | unde
   return loadStore().accounts.find(a => canonicalProvider(a.provider) === prov && a.name === name);
 }
 
-// Set which state categories a profile shares. `undefined` clears the field
-// (= share all, the default); `[]` means fully isolated; a list shares that subset.
-export function setShare(provider: string, name: string, share: string[] | undefined): void {
-  const prov = canonicalProvider(provider);
-  const store = loadStore();
-  const acc = store.accounts.find(a => canonicalProvider(a.provider) === prov && a.name === name);
-  if (!acc) throw new Error(`Account ${provider}/${name} not found`);
-  if (share === undefined) delete acc.share; else acc.share = share;
-  saveStore(store);
-}
-
-export function setProfileType(provider: string, name: string, profileType: 'system' | 'isolated' | 'vault', vaultUser?: string): void {
+export function setProfileType(provider: string, name: string, profileType: 'vault', vaultUser?: string): void {
   const prov = canonicalProvider(provider);
   const store = loadStore();
   const acc = store.accounts.find(a => canonicalProvider(a.provider) === prov && a.name === name);
   if (!acc) throw new Error(`Account ${provider}/${name} not found`);
   acc.profileType = profileType;
   if (vaultUser) acc.vaultUser = vaultUser;
-  if (profileType === 'system') delete acc.share;
   saveStore(store);
 }
 

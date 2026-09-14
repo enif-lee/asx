@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { VaultStatus, VaultInfo, DockerExecResult } from './types.js';
 import { getAsxConfigDir } from '../utils/platform.js';
@@ -19,9 +20,13 @@ export const DEFAULT_VAULT_VOLUME = 'asx-vault-home';
 
 export const GATEWAY_IMAGE_LABEL = 'asx.gateway';
 export const GATEWAY_IMAGE_LABEL_VALUE = '1';
+/** Content hash of Dockerfile + lockfile + harness installer. Image rebuilds only when this changes. */
+export const IMAGE_INPUTS_LABEL = 'asx.image-inputs';
 
 /** Linux path where the in-container gateway expects ASX config (accounts.json, profiles). */
 export const CONTAINER_CONFIG_MOUNT = '/root/.config/asx';
+/** Host `dist/` overlay so JS edits do not rebuild the harness layer. */
+export const CONTAINER_DIST_MOUNT = '/app/dist';
 
 export function getHostVaultDir(): string {
   return path.join(os.homedir(), '.asx', 'docker-vault');
@@ -78,28 +83,152 @@ function dockerBuildContext(): { dockerfilePath: string; projectRoot: string } {
   };
 }
 
-export function imageStaleVsHostDist(opts: {
-  labeled: boolean;
-  imageCreatedMs?: number;
-  hostArtifactMtimesMs: number[];
-}): boolean {
-  if (!opts.labeled) return true;
-  if (opts.imageCreatedMs == null || Number.isNaN(opts.imageCreatedMs)) return true;
-  return opts.hostArtifactMtimesMs.some((t) => t > opts.imageCreatedMs!);
+export function vaultProjectRoot(): string {
+  return dockerBuildContext().projectRoot;
 }
 
-async function imageCreatedMs(imageName: string): Promise<number | undefined> {
+export function vaultImageInputPaths(projectRoot = vaultProjectRoot()): string[] {
+  return [
+    path.join(projectRoot, 'docker/Dockerfile'),
+    path.join(projectRoot, 'package.json'),
+    path.join(projectRoot, 'package-lock.json'),
+    path.join(projectRoot, 'dist/engine/harness-install.js'),
+    path.join(projectRoot, 'dist/engine/ensure-harnesses.js'),
+  ];
+}
+
+export function hashImageInputs(paths: string[]): string {
+  const h = createHash('sha256');
+  for (const p of [...paths].sort()) {
+    h.update(p);
+    h.update('\0');
+    try { h.update(fs.readFileSync(p)); } catch { h.update('missing'); }
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+export function imageInputsStale(opts: { labeled: boolean; imageHash?: string; currentHash: string }): boolean {
+  if (!opts.labeled) return true;
+  if (!opts.imageHash) return true;
+  return opts.imageHash !== opts.currentHash;
+}
+
+export function vaultImageStampPath(): string {
+  return path.join(getAsxConfigDir(), 'vault-image-inputs');
+}
+
+/** skip = image is current; migrate = first run on a pre-hash image, keep it; rebuild = docker build. */
+export function shouldRebuildVaultImage(opts: {
+  labeled: boolean;
+  currentHash: string;
+  stampHash?: string;
+}): 'rebuild' | 'skip' | 'migrate' {
+  if (!opts.labeled) return 'rebuild';
+  if (opts.stampHash === opts.currentHash) return 'skip';
+  if (!opts.stampHash) return 'migrate';
+  return 'rebuild';
+}
+
+function readImageStamp(): string | undefined {
   try {
-    const { stdout } = await execFileAsync(
-      'docker',
-      ['image', 'inspect', '--format', '{{.Created}}', imageName],
-      { timeout: 4000 },
-    );
-    const ms = Date.parse(stdout.trim());
-    return Number.isNaN(ms) ? undefined : ms;
+    const v = fs.readFileSync(vaultImageStampPath(), 'utf8').trim();
+    return v || undefined;
   } catch {
     return undefined;
   }
+}
+
+function writeImageStamp(hash: string): void {
+  const file = vaultImageStampPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${hash}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+export function latestDistJsMtimeMs(distDir: string): number {
+  let max = 0;
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const p = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (ent.name.endsWith('.js')) {
+        try {
+          const t = fs.statSync(p).mtimeMs;
+          if (t > max) max = t;
+        } catch {}
+      }
+    }
+  };
+  walk(distDir);
+  return max;
+}
+
+export function vaultCodeStampPath(): string {
+  return path.join(getAsxConfigDir(), 'vault-code-mtime');
+}
+
+/** Host-to-host compare. Do not use container StartedAt — Docker Desktop's VM clock skews vs dist mtimes. */
+export function shouldReloadGatewayCode(opts: {
+  running: boolean;
+  latestCodeMs: number;
+  loadedCodeMs?: number;
+}): boolean {
+  if (!opts.running) return false;
+  if (opts.loadedCodeMs == null || Number.isNaN(opts.loadedCodeMs)) return true;
+  return opts.latestCodeMs > opts.loadedCodeMs + 1;
+}
+
+function readLoadedCodeMs(): number | undefined {
+  try {
+    const n = Number(fs.readFileSync(vaultCodeStampPath(), 'utf8').trim());
+    return Number.isFinite(n) ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeLoadedCodeMs(ms: number): void {
+  const file = vaultCodeStampPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${ms}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+async function imageLabel(imageName: string, key: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      'docker',
+      ['image', 'inspect', '--format', `{{index .Config.Labels "${key}"}}`, imageName],
+      { timeout: 4000 },
+    );
+    const v = stdout.trim();
+    return v && v !== '<no value>' ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function runDockerBuild(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('docker', args, {
+      stdio: 'inherit',
+      env: { ...process.env, DOCKER_BUILDKIT: '1' },
+    });
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error('docker build timed out'));
+    }, 600_000);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`docker build exited ${code ?? 'null'}`));
+    });
+  });
 }
 
 async function dockerImageId(imageName: string): Promise<string | undefined> {
@@ -120,7 +249,8 @@ export async function ensureVaultImage(imageName = DEFAULT_VAULT_IMAGE): Promise
   const { dockerfilePath, projectRoot } = dockerBuildContext();
   const artifacts = [
     path.join(projectRoot, 'dist/gateway/bin.js'),
-    path.join(projectRoot, 'dist/docker/credentials.js'),
+    path.join(projectRoot, 'dist/engine/ensure-harnesses.js'),
+    path.join(projectRoot, 'dist/engine/harness-install.js'),
     dockerfilePath,
   ];
   const missing = artifacts.find((p) => !fs.existsSync(p));
@@ -129,15 +259,25 @@ export async function ensureVaultImage(imageName = DEFAULT_VAULT_IMAGE): Promise
   }
 
   const labeled = await imageHasGatewayLabel(imageName);
-  const created = await imageCreatedMs(imageName);
-  const mtimes = artifacts.map((p) => fs.statSync(p).mtimeMs);
-  if (!imageStaleVsHostDist({ labeled, imageCreatedMs: created, hostArtifactMtimesMs: mtimes })) {
+  const currentHash = hashImageInputs(vaultImageInputPaths(projectRoot));
+  const imageHash = await imageLabel(imageName, IMAGE_INPUTS_LABEL);
+  const stampHash = imageHash || readImageStamp();
+  const action = shouldRebuildVaultImage({ labeled, currentHash, stampHash });
+  if (action === 'skip' || action === 'migrate') {
+    if (action === 'migrate') writeImageStamp(currentHash);
     return;
   }
 
-  await execFileAsync('docker', ['build', '-t', imageName, '-f', dockerfilePath, projectRoot], {
-    timeout: 600_000,
-  });
+  console.log('Rebuilding vault image (Dockerfile, npm deps, or harness recipes changed)...');
+  await runDockerBuild([
+    'build',
+    '-t', imageName,
+    '--label', `${GATEWAY_IMAGE_LABEL}=${GATEWAY_IMAGE_LABEL_VALUE}`,
+    '--label', `${IMAGE_INPUTS_LABEL}=${currentHash}`,
+    '-f', dockerfilePath,
+    projectRoot,
+  ]);
+  writeImageStamp(currentHash);
 }
 
 async function removeContainer(containerName: string): Promise<void> {
@@ -146,7 +286,7 @@ async function removeContainer(containerName: string): Promise<void> {
   } catch {}
 }
 
-export type VaultPlan = 'reuse' | 'start' | 'recreate';
+export type VaultPlan = 'reuse' | 'start' | 'recreate' | 'restart';
 
 export function planVaultContainerAction(state: {
   exists: boolean;
@@ -154,14 +294,17 @@ export function planVaultContainerAction(state: {
   labeled: boolean;
   publishedPort?: number;
   hasConfigMount: boolean;
+  hasDistMount?: boolean;
   requestedPort: number;
   imageMatches?: boolean;
+  codeStale?: boolean;
 }): VaultPlan {
   if (!state.exists || !state.labeled) return 'recreate';
   if (state.imageMatches === false) return 'recreate';
   if (state.publishedPort !== state.requestedPort) return 'recreate';
   if (!state.hasConfigMount) return 'recreate';
-  if (state.status === 'running') return 'reuse';
+  if (state.hasDistMount === false) return 'recreate';
+  if (state.status === 'running') return state.codeStale ? 'restart' : 'reuse';
   if (state.status === 'stopped') return 'start';
   return 'recreate';
 }
@@ -190,12 +333,22 @@ export function bindsIncludeConfigMount(binds: string[] | null | undefined, host
   return binds.some((b) => b.includes(`:${CONTAINER_CONFIG_MOUNT}`));
 }
 
+export function bindsIncludeDistMount(binds: string[] | null | undefined, hostDistDir?: string): boolean {
+  if (!binds) return false;
+  if (hostDistDir) {
+    const prefix = `${hostDistDir}:${CONTAINER_DIST_MOUNT}`;
+    if (binds.some((b) => b === prefix || b.startsWith(`${prefix}:`))) return true;
+  }
+  return binds.some((b) => b.includes(`:${CONTAINER_DIST_MOUNT}`));
+}
+
 export interface VaultRunOptions {
   port?: number;
   containerName?: string;
   imageName?: string;
   volumeName?: string;
   hostConfigDir?: string;
+  hostDistDir?: string;
 }
 
 /** docker run argv for the vault gateway container (no `docker` binary prefix). */
@@ -205,6 +358,7 @@ export function buildVaultRunArgs(opts: VaultRunOptions = {}): string[] {
   const imageName = opts.imageName ?? DEFAULT_VAULT_IMAGE;
   const volumeName = opts.volumeName ?? DEFAULT_VAULT_VOLUME;
   const hostConfigDir = opts.hostConfigDir ?? getAsxConfigDir();
+  const hostDistDir = opts.hostDistDir ?? path.join(vaultProjectRoot(), 'dist');
   fs.mkdirSync(hostConfigDir, { recursive: true });
   return [
     'run', '-d',
@@ -217,6 +371,7 @@ export function buildVaultRunArgs(opts: VaultRunOptions = {}): string[] {
     '-p', `127.0.0.1:${port}:${port}`,
     '-v', `${volumeName}:/home`,
     '-v', `${hostConfigDir}:${CONTAINER_CONFIG_MOUNT}`,
+    '-v', `${hostDistDir}:${CONTAINER_DIST_MOUNT}:ro`,
     imageName,
   ];
 }
@@ -260,25 +415,42 @@ export async function ensureVaultRunning(
 
   const requestedPort = Number(process.env.ASX_GATEWAY_PORT) || 8080;
   const hostConfigDir = getAsxConfigDir();
+  const hostDistDir = path.join(vaultProjectRoot(), 'dist');
   const info = await inspectContainer(containerName);
   const latestImage = await dockerImageId(imageName);
   const containerImage = typeof info?.Image === 'string' ? info.Image : undefined;
+  const status = info ? statusFromInspect(info) : undefined;
+  const latestCodeMs = latestDistJsMtimeMs(hostDistDir);
   const plan = planVaultContainerAction({
     exists: !!info,
-    status: info ? statusFromInspect(info) : undefined,
+    status,
     labeled: info?.Config?.Labels?.[GATEWAY_IMAGE_LABEL] === GATEWAY_IMAGE_LABEL_VALUE,
     publishedPort: publishedPortFromBindings(info?.HostConfig?.PortBindings),
     hasConfigMount: bindsIncludeConfigMount(info?.HostConfig?.Binds, hostConfigDir),
+    hasDistMount: bindsIncludeDistMount(info?.HostConfig?.Binds, hostDistDir),
     requestedPort,
     imageMatches: !latestImage || !containerImage || latestImage === containerImage,
+    codeStale: shouldReloadGatewayCode({
+      running: status === 'running',
+      latestCodeMs,
+      loadedCodeMs: readLoadedCodeMs(),
+    }),
   });
 
   if (plan === 'reuse') return;
+
+  if (plan === 'restart') {
+    console.log('Reloading gateway (JS changed, vault image reused)...');
+    await execFileAsync('docker', ['restart', '-t', '2', containerName], { timeout: 15_000 });
+    writeLoadedCodeMs(latestCodeMs);
+    return;
+  }
 
   await killHostGatewayListeners(requestedPort);
 
   if (plan === 'start') {
     await execFileAsync('docker', ['start', containerName], { timeout: 10_000 });
+    writeLoadedCodeMs(latestCodeMs);
     return;
   }
 
@@ -294,7 +466,9 @@ export async function ensureVaultRunning(
     imageName,
     volumeName,
     hostConfigDir,
+    hostDistDir,
   }), { timeout: 15_000 });
+  writeLoadedCodeMs(latestCodeMs);
 }
 
 export async function stopVault(containerName = DEFAULT_VAULT_CONTAINER): Promise<void> {
@@ -303,6 +477,8 @@ export async function stopVault(containerName = DEFAULT_VAULT_CONTAINER): Promis
     await execFileAsync('docker', ['stop', '-t', '2', containerName], { timeout: 10_000 });
   }
 }
+
+export const VAULT_DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 export interface ExecVaultOptions {
   user?: string;
@@ -361,8 +537,11 @@ export async function execInVault(
     const { stdout, stderr } = await execFileAsync('docker', args, { timeout: 60_000 });
     return { code: 0, stdout, stderr };
   } catch (err: any) {
+    const code = typeof err.code === 'number' ? err.code
+      : typeof err.status === 'number' ? err.status
+      : 1;
     return {
-      code: err.code ?? 1,
+      code,
       stdout: err.stdout ?? '',
       stderr: err.stderr ?? err.message ?? '',
     };

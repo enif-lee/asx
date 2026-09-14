@@ -329,7 +329,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
     }
     const current = readCurrentCredentials();
     if (!current) {
-      throw new Error('No active Claude Code credentials found. Login with `claude` (or `claude auth login`) first, then run `asx load claude <name>`.');
+      throw new Error('No active Claude Code credentials found. Run `asx login claude <name>` to log in through the vault.');
     }
     const identity = readCurrentIdentitySnapshot();
     const email = (await verifyCredentialOwner(current, identity)) ?? (await extractClaudeEmail(current));
@@ -341,10 +341,10 @@ export const claudeCodeAdapter: ProviderAdapter = {
       throw new Error(`Claude scoped login mismatch: profile home says ${scopedEmail}, but credential token belongs to ${email}. Refusing to save stale credentials.`);
     }
     if (identity && credentialDriftedSince(current, identity.credential)) {
-      throw new Error('Claude credential rotated while it was being verified. Re-run `asx load claude` before another login or refresh completes.');
+      throw new Error('Claude credential rotated while it was being verified. Re-run `asx login claude` before another login or refresh completes.');
     }
     if (identity && identityDriftedSince(identity)) {
-      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx load claude` with no other login in flight.');
+      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx login claude` with no other login in flight.');
     }
 
     await setSecret(PROVIDER, accountName, current);
@@ -355,15 +355,6 @@ export const claudeCodeAdapter: ProviderAdapter = {
       label: label || accountName,
       email,
     });
-  },
-
-  async switchTo(accountName: string) {
-    const stored = await getSecret(PROVIDER, accountName);
-    if (!stored) throw new Error(`No credentials stored for ${PROVIDER}/${accountName}. Use 'asx load' first.`);
-    if (!isClaudeCodeLongLivedToken(stored)) writeActiveCredentials(stored);
-    // update lightweight active marker
-    const { setActive } = await import('../storage/account-store.js');
-    setActive(PROVIDER, accountName);
   },
 
   async getCurrentCredential() {
@@ -521,13 +512,13 @@ export const claudeCodeAdapter: ProviderAdapter = {
       const s = usage.seven_day || usage.sevenDay;
       if (f && typeof f.utilization === 'number') {
         const used5 = Math.max(0, Math.min(100, f.utilization));
-        const r = f.resets_at ? formatReset(f.resets_at) : '';
+        const r = f.resets_at ? formatReset(f.resets_at, nowMs) : '';
         const elapsed = elapsedFromEndAndWindow(nowMs, f.resets_at, 5 * 3600);
         extra += `\n  5h: ${renderUsageBar(used5, elapsed)} used ${used5.toFixed(1)}%${r ? ` - ${r}` : ''}`;
       }
       if (s && typeof s.utilization === 'number') {
         const used7 = Math.max(0, Math.min(100, s.utilization));
-        const r = s.resets_at ? formatReset(s.resets_at) : '';
+        const r = s.resets_at ? formatReset(s.resets_at, nowMs) : '';
         const elapsed = elapsedFromEndAndWindow(nowMs, s.resets_at, 7 * 86400);
         extra += `\n  7d: ${renderUsageBar(used7, elapsed)} used ${used7.toFixed(1)}%${r ? ` - ${r}` : ''}`;
       }
