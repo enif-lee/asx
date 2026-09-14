@@ -10,9 +10,10 @@ import {
 } from '../proxy/server.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
-import type { StreamCtx } from '../proxy/types.js';
+import type { CommonUsage, StreamCtx } from '../proxy/types.js';
+import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
-import { defaultStatsManager } from './stats.js';
+import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
 import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, visibleVirtualModels } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
@@ -40,6 +41,8 @@ export interface GatewayServerOptions {
   host?: string;
   defaultProfile?: string;
   getCredential?: (accountName: string) => Promise<GatewayCredential | null>;
+  /** Stats backend override (tests). Defaults to the shared sqlite manager. */
+  stats?: GatewayStatsManager;
 }
 
 export interface GatewayHandle {
@@ -104,6 +107,7 @@ async function resolveTarget(
 export async function startGatewayServer(opts: GatewayServerOptions = {}): Promise<GatewayHandle> {
   const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
+  const stats = opts.stats ?? defaultStatsManager;
 
   const server = http.createServer(async (req, res) => {
     const reqId = randomUUID().slice(0, 8);
@@ -142,9 +146,39 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // 4. Desktop / Dashboard REST API: Stats
     if (req.method === 'GET' && urlPath === '/api/stats') {
-      const stats = defaultStatsManager.getAll();
+      const rows = stats.getAll();
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(stats));
+      res.end(JSON.stringify(rows));
+      return;
+    }
+
+    // Per-request token history for the future stats page. Read-only rollups
+    // over the sqlite request log: totals, per-account/model splits, daily
+    // series (?days=, ?account=, ?provider=, ?model=).
+    if (req.method === 'GET' && urlPath === '/api/stats/summary') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const filter = {
+        ...(q.get('account') ? { account: q.get('account') as string } : {}),
+        ...(q.get('provider') ? { provider: q.get('provider') as string } : {}),
+        ...(q.get('model') ? { model: q.get('model') as string } : {}),
+      };
+      const summary = stats.getSummary(Number(q.get('days')) || 7, filter);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(summary));
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/stats/requests') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const filter = {
+        ...(q.get('account') ? { account: q.get('account') as string } : {}),
+        ...(q.get('provider') ? { provider: q.get('provider') as string } : {}),
+        ...(q.get('model') ? { model: q.get('model') as string } : {}),
+        ...(q.get('status') ? { status: q.get('status') as string } : {}),
+      };
+      const rows = stats.getRecent(Number(q.get('limit')) || 50, filter);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rows));
       return;
     }
 
@@ -179,10 +213,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         } catch {
           quotas = [];
         }
-        if (quotas.length) defaultStatsManager.setQuotas(a.accountName, a.provider, quotas);
-        else defaultStatsManager.clearQuotas(a.accountName); // no credential → don't serve stale windows
+        if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
+        else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
       }));
-      const rows = buildUsageRows(accounts, defaultStatsManager.getAll());
+      const rows = buildUsageRows(accounts, stats.getAll());
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(rows));
       return;
@@ -391,6 +425,20 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       // COMMON transcode runs only when the families differ.
       const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(sourceProvider);
       const targetFamily = wireFamilyForProvider(targetProvider);
+      const reqStartedAt = Date.now();
+      const finishRequest = (
+        usage: CommonUsage,
+        status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error',
+        extra?: { httpStatus?: number; stream?: boolean; error?: string },
+      ) => {
+        stats.recordRequest({
+          account: targetAccount, provider: targetProvider, model: route.realModel,
+          source: sourceProvider, stream: extra?.stream, status,
+          httpStatus: extra?.httpStatus, durationMs: Date.now() - reqStartedAt,
+          input: usage.input, output: usage.output, cached: usage.cached, reasoning: usage.reasoning,
+          error: extra?.error,
+        });
+      };
       if (sameWireFamily(sourceFamily, targetFamily)) {
         const up = rewritePassthrough(targetProvider, {
           path: urlPath, body, cred: cred.token, model: route.realModel,
@@ -399,9 +447,15 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         if (up) {
           dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
           const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
-          defaultStatsManager.recordUsage(targetAccount, targetProvider);
           dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
-          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+          let usage = newUsageAcc();
+          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
+            family: targetFamily ?? undefined,
+            onUsage: (u) => { usage = mergeUsage(usage, u); },
+          });
+          finishRequest(usage, clientClosed ? 'client_cancelled' : upstreamRes.ok ? 'ok' : 'upstream_error', {
+            httpStatus: upstreamRes.status, stream: body?.stream !== false,
+          });
           return;
         }
         dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
@@ -428,7 +482,6 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
       const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
-      defaultStatsManager.recordUsage(targetAccount, targetProvider);
 
       const ctx: StreamCtx = {
         id: 'chatcmpl-asx-' + reqId,
@@ -440,6 +493,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       if (!upstreamRes.ok || errText != null) {
         const detail = (errText ?? '').slice(0, 300);
+        finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
         const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
         if (common.stream) {
           res.writeHead(200, agent.streamHeaders());
@@ -456,10 +510,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       if (common.stream) {
         res.writeHead(200, agent.streamHeaders());
         let sawDone = false;
+        let usage = newUsageAcc();
         const tools = toolAccumulator();
         const flush = () => { for (const t of tools.list()) res.write(agent.formatStreamChunk(t, ctx)); tools.clear(); };
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
             if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
             res.write(agent.formatStreamChunk(ev, ctx));
@@ -480,13 +536,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
           try { res.end(); } catch {}
+          finishRequest(usage, clientClosed ? 'client_cancelled' : sawDone ? 'ok' : 'error', {
+            httpStatus: upstreamRes.status, stream: true,
+          });
         }
       } else {
         let text = '';
         let finishReason: string | undefined;
+        let usage = newUsageAcc();
         const tools = toolAccumulator();
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'text') text += ev.text;
             else if (ev.type === 'tool_call_delta') tools.push(ev);
             else if (ev.type === 'done') finishReason = ev.finishReason;
@@ -495,6 +556,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
+          finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
+            httpStatus: upstreamRes.status, stream: false,
+          });
         }
         const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
         res.writeHead(200, { 'Content-Type': 'application/json' });

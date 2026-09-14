@@ -1,101 +1,95 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
+// Gateway stats facade over the SQLite request log.
+//
+// Public API is unchanged (recordUsage / getAll / setQuotas / clearQuotas /
+// reset) so callers keep working; per-request rows (with input/output/cached/
+// reasoning tokens) accumulate in `requests` for the future stats page.
 import type { AccountUsageStats, QuotaWindow } from './types.js';
+import {
+  defaultRequestLog,
+  setDefaultRequestLog,
+  RequestLog,
+  type DailyTotals,
+  type GroupedTotals,
+  type RequestRecord,
+  type RequestRow,
+  type StatsFilter,
+  type TokenTotals,
+} from './request-log.js';
+
+export type { DailyTotals, GroupedTotals, RequestRecord, RequestRow, StatsFilter, TokenTotals };
+export { RequestLog, setDefaultRequestLog };
 
 export class GatewayStatsManager {
-  private statsFile: string;
-  private stats: Map<string, AccountUsageStats> = new Map();
+  private log: RequestLog;
 
+  /** filePath is the sqlite DB path (default: <asx config>/stats.sqlite). */
   constructor(filePath?: string) {
-    this.statsFile = filePath || path.join(os.homedir(), '.asx', 'gateway-stats.json');
-    this.load();
+    this.log = filePath ? new RequestLog(filePath) : defaultRequestLog();
   }
 
-  private load(): void {
-    if (fs.existsSync(this.statsFile)) {
-      try {
-        const raw = fs.readFileSync(this.statsFile, 'utf8');
-        const data: AccountUsageStats[] = JSON.parse(raw);
-        for (const item of data) {
-          // Migrate legacy single-quota files.
-          const legacy = (item as AccountUsageStats & { quota?: QuotaWindow }).quota;
-          if (legacy && !item.quotas) {
-            item.quotas = [legacy];
-            delete (item as AccountUsageStats & { quota?: QuotaWindow }).quota;
-          }
-          this.stats.set(item.accountName, item);
-        }
-      } catch {}
-    }
-  }
-
-  save(): void {
-    try {
-      const dir = path.dirname(this.statsFile);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const data = Array.from(this.stats.values());
-      fs.writeFileSync(this.statsFile, JSON.stringify(data, null, 2), 'utf8');
-    } catch {}
+  /** Full per-request record (tokens, model, agent, status, duration). */
+  recordRequest(r: RequestRecord): void {
+    this.log.recordRequest(r);
   }
 
   recordUsage(accountName: string, provider: string, promptTokens = 0, completionTokens = 0): void {
-    const current = this.stats.get(accountName) || {
-      accountName,
-      provider,
-      requestCount: 0,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      lastUsedAt: new Date().toISOString(),
-    };
-
-    current.requestCount += 1;
-    current.promptTokens += promptTokens;
-    current.completionTokens += completionTokens;
-    current.totalTokens += promptTokens + completionTokens;
-    current.lastUsedAt = new Date().toISOString();
-
-    this.stats.set(accountName, current);
-    this.save();
+    this.log.recordRequest({
+      account: accountName, provider, input: promptTokens, output: completionTokens,
+    });
   }
 
   getAll(): AccountUsageStats[] {
-    return Array.from(this.stats.values());
+    return this.log.getCounters();
   }
 
   getForAccount(accountName: string): AccountUsageStats | undefined {
-    return this.stats.get(accountName);
+    return this.log.getCounters().find((s) => s.accountName === accountName);
   }
 
   /** Attach real quota windows. Token counters from recordUsage are not a limit. */
   setQuotas(accountName: string, provider: string, quotas: QuotaWindow[]): void {
-    const current = this.stats.get(accountName) || {
-      accountName,
-      provider,
-      requestCount: 0,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      lastUsedAt: new Date().toISOString(),
-    };
-    current.quotas = quotas;
-    this.stats.set(accountName, current);
-    this.save();
+    this.log.setQuotas(accountName, provider, quotas);
+  }
+
+  getQuotas(accountName: string): QuotaWindow[] | undefined {
+    return this.log.getQuotas(accountName);
   }
 
   reset(): void {
-    this.stats.clear();
-    this.save();
+    this.log.reset();
   }
 
   /** Drop quota windows (e.g. the account no longer has a readable credential) while keeping counters. */
   clearQuotas(accountName: string): void {
-    const current = this.stats.get(accountName);
-    if (!current || !current.quotas?.length) return;
-    current.quotas = [];
-    this.stats.set(accountName, current);
-    this.save();
+    this.log.clearQuotas(accountName);
+  }
+
+  getTotals(sinceMs?: number, f?: StatsFilter): TokenTotals {
+    return this.log.getTotals(sinceMs, f);
+  }
+
+  getByAccount(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getByAccount(sinceMs, f);
+  }
+
+  getByModel(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getByModel(sinceMs, f);
+  }
+
+  getByProvider(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getByProvider(sinceMs, f);
+  }
+
+  getDailySeries(days?: number, f?: StatsFilter): DailyTotals[] {
+    return this.log.getDailySeries(days, f);
+  }
+
+  getRecent(limit?: number, f?: StatsFilter): RequestRow[] {
+    return this.log.getRecent(limit, f);
+  }
+
+  getSummary(days?: number, f?: StatsFilter) {
+    return this.log.getSummary(days, f);
   }
 }
 

@@ -113,11 +113,39 @@ other  -> .<provider>/credentials.json
 
 There is no host credential mirror, no `vault.json`, no migration layer, and no `/tmp` credential copy in the current storage model.
 
+### Request Stats (sqlite)
+
+Per-request inference stats live in `<asx config>/stats.sqlite` (`node:sqlite`,
+WAL mode), which is bind-mounted into the vault container — history survives
+gateway restarts, container restarts, and image recreates.
+
+- `requests`: one row per inference call — account, provider, real model,
+  agent, stream flag, status (`ok`/`upstream_error`/`client_cancelled`/`error`),
+  HTTP status, `input_tokens`, `output_tokens`, `cached_tokens` (cache-read
+  input), `reasoning_tokens`, duration, error snippet.
+- `counters`: all-time per-account rollups (powers `requestCount` in usage views).
+- `quotas`: latest provider quota windows per account.
+- Legacy `~/.asx/gateway-stats.json` is imported once on first open, then
+  renamed to `gateway-stats.json.migrated`.
+
+Token counts come from the upstream wire itself: backend SSE parsers emit
+`usage` COMMON events (OpenAI `usage`, Responses `response.completed`,
+Anthropic `message_start`/`message_delta`, Gemini `usageMetadata`), and the
+same-family passthrough pipe sniffs the same shapes without touching bytes.
+Cursor's binary RPC and Devin expose no token counts, so those rows record
+the request with zero tokens. `GET /api/stats/summary` and
+`GET /api/stats/requests` serve rollups for the future stats page.
+
 ### Vault Profiles
 
 Current logins create a **vault profile**: an isolated Linux user inside the Docker credential vault that owns the credential. There is no host secure-store mirror. Launch does not symlink provider-home categories (sessions/skills/agents/hooks/settings) and does not keep a persistent host-side harness home.
 
 Old account records may still carry leftover `profileType` or `share` fields; those values are ignored at launch. Re-run `asx login` to rewrite the account as vault. Accounts without a vault user (legacy system profiles) have no credential source — usage and refresh report "no stored credential".
+
+A fresh vault image wipes `/etc/passwd` while `/home/*` persists in the
+volume, so after a container recreate `ensureVaultRunning` calls
+`reprovisionVaultUsers()` to recreate every known vault Linux user (with
+home-dir ownership repair) before the gateway serves traffic.
 
 Provider-native state is what the original tool reads when it runs normally without ASX.
 

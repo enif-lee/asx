@@ -1,4 +1,5 @@
 import type { BackendAdapter, CommonRequest, CommonEvent } from '../types.js';
+import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from './util.js';
 
@@ -65,6 +66,8 @@ export const zaiBackend: BackendAdapter = {
       const payload = line.slice(5).trim();
       if (!payload || payload === '[DONE]') continue;
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
+      const u = chatUsage(j.usage);
+      if (u) out.push({ type: 'usage', usage: u });
       const ch = j.choices?.[0];
       const reasoning = ch?.delta?.reasoning_content ?? ch?.message?.reasoning_content;
       if (typeof reasoning === 'string' && reasoning) out.push({ type: 'thinking_delta', text: reasoning });

@@ -494,6 +494,15 @@ export async function ensureVaultRunning(
     hostDistDir,
   }), { timeout: 15_000 });
   writeLoadedCodeMs(latestCodeMs);
+  // A fresh image wipes /etc/passwd while /home/* persists in the volume —
+  // recreate every known vault user so usage/refresh/login keep working.
+  try {
+    const { reprovisionVaultUsers } = await import('./users.js');
+    const fixed = await reprovisionVaultUsers();
+    if (fixed.length) console.log(`Recreated ${fixed.length} vault user(s): ${fixed.join(', ')}`);
+  } catch (e: any) {
+    console.log(`Warning: could not reprovision vault users (${e?.message || e})`);
+  }
 }
 
 export async function stopVault(containerName = DEFAULT_VAULT_CONTAINER): Promise<void> {

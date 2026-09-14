@@ -8,6 +8,8 @@
 import type http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { WireFamily } from './wire-family.js';
+import type { CommonUsage } from './types.js';
+import { anthropicUsage, chatUsage, geminiUsage, responsesUsage } from './usage-events.js';
 import { wireFamilyForProvider } from './wire-family.js';
 import { canonicalModelProvider } from './models.js';
 import { CLAUDE_API_BASE, claudeTokenFromCred } from './adapters/claude.js';
@@ -132,14 +134,51 @@ function rewriteChat(provider: string, { body, cred, model }: RewriteInput): Pas
 }
 
 /**
+ * Extract one usage report from a parsed upstream payload on the given wire.
+ * Shapes mirror the COMMON backend parsers (usage-events.ts).
+ */
+export function sniffUsage(family: WireFamily, j: any): CommonUsage | null {
+  if (!j || typeof j !== 'object') return null;
+  switch (family) {
+    case 'messages':
+      if (j.usage && typeof j.usage === 'object' && (j.type === 'message' || j.type == null)) {
+        // Non-stream Message object: top-level usage like message_start's.
+        return anthropicUsage({ type: 'message_start', message: { usage: j.usage } });
+      }
+      return anthropicUsage(j);
+    case 'responses':
+      if (j.type === 'response' && j.usage) return responsesUsage({ type: 'response.completed', response: j });
+      return responsesUsage(j);
+    case 'generateContent':
+      return geminiUsage(j.usageMetadata ?? j.usage_metadata);
+    case 'chat-completions':
+      return chatUsage(j.usage);
+    default:
+      return null;
+  }
+}
+
+export interface PipeOptions {
+  /** Upstream wire family — enables token-usage sniffing while piping. */
+  family?: WireFamily;
+  /** Called for every usage report seen (callers merge; never throws into the pipe). */
+  onUsage?: (u: CommonUsage) => void;
+}
+
+/**
  * Pipe an upstream response straight to the client, preserving status, content-type,
  * and every body byte (SSE events, thinking signatures, everything). Honors downstream
  * backpressure and stops reading when the client disconnects.
+ *
+ * With `opts.family` the pipe also scans SSE `data:` lines (and small non-stream
+ * JSON bodies) for token-usage reports and forwards them to `onUsage` — the bytes
+ * on the wire are untouched, so this is stats-only observation.
  */
 export async function pipeUpstreamResponse(
   upstreamRes: Response,
   res: http.ServerResponse,
   isClosed: () => boolean,
+  opts: PipeOptions = {},
 ): Promise<void> {
   const headers: Record<string, string> = {};
   for (const h of ['content-type', 'cache-control', 'x-request-id']) {
@@ -149,19 +188,99 @@ export async function pipeUpstreamResponse(
   res.writeHead(upstreamRes.status, headers);
   const stream = upstreamRes.body;
   if (!stream) { res.end(); return; }
+  const sniff = opts.family && opts.onUsage ? new UsageSniffer(opts.family, opts.onUsage) : null;
   const reader = stream.getReader();
   try {
     for (;;) {
       if (isClosed()) break;
       const { done, value } = await reader.read();
       if (done) break;
-      if (value?.length && !res.write(Buffer.from(value))) {
-        await new Promise<void>((r) => res.once('drain', r));
+      if (value?.length) {
+        if (sniff) sniff.push(value);
+        if (!res.write(Buffer.from(value))) {
+          await new Promise<void>((r) => res.once('drain', r));
+        }
       }
     }
+    sniff?.end();
   } finally {
     try { reader.releaseLock(); } catch {}
     try { await stream.cancel(); } catch {}
     try { res.end(); } catch {}
+  }
+}
+
+/**
+ * Incremental SSE/JSON usage scanner for the passthrough pipe. Feeds on raw
+ * bytes, emits parsed usage reports, never buffers more than a line (SSE) or
+ * 1MB (small non-stream JSON bodies).
+ */
+export class UsageSniffer {
+  private text = '';
+  private jsonBuf: Uint8Array[] = [];
+  private jsonBytes = 0;
+  private streamLike: boolean | null = null;
+
+  constructor(
+    private readonly family: WireFamily,
+    private readonly onUsage: (u: CommonUsage) => void,
+  ) {}
+
+  private emit(j: any): void {
+    try {
+      const u = sniffUsage(this.family, j);
+      if (u) this.onUsage(u);
+    } catch {}
+  }
+
+  push(chunk: Uint8Array): void {
+    try {
+      if (this.streamLike === null) {
+        // First chunk decides: SSE scan vs whole-body JSON parse.
+        // (Content-type is not trusted — some upstreams stream with a generic type.)
+        const head = Buffer.from(chunk.subarray(0, Math.min(chunk.length, 2048))).toString('utf8');
+        this.streamLike = /^\s*(event:|data:)/m.test(head);
+      }
+      if (!this.streamLike) {
+        // Non-stream JSON body: buffer (bounded) and parse once at end().
+        if (this.jsonBytes < 1_048_576) {
+          this.jsonBuf.push(chunk);
+          this.jsonBytes += chunk.length;
+        }
+        return;
+      }
+      this.text += Buffer.from(chunk).toString('utf8');
+      if (this.text.length > 1_048_576) {
+        // Pathological line — drop the buffer rather than grow unbounded.
+        const cut = this.text.lastIndexOf('\n');
+        this.text = cut >= 0 ? this.text.slice(cut + 1) : '';
+        if (this.text.length > 1_048_576) this.text = '';
+      }
+      let idx: number;
+      while ((idx = this.text.indexOf('\n')) >= 0) {
+        const line = this.text.slice(0, idx).trim();
+        this.text = this.text.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try { this.emit(JSON.parse(payload)); } catch {}
+      }
+    } catch {}
+  }
+
+  end(): void {
+    try {
+      if (this.streamLike === false && this.jsonBuf.length) {
+        const body = Buffer.concat(this.jsonBuf).toString('utf8');
+        try { this.emit(JSON.parse(body)); } catch {}
+        this.jsonBuf = [];
+      } else if (this.streamLike && this.text.trim()) {
+        const line = this.text.trim();
+        if (line.startsWith('data:')) {
+          try { this.emit(JSON.parse(line.slice(5).trim())); } catch {}
+        }
+        this.text = '';
+      }
+    } catch {}
   }
 }

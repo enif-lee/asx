@@ -5,6 +5,7 @@
 //   stream response: strict chat.completion.chunk (id/object/created/model/choices required),
 //   terminated by `data: [DONE]`. Tool calls stream as delta.tool_calls[] and finish_reason=tool_calls.
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx } from '../types.js';
+import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseData as sse, sseHeaders, toText, chatMessagesFromCommon, chatToolsFromCommon, chatMessagesToCommon, chatToolsToCommon, parseChatToolDeltas } from './util.js';
 import { getGrokVersion } from '../../utils/platform.js';
@@ -143,6 +144,8 @@ export const grokBackend: BackendAdapter = {
       const payload = line.slice(5).trim();
       if (!payload || payload === '[DONE]') continue;
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
+      const u = chatUsage(j.usage);
+      if (u) out.push({ type: 'usage', usage: u });
       const ch = j.choices?.[0];
       if (!ch) continue;
       const reasoning = ch.delta?.reasoning_content;

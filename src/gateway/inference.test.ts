@@ -178,3 +178,75 @@ describe('gateway inference transcode (claude agent × personal.codex backend)',
     expect(sent.model).toBe('gpt-5.6-sol');
   });
 });
+
+describe('gateway request stats recording', () => {
+  let gw: GatewayHandle | undefined;
+  const originalFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    if (gw) await gw.stop();
+    gw = undefined;
+  });
+
+  it('records per-request tokens on the COMMON path and serves the summary', async () => {
+    (globalThis as typeof globalThis & { fetch: typeof fetch }).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('chatgpt.com') || url.includes('codex/responses')) {
+        const sse = [
+          'data: {"type":"response.output_text.delta","delta":"hi"}',
+          '',
+          'data: {"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":12,"input_tokens_details":{"cached_tokens":10}}}}',
+          '',
+        ].join('\n');
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return originalFetch(input, init);
+    };
+
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { GatewayStatsManager } = await import('./stats.js');
+    const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'asx-gwstats-')), 's.sqlite');
+    const stats = new GatewayStatsManager(dbPath);
+
+    gw = await startGatewayServer({
+      port: 0,
+      host: '127.0.0.1',
+      stats,
+      getCredential: async () => ({
+        provider: 'codex',
+        token: JSON.stringify({ tokens: { access_token: 'codex-access', account_id: 'acct_test' } }),
+      }),
+    });
+
+    const res = await fetch(`${gw.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ASX-Profile': 'personal.codex' },
+      body: JSON.stringify({
+        model: 'personal.codex--gpt-5.6-sol', stream: true, max_tokens: 64,
+        messages: [{ role: 'user', content: 'Say hi' }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    await res.text();
+
+    const recent = stats.getRecent(5);
+    expect(recent).toHaveLength(1);
+    expect(recent[0]).toMatchObject({
+      account: 'personal.codex', provider: 'codex', model: 'gpt-5.6-sol',
+      source: 'claude', status: 'ok', input: 50, output: 12, cached: 10,
+    });
+
+    const summaryRes = await fetch(`${gw.url}/api/stats/summary?days=7`);
+    expect(summaryRes.status).toBe(200);
+    const summary = await summaryRes.json() as any;
+    expect(summary.totals).toMatchObject({ requests: 1, input: 50, output: 12, cached: 10 });
+    expect(summary.byAccount[0].key).toBe('personal.codex');
+
+    const reqRes = await fetch(`${gw.url}/api/stats/requests?limit=5`);
+    expect(reqRes.status).toBe(200);
+    expect(await reqRes.json()).toHaveLength(1);
+  });
+});

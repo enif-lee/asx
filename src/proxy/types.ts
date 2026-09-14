@@ -77,14 +77,30 @@ export interface CommonRequest {
 
 // Events flow backend -> COMMON -> agent.
 //   - Backends emit `text`, `tool_call_delta` (fragments), `done`, `error`.
+//   - Backends also emit `usage` whenever the upstream wire reports token
+//     counts (never forwarded to the agent wire — the gateway consumes them
+//     for per-request stats). A stream may carry several (Anthropic sends
+//     message_start + message_delta); merge by taking the max per field.
 //   - The proxy server accumulates `tool_call_delta` by index into a complete
 //     `tool_call` event, which is what agent adapters consume.
+export interface CommonUsage {
+  /** Total input tokens (cache-read portion included). */
+  input: number;
+  /** Total output tokens (reasoning included). */
+  output: number;
+  /** Input tokens served from cache (subset of input). */
+  cached?: number;
+  /** Output tokens spent on reasoning (subset of output). */
+  reasoning?: number;
+}
+
 export type CommonEvent =
   | { type: 'text'; text: string }
   | { type: 'thinking_delta'; text?: string; signature?: string }
   | { type: 'image'; mime: string; data: string }
   | { type: 'tool_call_delta'; index: number; id?: string; name?: string; argsDelta?: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string }
+  | { type: 'usage'; usage: CommonUsage }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string };
 
@@ -93,6 +109,7 @@ export interface CommonResponse {
   parts?: CommonPart[];
   toolCalls?: CommonToolCall[];
   finishReason?: string;
+  usage?: CommonUsage;
 }
 
 // Provider acting as the AGENT (the binary talking TO the proxy).

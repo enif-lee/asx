@@ -1,0 +1,481 @@
+// SQLite-backed per-request stats for the gateway.
+//
+// Every inference request lands one row in `requests` (input/output/cached/
+// reasoning tokens, model, agent, status, duration), `counters` keeps the
+// all-time per-account rollups, and `quotas` keeps the latest provider quota
+// windows. The DB file lives in the asx config dir, which is bind-mounted
+// into the vault container, so history survives restarts and recreates.
+//
+// `node:sqlite` needs Node 22.5+ (the vault image pins node:24). When the DB
+// cannot be opened the log degrades to memory-only rather than crashing.
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { getAsxConfigDir } from '../utils/platform.js';
+import { dlog } from '../utils/log.js';
+import type { AccountUsageStats, QuotaWindow } from './types.js';
+
+export type RequestStatus = 'ok' | 'upstream_error' | 'client_cancelled' | 'error';
+
+export interface RequestRecord {
+  ts?: number;
+  account: string;
+  provider: string;
+  model?: string;
+  /** Agent/harness that sent the request (codex, claude, cursor, devin, ...). */
+  source?: string;
+  stream?: boolean;
+  status?: RequestStatus;
+  httpStatus?: number;
+  input?: number;
+  output?: number;
+  cached?: number;
+  reasoning?: number;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface TokenTotals {
+  requests: number;
+  input: number;
+  output: number;
+  cached: number;
+  reasoning: number;
+}
+
+export interface GroupedTotals extends TokenTotals {
+  key: string;
+}
+
+export interface DailyTotals extends TokenTotals {
+  day: string; // YYYY-MM-DD UTC
+}
+
+export interface RequestRow extends TokenTotals {
+  id: number;
+  ts: number;
+  account: string;
+  provider: string;
+  model: string;
+  source: string;
+  stream: boolean;
+  status: string;
+  httpStatus: number | null;
+  durationMs: number | null;
+  error: string | null;
+}
+
+export interface StatsFilter {
+  account?: string;
+  provider?: string;
+  model?: string;
+  status?: string;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  account TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  stream INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'ok',
+  http_status INTEGER,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+CREATE INDEX IF NOT EXISTS idx_requests_account_ts ON requests(account, ts);
+CREATE TABLE IF NOT EXISTS counters (
+  account TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT '',
+  requests INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS quotas (
+  account TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  windows_json TEXT NOT NULL
+);
+`;
+
+function int(v: unknown, fb = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fb;
+}
+
+export function defaultStatsDbPath(): string {
+  if (process.env.ASX_STATS_DB) return process.env.ASX_STATS_DB;
+  // Unit tests must never touch the user's real stats DB.
+  if (process.env.VITEST) return ':memory:';
+  return path.join(getAsxConfigDir(), 'stats.sqlite');
+}
+
+/** Legacy JSON stats (pre-sqlite). Migrated once, then renamed aside. */
+export function legacyStatsJsonPath(): string {
+  if (process.env.ASX_STATS_LEGACY_JSON) return process.env.ASX_STATS_LEGACY_JSON;
+  return path.join(os.homedir(), '.asx', 'gateway-stats.json');
+}
+
+type Db = {
+  exec(sql: string): void;
+  prepare(sql: string): { get(...p: any[]): any; all(...p: any[]): any[]; run(...p: any[]): unknown };
+  close(): void;
+};
+
+export class RequestLog {
+  private db: Db | null = null;
+  readonly dbPath: string;
+  readonly memoryOnly: boolean;
+
+  constructor(dbPath?: string) {
+    this.dbPath = dbPath || defaultStatsDbPath();
+    this.memoryOnly = this.dbPath === ':memory:';
+    this.open();
+  }
+
+  private open(): void {
+    let DatabaseSync: any;
+    try {
+      // node:sqlite (Node 22.5+). Lazy createRequire keeps ESM/vite bundles
+      // working and degrades gracefully where sqlite is unavailable.
+      DatabaseSync = createRequire(import.meta.url)('node:sqlite').DatabaseSync;
+    } catch (e: any) {
+      dlog(`[stats] node:sqlite unavailable (${e?.message || e}) — stats memory-only`);
+      return;
+    }
+    try {
+      if (!this.memoryOnly) fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      const db = new DatabaseSync(this.dbPath);
+      try { db.exec('PRAGMA journal_mode = WAL'); } catch {}
+      try { db.exec('PRAGMA busy_timeout = 5000'); } catch {}
+      try { db.exec('PRAGMA synchronous = NORMAL'); } catch {}
+      db.exec(SCHEMA);
+      this.db = db;
+      this.maybeMigrateLegacy();
+    } catch (e: any) {
+      dlog(`[stats] cannot open ${this.dbPath} (${e?.message || e}) — stats memory-only`);
+      try { (this.db as any)?.close?.(); } catch {}
+      this.db = null;
+    }
+  }
+
+  get ready(): boolean {
+    return this.db != null;
+  }
+
+  close(): void {
+    try { this.db?.close(); } catch {}
+    this.db = null;
+  }
+
+  /** One-time import of ~/.asx/gateway-stats.json counters + quotas. */
+  private maybeMigrateLegacy(): void {
+    if (!this.db) return;
+    try {
+      const row = this.db.prepare('SELECT COUNT(*) AS n FROM counters').get() as any;
+      if (row && Number(row.n) > 0) return;
+      const legacyPath = legacyStatsJsonPath();
+      if (!fs.existsSync(legacyPath)) return;
+      const data = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+      if (!Array.isArray(data) || !data.length) return;
+      const now = Date.now();
+      for (const item of data) {
+        if (!item || typeof item.accountName !== 'string') continue;
+        const legacy = (item as any).quota;
+        const quotas = Array.isArray(item.quotas) ? item.quotas : legacy ? [legacy] : [];
+        this.db.prepare(
+          `INSERT OR IGNORE INTO counters
+           (account, provider, requests, input_tokens, output_tokens, cached_tokens, reasoning_tokens, last_used_at)
+           VALUES (?, ?, ?, ?, ?, 0, 0, ?)`,
+        ).run(
+          item.accountName, String(item.provider || ''),
+          int(item.requestCount), int(item.promptTokens), int(item.completionTokens),
+          item.lastUsedAt ? Date.parse(item.lastUsedAt) || now : now,
+        );
+        if (quotas.length) {
+          this.db.prepare(
+            'INSERT OR REPLACE INTO quotas (account, provider, updated_at, windows_json) VALUES (?, ?, ?, ?)',
+          ).run(item.accountName, String(item.provider || ''), now, JSON.stringify(quotas));
+        }
+      }
+      try { fs.renameSync(legacyPath, `${legacyPath}.migrated`); } catch {}
+      dlog(`[stats] migrated legacy ${legacyPath}`);
+    } catch (e: any) {
+      dlog(`[stats] legacy migration skipped: ${e?.message || e}`);
+    }
+  }
+
+  recordRequest(r: RequestRecord): void {
+    if (!this.db || !r.account) return;
+    const ts = int(r.ts ?? Date.now(), Date.now());
+    const input = int(r.input);
+    const output = int(r.output);
+    const cached = int(r.cached);
+    const reasoning = int(r.reasoning);
+    const status = r.status || 'ok';
+    const httpStatus = r.httpStatus ?? null;
+    const durationMs = r.durationMs != null ? int(r.durationMs) : null;
+    const error = r.error ? String(r.error).slice(0, 500) : null;
+    const provider = String(r.provider || '');
+    const model = String(r.model || '');
+    const source = String(r.source || '');
+    try {
+      // node:sqlite has no transaction() helper — BEGIN/COMMIT explicitly so
+      // the request row and its counter rollup stay atomic.
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare(
+          `INSERT INTO requests
+           (ts, account, provider, model, source, stream, status, http_status,
+            input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(ts, r.account, provider, model, source, r.stream ? 1 : 0, status, httpStatus,
+          input, output, cached, reasoning, durationMs, error);
+        this.db.prepare(
+          `INSERT INTO counters (account, provider, requests, input_tokens, output_tokens, cached_tokens, reasoning_tokens, last_used_at)
+           VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+           ON CONFLICT(account) DO UPDATE SET
+             provider = excluded.provider,
+             requests = requests + 1,
+             input_tokens = input_tokens + excluded.input_tokens,
+             output_tokens = output_tokens + excluded.output_tokens,
+             cached_tokens = cached_tokens + excluded.cached_tokens,
+             reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+             last_used_at = excluded.last_used_at`,
+        ).run(r.account, provider, input, output, cached, reasoning, ts);
+        this.db.exec('COMMIT');
+      } catch (e) {
+        try { this.db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+    } catch (e: any) {
+      dlog(`[stats] recordRequest failed: ${e?.message || e}`);
+    }
+  }
+
+  private filterClause(f: StatsFilter = {}, alias = ''): { where: string; params: any[] } {
+    const pre = alias ? `${alias}.` : '';
+    const conds: string[] = [];
+    const params: any[] = [];
+    if (f.account) { conds.push(`${pre}account = ?`); params.push(f.account); }
+    if (f.provider) { conds.push(`${pre}provider = ?`); params.push(f.provider); }
+    if (f.model) { conds.push(`${pre}model = ?`); params.push(f.model); }
+    if (f.status) { conds.push(`${pre}status = ?`); params.push(f.status); }
+    return { where: conds.length ? `WHERE ${conds.join(' AND ')}` : '', params };
+  }
+
+  getTotals(sinceMs?: number, f: StatsFilter = {}): TokenTotals {
+    const zero: TokenTotals = { requests: 0, input: 0, output: 0, cached: 0, reasoning: 0 };
+    if (!this.db) return zero;
+    const { where, params } = this.filterClause(f);
+    const extra = sinceMs != null ? `${where ? ' AND' : 'WHERE'} ts >= ?` : '';
+    try {
+      const row = this.db.prepare(
+        `SELECT COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
+                COALESCE(SUM(cached_tokens),0) AS cached, COALESCE(SUM(reasoning_tokens),0) AS reasoning
+         FROM requests ${where}${extra}`,
+      ).get(...params, ...(sinceMs != null ? [sinceMs] : [])) as any;
+      if (!row) return zero;
+      return {
+        requests: int(row.requests), input: int(row.input), output: int(row.output),
+        cached: int(row.cached), reasoning: int(row.reasoning),
+      };
+    } catch {
+      return zero;
+    }
+  }
+
+  private grouped(col: 'account' | 'provider' | 'model', sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    if (!this.db) return [];
+    const { where, params } = this.filterClause(f);
+    const extra = sinceMs != null ? `${where ? ' AND' : 'WHERE'} ts >= ?` : '';
+    try {
+      const rows = this.db.prepare(
+        `SELECT ${col} AS key, COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
+                COALESCE(SUM(cached_tokens),0) AS cached, COALESCE(SUM(reasoning_tokens),0) AS reasoning
+         FROM requests ${where}${extra}
+         GROUP BY ${col} ORDER BY requests DESC`,
+      ).all(...params, ...(sinceMs != null ? [sinceMs] : [])) as any[];
+      return rows.map((r) => ({
+        key: String(r.key ?? ''), requests: int(r.requests), input: int(r.input),
+        output: int(r.output), cached: int(r.cached), reasoning: int(r.reasoning),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getByAccount(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('account', sinceMs, f);
+  }
+
+  getByModel(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('model', sinceMs, f);
+  }
+
+  getByProvider(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('provider', sinceMs, f);
+  }
+
+  /** Per-day series (UTC) for the last `days` days, oldest first. */
+  getDailySeries(days = 14, f: StatsFilter = {}): DailyTotals[] {
+    if (!this.db) return [];
+    const { where, params } = this.filterClause(f);
+    const since = Date.now() - Math.max(1, days) * 86400_000;
+    const extra = `${where ? ' AND' : 'WHERE'} ts >= ?`;
+    try {
+      const rows = this.db.prepare(
+        `SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
+                COALESCE(SUM(cached_tokens),0) AS cached, COALESCE(SUM(reasoning_tokens),0) AS reasoning
+         FROM requests ${where}${extra}
+         GROUP BY day ORDER BY day ASC`,
+      ).all(...params, since) as any[];
+      return rows.map((r) => ({
+        day: String(r.day), requests: int(r.requests), input: int(r.input),
+        output: int(r.output), cached: int(r.cached), reasoning: int(r.reasoning),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  getRecent(limit = 50, f: StatsFilter = {}): RequestRow[] {
+    if (!this.db) return [];
+    const { where, params } = this.filterClause(f);
+    try {
+      const rows = this.db.prepare(
+        `SELECT id, ts, account, provider, model, source, stream, status, http_status,
+                input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error
+         FROM requests ${where} ORDER BY id DESC LIMIT ?`,
+      ).all(...params, Math.max(1, Math.min(500, limit))) as any[];
+      return rows.map((r) => ({
+        id: Number(r.id), ts: Number(r.ts), account: String(r.account), provider: String(r.provider),
+        model: String(r.model ?? ''), source: String(r.source ?? ''), stream: Number(r.stream) === 1,
+        status: String(r.status), httpStatus: r.http_status ?? null,
+        requests: 1, input: int(r.input_tokens), output: int(r.output_tokens),
+        cached: int(r.cached_tokens), reasoning: int(r.reasoning_tokens),
+        durationMs: r.duration_ms ?? null, error: r.error ?? null,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** All-time per-account rollups in the legacy AccountUsageStats shape. */
+  getCounters(): AccountUsageStats[] {
+    if (!this.db) return [];
+    try {
+      const counters = this.db.prepare(
+        'SELECT account, provider, requests, input_tokens, output_tokens, cached_tokens, reasoning_tokens, last_used_at FROM counters',
+      ).all() as any[];
+      const quotas = this.db.prepare('SELECT account, windows_json FROM quotas').all() as any[];
+      const quotaBy = new Map<string, QuotaWindow[]>();
+      for (const q of quotas) {
+        try { quotaBy.set(String(q.account), JSON.parse(q.windows_json)); } catch {}
+      }
+      return counters.map((c) => {
+        const prompt = int(c.input_tokens);
+        const completion = int(c.output_tokens);
+        return {
+          accountName: String(c.account),
+          provider: String(c.provider || ''),
+          requestCount: int(c.requests),
+          promptTokens: prompt,
+          completionTokens: completion,
+          totalTokens: prompt + completion,
+          lastUsedAt: new Date(Number(c.last_used_at) || Date.now()).toISOString(),
+          quotas: quotaBy.get(String(c.account)),
+        } as AccountUsageStats;
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  setQuotas(account: string, provider: string, windows: QuotaWindow[]): void {
+    if (!this.db || !account) return;
+    try {
+      this.db.prepare(
+        'INSERT INTO quotas (account, provider, updated_at, windows_json) VALUES (?, ?, ?, ?)' +
+        ' ON CONFLICT(account) DO UPDATE SET provider = excluded.provider, updated_at = excluded.updated_at, windows_json = excluded.windows_json',
+      ).run(account, String(provider || ''), Date.now(), JSON.stringify(windows || []));
+      // Quotas imply a known account row so usage views list it even before any request.
+      this.db.prepare(
+        'INSERT OR IGNORE INTO counters (account, provider, requests, last_used_at) VALUES (?, ?, 0, ?)',
+      ).run(account, String(provider || ''), Date.now());
+    } catch (e: any) {
+      dlog(`[stats] setQuotas failed: ${e?.message || e}`);
+    }
+  }
+
+  getQuotas(account: string): QuotaWindow[] | undefined {
+    if (!this.db || !account) return undefined;
+    try {
+      const row = this.db.prepare('SELECT windows_json FROM quotas WHERE account = ?').get(account) as any;
+      if (!row) return undefined;
+      const parsed = JSON.parse(row.windows_json);
+      return Array.isArray(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  clearQuotas(account: string): void {
+    if (!this.db || !account) return;
+    try {
+      this.db.prepare('DELETE FROM quotas WHERE account = ?').run(account);
+    } catch {}
+  }
+
+  /** Summary payload for the future stats page: totals + breakdowns + daily. */
+  getSummary(days = 7, f: StatsFilter = {}): {
+    since: number; days: number; totals: TokenTotals;
+    byAccount: GroupedTotals[]; byModel: GroupedTotals[]; daily: DailyTotals[];
+  } {
+    const d = Math.max(1, Math.min(90, Math.floor(days) || 7));
+    const since = Date.now() - d * 86400_000;
+    return {
+      since, days: d,
+      totals: this.getTotals(since, f),
+      byAccount: this.getByAccount(since, f),
+      byModel: this.getByModel(since, f),
+      daily: this.getDailySeries(d, f),
+    };
+  }
+
+  reset(): void {
+    if (!this.db) return;
+    try {
+      this.db.exec('DELETE FROM requests; DELETE FROM counters; DELETE FROM quotas;');
+    } catch {}
+  }
+}
+
+let shared: RequestLog | null = null;
+
+/** Process-wide singleton (gateway server + dispatch share it). */
+export function defaultRequestLog(): RequestLog {
+  if (!shared) shared = new RequestLog();
+  return shared;
+}
+
+/** Test seam: swap the singleton. */
+export function setDefaultRequestLog(log: RequestLog | null): void {
+  shared = log;
+}

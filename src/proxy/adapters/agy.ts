@@ -1,4 +1,5 @@
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
+import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseData as sse, sseHeaders, toText } from './util.js';
 
@@ -384,6 +385,9 @@ export const agyBackend: BackendAdapter = {
 
       let j: any;
       try { j = JSON.parse(payload); } catch { continue; }
+
+      const u = geminiUsage(j.usageMetadata);
+      if (u) out.push({ type: 'usage', usage: u });
 
       const cand = j.candidates?.[0];
       const parts = cand?.content?.parts;

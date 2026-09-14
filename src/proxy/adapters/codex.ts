@@ -10,6 +10,7 @@
 //        response.function_call_arguments.delta {delta}, response.completed.
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
+import { responsesUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
 
@@ -133,6 +134,8 @@ export const codexBackend: BackendAdapter = {
       if (!payload || payload === '[DONE]') continue;
       let j: any;
       try { j = JSON.parse(payload); } catch { continue; }
+      const u = responsesUsage(j);
+      if (u) out.push({ type: 'usage', usage: u });
       if (j.type === 'response.output_text.delta' && typeof j.delta === 'string') {
         out.push({ type: 'text', text: j.delta });
       } else if (j.type === 'response.reasoning_summary_text.delta' && typeof j.delta === 'string') {

@@ -9,6 +9,7 @@
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
+import { anthropicUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseEvent as anthEvent, sseHeaders, toText } from './util.js';
 
@@ -392,6 +393,8 @@ export const claudeBackend: BackendAdapter = {
       const payload = line.slice(5).trim();
       if (!payload) continue;
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
+      const u = anthropicUsage(j);
+      if (u) out.push({ type: 'usage', usage: u });
       if (j.type === 'content_block_start' && j.content_block?.type === 'tool_use') {
         out.push({ type: 'tool_call_delta', index: j.index ?? 0, id: j.content_block.id, name: j.content_block.name });
       } else if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') {

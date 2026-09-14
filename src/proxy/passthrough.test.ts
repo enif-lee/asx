@@ -366,3 +366,48 @@ describe('rewritePassthrough unit checks', () => {
     expect(rewritePassthrough('agy', { path: '/v1beta/models/foo', body: {}, cred: 'k', model: 'm' })).toBeUndefined();
   });
 });
+
+describe('UsageSniffer (passthrough stats observation)', () => {
+  it('scans SSE lines per wire family without touching bytes', async () => {
+    const { UsageSniffer } = await import('./passthrough.js');
+    const seen: any[] = [];
+    const sniffer = new UsageSniffer('chat-completions', (u) => seen.push(u));
+    const sse = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n';
+    // Split mid-line to prove incremental framing.
+    sniffer.push(new TextEncoder().encode(sse.slice(0, 40)));
+    sniffer.push(new TextEncoder().encode(sse.slice(40)));
+    sniffer.end();
+    expect(seen).toEqual([{ input: 10, output: 3 }]);
+  });
+
+  it('parses small non-stream JSON bodies', async () => {
+    const { UsageSniffer } = await import('./passthrough.js');
+    const seen: any[] = [];
+    const sniffer = new UsageSniffer('messages', (u) => seen.push(u));
+    sniffer.push(new TextEncoder().encode('{"id":"m","type":"message","usage":{"input_tokens":5,"output_tokens":7}}'));
+    sniffer.end();
+    expect(seen).toEqual([{ input: 5, output: 7 }]);
+  });
+
+  it('pipeUpstreamResponse forwards usage to onUsage', async () => {
+    const { pipeUpstreamResponse } = await import('./passthrough.js');
+    const chunks: Buffer[] = [];
+    const res: any = {
+      writeHead() {},
+      write: (c: Buffer) => { chunks.push(c); return true; },
+      end: () => {},
+      once: () => {},
+    };
+    const upstream = new Response(
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":8,"output_tokens":1}}}\n\ndata: {"type":"message_delta","usage":{"output_tokens":9}}\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+    const seen: any[] = [];
+    await pipeUpstreamResponse(upstream, res as any, () => false, {
+      family: 'messages',
+      onUsage: (u) => seen.push(u),
+    });
+    expect(Buffer.concat(chunks).toString()).toContain('message_delta');
+    expect(seen).toEqual([{ input: 8, output: 1 }, { input: 0, output: 9 }]);
+  });
+});
