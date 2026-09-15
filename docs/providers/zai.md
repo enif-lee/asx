@@ -6,7 +6,9 @@ Backend only. 네이티브 ZAI 코딩 에이전트를 ASX가 띄우지 않는다
 
 - Z.AI coding PaaS는 OpenAI Chat Completions와 거의 같다. 새 agent 어댑터 없이 `chat-completions` 패밀리로 grok/pi와 passthrough할 수 있다.
 - 공식 “ZAI CLI login”이 없다. `asx login zai`가 키를 받아 `/paas/v4/models`로 검증한 뒤 vault에 넣는다. `HARNESS_RECIPES.zai.kind === 'api-token'` — `ensureHarness`는 which/npm를 호출하지 않는다.
-- thinking 컨트롤이 OpenAI `reasoning_effort`가 아니라 **`thinking: { type: 'enabled'|'disabled' }`** 다. glm-5.x 계열. high/max는 enabled로 접는다 (등급 effort를 받는다는 확인이 없음).
+- thinking 컨트롤이 OpenAI `reasoning_effort`가 아니라 **`thinking: { type: 'enabled'|'disabled' }`** 다. glm-5.x 계열.
+- **기본은 off.** GLM-5.x는 `reasoning_content`를 먼저 스트리밍하고 `thinking`이 켜져 있으면 `content`가 늦거나 안 온다. same-family grok/cursor는 빈 응답처럼 실패한다. passthrough(`rewriteChat`)는 에이전트가 `thinking`을 안 보낸 한 `disabled`를 주입한다. COMMON(`zaiBackend.buildRequest`)도 `thinking.enabled` 또는 non-off `reasoningEffort`가 있을 때만 on. 교차 패밀리는 항상 off.
+- 내장 폴백 모델 `glm-5.2` / `glm-5.2[1m]`는 `effort: 'high'`라 COMMON에서 thinking이 켜질 수 있다. 라이브 카탈로그 모델은 effort가 없으면 off.
 - 과부하는 HTTP 429가 아니라 **200 바디** `{ error: { code: "1305" } }` 로 온다. 일반 재시도가 놓치므로 `BackendAdapter.isRetryable`이 1301/1302/1304/1305와 overload 문구를 본다.
 - models 응답이 oldest-first라 `rankZaiModelId`로 flagship을 앞으로 보낸다.
 
@@ -36,18 +38,20 @@ Accept-Language: en-US,en
 
 ```json
 {
-  "model": "glm-5.2",
+  "model": "glm-5.3-flash",
   "messages": […],
   "stream": true,
-  "thinking": { "type": "enabled" }
+  "thinking": { "type": "disabled" }
 }
 ```
+
+에이전트가 명시한 `thinking: { type: "enabled" }`는 그대로 유지한다.
 
 스트림은 Chat Completions와 동일. native builtin 없음.
 
 ## COMMON / passthrough
 
-패밀리 `chat-completions`. grok/pi → zai는 passthrough. claude/codex → zai는 COMMON (thinking signature drop, Claude builtin drop).
+패밀리 `chat-completions`. grok/pi → zai는 passthrough (thinking 미지정 시 disabled 주입). claude/codex → zai는 COMMON (thinking 기본 off, signature drop, Claude builtin drop).
 
 ## Models
 

@@ -39,7 +39,9 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | `GET /healthz`, `/health` | 헬스체크 |
 | `GET /dashboard`, `/` | 웹 대시보드 UI (계정별 쿼터 바, 가상 모델) |
 | `GET /api/accounts` | 저장된 프로필 목록 + 토큰 보유 여부 |
-| `GET /api/stats` | 계정별 request 카운터 + 캐시된 쿼터 |
+| `GET /api/stats` | 계정별 all-time request 카운터 + 캐시된 쿼터 |
+| `GET /api/stats/summary` | sqlite 롤업 (`?days=7&account=&provider=&model=`) |
+| `GET /api/stats/requests` | 최근 inference 행 (`?limit=50&status=`) |
 | `GET /api/usage` (`?refresh=1`) | 계정별 쿼터 윈도우 (label, usedPct, elapsedPct, reset, pace) |
 | `POST /api/refresh/<account>` | 수동 credential 갱신 (quota cache invalidate 포함) |
 | `GET /v1/models`, `/models`, `/v1beta/models` | 가상 모델 카탈로그. 응답 형식은 클라이언트에 따라 변환: `anthropic-version` 헤더 → Anthropic 형식, `v1beta` → Gemini 형식, 그 외 → OpenAI `list` 형식 (`owned_by` = account) |
@@ -67,7 +69,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | 항목 | 내용 |
 |---|---|
 | Frontend | `asx claude`. Agent wire: Anthropic Messages (`POST /v1/messages`, `/v1/messages/count_tokens` 지원). Injection: `ANTHROPIC_BASE_URL` + 더미 `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`; 내장 4슬롯(OPUS/SONNET/HAIKU/FABLE)을 `ANTHROPIC_DEFAULT_<SLOT>_MODEL{,_NAME,_DESCRIPTION}`로 백엔드 모델에 리맵; `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; 비-claude id는 `claude-asx-` prefix로 노출 후 요청 시 복원 |
-| Backend | `POST https://api.anthropic.com/v1/messages?beta=true`. Bearer OAuth + `anthropic-beta: claude-code-20250219,oauth-2025-04-20`. system 첫 블록은 Claude Code identity 강제. cross-provider 실행 시 extended thinking 비활성(fable 제외), `temperature/top_p/top_k` 미전송 |
+| Backend | `POST https://api.anthropic.com/v1/messages?beta=true`. Bearer OAuth + `anthropic-beta: claude-code-20250219,oauth-2025-04-20` + `User-Agent: claude-code/2.1.69`. system 첫 블록은 Claude Code identity 강제(passthrough·COMMON 모두). identity 누락 시 `/v1/messages`가 429를 내는 경우가 있다. cross-provider 실행 시 extended thinking 비활성(fable 제외), `temperature/top_p/top_k` 미전송 |
 | Models API | `GET https://api.anthropic.com/v1/models` (Bearer + oauth beta). 기본값: `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 | Usage | `GET https://api.anthropic.com/api/oauth/usage` → `five_hour`/`seven_day` utilization + `resets_at` → `5h`/`7d` 윈도우 |
 | User Info | `GET https://api.anthropic.com/api/oauth/profile` → `email_address`, `uuid`, `organization`(type/billing, `has_claude_max`) |
@@ -106,7 +108,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | 항목 | 내용 |
 |---|---|
 | Frontend | ❌ (backend-only — 네이티브 ZAI agent 없음) |
-| Backend | `POST https://api.z.ai/api/coding/paas/v4/chat/completions`. Bearer API key. effort → `thinking:{type:enabled/disabled}` (glm-5.x 계열). 200 바디의 overload 코드(1301/1302/1304/1305)를 `isRetryable`로 재시도 |
+| Backend | `POST https://api.z.ai/api/coding/paas/v4/chat/completions`. Bearer API key. thinking **기본 off** (`thinking:{type:disabled}`) — GLM-5.x가 `reasoning_content`만 먼저 흘려 same-family grok/cursor가 빈 응답처럼 보이기 때문. 에이전트가 `thinking.enabled`이거나 non-off `reasoningEffort`일 때만 on. 200 바디 overload 코드(1301/1302/1304/1305)는 `isRetryable` |
 | Models API | `GET https://api.z.ai/api/coding/paas/v4/models` — 로그인 시 key 검증에도 사용. 응답은 oldest-first라 flagship-first로 재정렬(`rankZaiModelId`). 기본값: `glm-5.2`, `glm-5.2[1m]`, `glm-4.5-air` |
 | Usage | `GET https://api.z.ai/api/monitor/usage/quota/limit` (Authorization: key 그대로) → `TOKENS_LIMIT`의 `percentage`(remaining → 사용량으로 반전) + `nextResetTime` → `5h` 윈도우 |
 | User Info | ❌ API key만 — 계정 레이블만 표시 |
@@ -168,8 +170,8 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 
 | 항목 | 내용 |
 |---|---|
-| Frontend | ⚠️ `asx devin`. Injection: 격리 `XDG_DATA_HOME` + dummy `credentials.toml`(`windsurf_api_key`, `api_server_url=<gw>`) + `WINDSURF_API_SERVER_URL`. Gateway `POST /exa.*` Connect-RPC: `GetUserStatus`/`GetCliTeamSettings`/`GetCliModelConfigs` synthetic, `GetChatMessage` → COMMON → backend. JSON은 공식 proto-JSON과 동일. proto field number는 CLI 필드명 순서 기반 best-effort(라이브 캡처로 확정 필요) |
-| Backend | `POST https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage` — Connect-RPC **JSON** envelope (fetch로 통신 가능). `metadata.apiKey` + ide/extension identity. 프롬프트는 평탄화된 단일 텍스트, `completionConfig{maxTokens,temperature,effort}` + tools. `api_server_url`(credential 내)로 엔터프라이즈 서버 override |
+| Frontend | ⚠️ `asx devin`. Injection: 격리 `XDG_DATA_HOME` + dummy `credentials.toml`(`windsurf_api_key`, `api_server_url=<gw>`) + `WINDSURF_API_SERVER_URL`. Gateway `POST /exa.*`: `GetUserStatus`/`GetCliTeamSettings`/`GetCliModelConfigs`/`AssignModel*`는 synthetic JSON. `GetChatMessage`만 COMMON → 선택 백엔드. 게이트웨이는 Connect-JSON과 proto를 모두 받는다. 라이브 매트릭스에서 하니스 경로 6/6 pong |
+| Backend | `POST https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage` — **`application/connect+proto`** (CLI 3000.10.21 라이브 캡처). 언프레임 JSON은 HTTP **415**. `application/connect+json`은 200이지만 모든 모델에 가짜 `resource_exhausted`를 돌려준다(쿼터 소진이 아님). 요청 필드: `f1` metadata(`apiKey` 등), `f2` system, `f3*` `{uuid,kind=1,text}`, `f8` completion, `f10*` tools, `f15`/`f16` session, `f21` model id. 응답 `f9`=thinking, `f3`=정답. Status/models RPC만 JSON. `api_server_url`로 엔터프라이즈 호스트 override |
 | Models API | `POST <server>/exa.api_server_pb.ApiServerService/GetCliModelConfigs` (계정 활성화 모델) + 로그인 시 캐시된 `team_settings.*.bin` protobuf(field 7 = 허용 모델) 병합. `snapshotDevinModelCache`로 vault 유저 캐시를 공유 config에 복사. 기본값: `adaptive`, `swe-2-high`, `swe-1.7-lightning`, `claude-sonnet-5-medium`, `gpt-5-6-sol-medium` |
 | Usage | `POST <server>/exa.seat_management_pb.SeatManagementService/GetUserStatus` → `dailyQuotaRemainingPercent`/`weeklyQuotaRemainingPercent`(remaining → 반전), reset 시각, `availablePromptCredits` → `daily`/`weekly` 윈도우 + `prompt credits` |
 | User Info | 같은 `GetUserStatus` 응답 → `email`, `name`, `planStatus.planInfo.planName`, `teamsTier` |
@@ -182,9 +184,10 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 ## Cross-Provider 조합 가능성
 
 - **Agent(frontend) × Backend 조합**: agent 어댑터 6종(claude, codex, grok, pi, agy/gemini, devin) × backend 어댑터 7종(claude, codex, grok, zai, agy/gemini, cursor, devin). Cursor frontend는 기존 grok/claude wire를 재사용. COMMON 요청/이벤트로 변환하므로 N×N 변환기 없이 모든 조합이 가능. tool calling·session continuity·Codex `multi_agent_v1` 네임스페이스도 전달됨.
-- **Same-schema passthrough**: agent wire와 backend upstream이 같은 패밀리면 COMMON을 거치지 않고 auth/모델만 재작성해 바이트 파이프 (`src/proxy/wire-family.ts`, `src/proxy/passthrough.ts`). 적용 조합: claude→claude, codex→codex, agy→agy/gemini, grok/pi→grok/zai. 이미지·thinking signature·native tool·namespace가 보존되고 claude `count_tokens`는 upstream으로 전달됨. cursor/devin은 바이너리 와이어라 항상 COMMON.
+- **Same-schema passthrough**: agent wire와 backend upstream이 같은 패밀리면 COMMON을 거치지 않고 auth/모델만 재작성해 바이트 파이프 (`src/proxy/wire-family.ts`, `src/proxy/passthrough.ts`). 적용 조합: claude→claude, codex→codex, agy→agy/gemini, grok/pi→grok/zai. 이미지·thinking signature·native tool·namespace가 보존되고 claude `count_tokens`는 upstream으로 전달됨. cursor/devin **백엔드**는 바이너리 와이어라 항상 COMMON. passthrough가 429/5xx면 COMMON으로 폴백.
 - **예시**: `asx codex` 실행 → 모델 피커에서 `work.claude Claude Opus 4.8` 선택 → Codex UI로 Claude 구독 사용.
-- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto). Cursor frontend는 `agent-local` 바이너리 필요. Devin frontend proto field number는 캡처 전 best-effort. zai는 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
+- **라이브 검증**: 2026-09-14 harness `[claude,codex,grok,cursor,devin]` × backend `[claude,codex,zai,grok,cursor,devin]` 66/66 PONG — [`MATRIX_LIVE_REPORT.md`](./MATRIX_LIVE_REPORT.md), 러너 `scripts/live-matrix.mjs`.
+- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto). Cursor frontend는 `agent-local` 바이너리 필요. Devin 백엔드 tool-call **응답** 프레임은 아직 디코딩하지 않음(요청 `f10`은 전송). zai는 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
 
 ## 참조 소스
 

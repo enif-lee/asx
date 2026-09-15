@@ -9,6 +9,7 @@ Frontend + backend. 한 제공자에 **OIDC 구독**과 **API key** 두 업스�
 - `xai-…` 키는 공개 `https://api.x.ai/v1/chat/completions`로 보낸다. credential이 `ey…`로 시작하면 OIDC, 아니면 key — 어댑터가 분기한다.
 - OIDC refresh는 `POST <oidc_issuer>/oauth2/token`. **grok-cli와 같은 헤더가 없으면 Cloudflare가 막는다.**
 - 스트림만 안정적이다. grok-build는 `reasoning_content` 델타를 `content`보다 먼저 보낸다 → COMMON `thinking_delta`.
+- 에이전트 포맷터는 COMMON `error`를 `delta.content`(`[asx-proxy] …`)로 내보낸 뒤 `stop`한다. 빈 200으로 삼키지 않는다.
 - Chat Completions function tool만 전달한다. native builtin은 이 와이어에 없어 drop.
 
 ## Credential / login

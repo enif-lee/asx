@@ -144,19 +144,17 @@ node scripts/live-matrix.mjs   # 66셀, 약 2~4분, 종료코드 0이면 전 통
 ./node_modules/.bin/vitest run # 546 테스트
 ```
 
-## 변경 파일 (워킹 트리, 미커밋)
+## 착륙 커밋
+
+위 수정은 `3a640d1` (`feat(proxy): 5x6 live matrix green — devin binary proto, zai thinking off, claude hardening`)에 커밋·푸시됐다.
 
 - `src/proxy/adapters/devin.ts` — 바이너리 proto 요청/응답 (핵심 수정)
-- `src/proxy/adapters/cursor-proto.ts` — `encodeField` wire 1/5 지원, 빈 `{}` 성공
-  트레일러를 에러로 오판하지 않도록 수정
-- `src/proxy/adapters/devin.test.ts` — proto wire 테스트로 전면 교체
+- `src/proxy/adapters/cursor-proto.ts` — `encodeField` wire 1/5, 빈 `{}` 성공 트레일러
+- `src/proxy/adapters/devin.test.ts` — proto wire 테스트
 - `src/proxy/adapters/zai.ts`, `src/proxy/passthrough.ts` — thinking 기본 off
-- `src/proxy/adapters/claude.ts`, `src/proxy/adapters/grok.ts` — UA/identity,
-  에러 서피싱
-- `src/proxy/server.ts`, `src/gateway/server.ts` — Retry-After, 415 fatal,
-  passthrough→COMMON 폴백, 원 상태코드 전달
-- `src/gateway/devin-rpc.ts` — unary 에러 텍스트 포함
-- `src/proxy/passthrough.test.ts`, `src/proxy/server.test.ts`,
-  `src/proxy/adapters/adapters.test.ts`, `src/proxy/adapters/cursor-proto.test.ts`
-  — 위 수정에 대한 회귀 테스트
-- `scripts/live-matrix.mjs` (신규), `docs/matrix-live-results.json` (신규, 본 보고서 근거)
+- `src/proxy/adapters/claude.ts`, `src/proxy/adapters/grok.ts` — UA/identity, 에러 서피싱
+- `src/proxy/server.ts`, `src/gateway/server.ts` — Retry-After, 415 fatal, passthrough→COMMON
+- `src/gateway/devin-rpc.ts` — unary 에러 텍스트
+- `scripts/live-matrix.mjs`, `docs/matrix-live-results.json` — 본 보고서 근거
+
+와이어 설명의 SSOT는 [`docs/providers/devin.md`](./providers/devin.md)와 [`PROXY_PROTOCOL.md`](./PROXY_PROTOCOL.md).

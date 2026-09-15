@@ -18,7 +18,7 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 | | |
 |---|---|
 | 소스 우선순위 | **vault-only**: 컨테이너 `/home/<u>/.gemini/oauth_creds.json` 또는 API key. host Keychain/파일/env는 읽지 않음 |
-| 로그인 | vault API-key 프롬프트 (키는 컨테이너에만 저장) |
+| 로그인 | `asx login agy`는 Gemini API key 프롬프트(키는 컨테이너에만 저장). vault OAuth plan은 `agy auth login`도 실행할 수 있다 |
 | User | vault credential의 `id_token` JWT `email` |
 
 구현: `src/providers/agy.ts`.

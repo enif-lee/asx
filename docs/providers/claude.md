@@ -7,7 +7,8 @@ Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth
 - Claude Code CLI가 이미 `ANTHROPIC_BASE_URL`을 받는다. 게이트웨이를 그 URL로 주면 **공식 Messages 스키마**를 그대로 쓸 수 있다. 전용 RPC를 만들 이유가 없다.
 - 백엔드는 개인 API key가 아니라 **Claude Code OAuth 구독**이다. `claude auth login`이 남기는 `claudeAiOauth`를 Bearer로 보내고 `anthropic-beta: claude-code-20250219,oauth-2025-04-20`를 붙여야 구독 엔드포인트가 연다. 일반 `x-api-key` 경로와 섞지 않는다.
 - 교차 와이어에서 extended thinking을 켜면, 에이전트가 Anthropic thinking block + signature를 저장하지 못해 다음 턴에 **hard 400** (`thinking blocks cannot be modified`)이 난다. 그래서 cross-family는 thinking을 끈다. same-family(claude→claude)는 passthrough로 서명 블록을 그대로 파이프한다.
-- 첫 system 블록은 Claude Code identity 문자열이어야 한다. 없으면 구독 추론이 거부하거나 다른 제품으로 취급한다.
+- 첫 system 블록은 Claude Code identity여야 한다 (`CLAUDE_CODE_ID`: `You are Claude Code, Anthropic's official CLI for Claude.`). 없으면 구독 추론이 거부하거나 `/v1/messages` 429가 난다. passthrough(`withClaudeCodeIdentity`)와 COMMON(`claudeBackend.buildRequest`) 모두 자동 삽입한다.
+- 기본 `User-Agent: claude-code/2.1.69` (에이전트가 보낸 UA가 있으면 그걸 유지). usage API도 `claude-code/*` UA를 쓴다.
 - Opus 4.7/4.8·Fable 5는 `temperature`/`top_p`/`top_k`를 400으로 거절한다. 백엔드는 이 필드를 보내지 않는다. Fable은 thinking disable도 거부하므로 필드를 생략한다.
 
 ## Credential / login
@@ -30,7 +31,7 @@ Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth
 |---|---|
 | 설치 | npm `@anthropic-ai/claude-code` → `/opt/asx-harnesses` (`harness-install.ts`) |
 | exec | `claude auth login` |
-| credential 경로 | `/home/<u>/.claude.json` (fallback `/home/<u>/.claude/credentials.json`) |
+| credential 경로 | `/home/<u>/.claude/.credentials.json` (fallback `/home/<u>/.claude.json`) |
 
 ## Inference wire
 
@@ -47,6 +48,7 @@ POST https://api.anthropic.com/v1/messages?beta=true
 Authorization: Bearer <oauth accessToken>
 anthropic-version: 2023-06-01
 anthropic-beta: claude-code-20250219,oauth-2025-04-20
+User-Agent: claude-code/2.1.69
 ```
 
 요청 tools: function은 `{name, description, input_schema}`. builtin은 `{type: 'web_search_20250305'|'bash_20250124'|…, name}`.  

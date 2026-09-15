@@ -106,8 +106,11 @@ Credential files are named like the native CLI expects (inside the container):
 claude -> .claude/.credentials.json (fallback .claude.json)
 codex  -> .codex/auth.json
 grok   -> .grok/credentials.json (fallback auth.json)
+cursor -> .config/cursor/auth.json (fallback .cursor/auth.json)
+devin  -> .local/share/devin/credentials.toml
 pi     -> .pi/credentials.json
 agy    -> .gemini/oauth_creds.json
+zai    -> .zai/credentials.json
 other  -> .<provider>/credentials.json
 ```
 
@@ -132,9 +135,17 @@ Token counts come from the upstream wire itself: backend SSE parsers emit
 `usage` COMMON events (OpenAI `usage`, Responses `response.completed`,
 Anthropic `message_start`/`message_delta`, Gemini `usageMetadata`), and the
 same-family passthrough pipe sniffs the same shapes without touching bytes.
-Cursor's binary RPC and Devin expose no token counts, so those rows record
-the request with zero tokens. `GET /api/stats/summary` and
-`GET /api/stats/requests` serve rollups for the future stats page.
+Cursor's HTTP/2 AgentService RPC and Devin's binary `GetChatMessage` expose
+no token counts, so those rows record the request with zero tokens.
+
+Read APIs (sqlite, WAL, bind-mounted into the vault):
+
+- `GET /api/stats` — all-time per-account counters + last cached quotas
+- `GET /api/stats/summary?days=7&account=&provider=&model=` — rollups + daily series
+- `GET /api/stats/requests?limit=50&account=&provider=&model=&status=` — recent rows
+
+`node:sqlite` prints an ExperimentalWarning; the gateway and Vitest hide that
+line (`src/gateway/request-log.ts`, `vitest.setup.ts`).
 
 ### Vault Profiles
 
@@ -157,16 +168,22 @@ flowchart TD
   CodexNative["Codex native state<br/>container .codex/auth.json"]
   GrokNative["Grok native state<br/>container .grok/credentials.json"]
   ZaiNative["ZAI<br/>container .zai/credentials.json"]
+  CursorNative["Cursor<br/>container .config/cursor/auth.json"]
+  DevinNative["Devin<br/>container .local/share/devin/credentials.toml"]
 
   VaultHome -- "gateway serves credential" --> ClaudeNative
   VaultHome -- "gateway serves credential" --> CodexNative
   VaultHome -- "gateway serves credential" --> GrokNative
   VaultHome -- "gateway serves credential" --> ZaiNative
+  VaultHome -- "gateway serves credential" --> CursorNative
+  VaultHome -- "gateway serves credential" --> DevinNative
 
   ClaudeNative -- "vault login captures container credential" --> VaultHome
   CodexNative -- "vault login captures container credential" --> VaultHome
   GrokNative -- "vault login captures container credential" --> VaultHome
   ZaiNative -- "login API key into vault" --> VaultHome
+  CursorNative -- "vault login captures container credential" --> VaultHome
+  DevinNative -- "vault login captures container credential" --> VaultHome
 ```
 
 `asx login` captures into a vault profile (native login inside the vault container). Stored profiles are never written back to provider-native state.
@@ -218,17 +235,13 @@ ASX captures the full auth file into the vault, preserving the issuer wrapper.
 
 For usage and proxy calls, ASX extracts the bearer token from either the full Grok auth wrapper or a bare token.
 
-### Cursor
-
-Cursor credentials come from `cursor-agent login` (vault by default). Quota comes from the dashboard `usage-summary` endpoint, synthesized into the same session cookie the official client uses.
-
 ### Devin
 
 Devin credentials live in the container at `/home/<user>/.local/share/devin/credentials.toml` holding a `windsurf_api_key` session token. Quota comes from the Connect-RPC `SeatManagementService/GetUserStatus` method with a metadata wrapper (daily/weekly remaining percents + resets).
 
 ### Antigravity (agy)
 
-Antigravity credentials live in the container at `/home/<user>/.gemini/oauth_creds.json` (or an API key stored there). There is no scriptable login subcommand: `asx login agy` prompts for an API key and stores it in the container.
+Antigravity credentials live in the container at `/home/<user>/.gemini/oauth_creds.json` (or an API key stored there). `asx login agy` prompts for a Gemini API key and writes it into the vault. The vault OAuth plan can also run `agy auth login` inside the container when that path is used.
 
 ### Pi
 
@@ -256,24 +269,15 @@ ZAI has no native agent state; the gateway serves the vault-stored key and marks
 
 ### Cursor
 
-Cursor sessions come from two live sources (IDE state DB first, agent file fallback):
+Cursor is vault-only. Host IDE `state.vscdb`, host `~/.cursor/auth.json`, and
+the macOS Keychain are never read.
 
-```text
-macOS:   ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb
-Linux:   ~/.config/Cursor/User/globalStorage/state.vscdb
-agent:   ~/.cursor/auth.json  (AGENT_CLI_CREDENTIAL_STORE=file)
-```
-
-Key `cursorAuth/accessToken` (a WorkOS JWT) plus optional `cursorAuth/refreshToken`
-and `cursorAuth/cachedEmail`. Stored normalized as
-`{ accessToken, refreshToken?, email?, userId? }`.
-
-`asx login cursor` installs `cursor-agent` in the vault container when missing
-(`curl https://cursor.com/install -fsS | bash`, per vault user) and runs
-`cursor-agent login` with `AGENT_CLI_CREDENTIAL_STORE=file` (tokens land in
-`/home/<user>/.cursor/auth.json`) and `NO_OPEN_BROWSER=1` (prints the browser
-URL for the host). Headless alternative: paste a `WorkosCursorSessionToken`
-cookie (`CURSOR_SESSION_TOKEN`) instead.
+`asx login cursor` installs `cursor-agent` in the vault when missing
+(`curl https://cursor.com/install -fsS | bash`) and runs `cursor-agent login`
+with `AGENT_CLI_CREDENTIAL_STORE=file` and `NO_OPEN_BROWSER=1`. Tokens land in
+`/home/<user>/.config/cursor/auth.json` (fallback `/home/<user>/.cursor/auth.json`)
+as `{ accessToken, refreshToken?, email?, userId? }`. Headless alternative:
+paste a `WorkosCursorSessionToken` cookie (`CURSOR_SESSION_TOKEN`).
 
 Host `asx cursor` does **not** use that vault CLI. Stock `cursor-agent` rejects a
 custom base-url; the frontend is **Cursor Agent Local** (`agent-local`). If the
@@ -287,28 +291,34 @@ not the bootstrap URL. See `docs/CURSOR_DEVIN_FRONTEND_DESIGN.md` §1.2.
 `asx list cursor -u` reads plan spend from:
 
 ```text
-POST https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage
+GET https://cursor.com/api/usage-summary
 ```
+
+with a synthesized `WorkosCursorSessionToken=<uid>%3A%3A<jwt>` cookie
+(total / auto / api percentages + on-demand $).
 
 The gateway can also serve Cursor subscriptions to other harnesses through the
 **experimental** Connect-RPC backend (`src/proxy/adapters/cursor.ts`):
-framed-protobuf `ChatService/StreamUnifiedChatWithTools` with the Jyh-cipher
-checksum. One request per agent turn; tool results ride the next turn's
-history. Response field numbers are community RE and may need adjusting if
-Cursor changes its schema — verify a cursor-backed run before relying on it.
+HTTP/2 bidi `POST https://agentn.global.api5.cursor.sh/agent.v1.AgentService/Run`
+(framed-protobuf + Jyh-cipher checksum; `fetch` cannot speak this wire, so the
+adapter uses `executeRequest`). One stateless request per turn with the full
+transcript inline. Field numbers live in `cursor-proto.ts` and break if Cursor
+changes the schema.
 
 ## Gateway + Harness Launch
 
 `asx start` brings up the Docker vault container, which hosts the ASX gateway
 (`src/gateway/server.ts`) on 127.0.0.1:8080. The gateway serves the dashboard,
-per-account quota (`/api/usage`), virtual models (`/v1/models`), and proxied
-inference for launched harnesses. The vault image is OS + Node + a single
-Vite/Rolldown bundle (`dist/asx-gateway.mjs`); OAuth CLIs are installed lazily
-on `asx login` into the `/opt/asx-harnesses` volume. Host `dist/` is
-bind-mounted so JS edits restart the gateway instead of rebuilding the image.
-Image rebuilds only when the Dockerfile changes. Production builds go through
-Vite 8 (Rolldown), not tsc emit, rspack, or esbuild. The menubar and
-`/dashboard` UI is a React + Tailwind + shadcn SPA built to `dist/dashboard`.
+per-account quota (`/api/usage`), request stats (`/api/stats*`), virtual models
+(`/v1/models`), Devin Connect-RPC (`POST /exa.*`), and proxied inference.
+The vault image is `node:24-bookworm-slim` + a Vite/Rolldown bundle
+(`dist/asx-gateway.mjs`); OAuth CLIs are installed lazily on `asx login` into
+`/opt/asx-harnesses`. Host `dist/` is bind-mounted so JS edits restart the
+gateway instead of rebuilding the image. `asx start` also restarts the
+container when `asx-gateway.mjs` is newer than the running process. Image
+rebuilds only when the Dockerfile changes. The menubar and `/dashboard` UI is
+a React + Tailwind + shadcn SPA built to `dist/dashboard`. Model cards older
+than six months default off (`src/gateway/model-catalog.ts`).
 
 `asx [harness]` (claude, codex, agy, grok, pi, cursor, devin) ensures the gateway is running,
 injects the gateway endpoint into a temp config/env (`src/proxy/inject.ts`),
@@ -401,36 +411,58 @@ models in its own picker:
 - **Grok**: a scratch `GROK_HOME/config.toml` with one `[model."<id>"]` entry per backend
   model (grok appends `/chat/completions` to `base_url`), a dummy `api_key` so headless
   `grok -p` skips login, and `permission_mode = "always-approve"`.
+- **Cursor (host)**: `agent-local --authless` with `CURSOR_LOCAL_AGENT_BASE_URL=<gw>/v1`.
+  Speaks existing `/v1/chat/completions` or `/v1/messages` — no Cursor RPC on the
+  frontend.
+- **Devin (host)**: isolated `XDG_DATA_HOME` + dummy `credentials.toml`
+  (`api_server_url=<gw>`). CLI hits `POST /exa.*`; only `GetChatMessage` is real
+  inference. Frontend RPC bodies may be Connect-JSON; the **upstream** Devin
+  backend is binary `application/connect+proto` (JSON gets HTTP 415).
+- **Pi**: `PI_CODING_AGENT_DIR` with a Chat Completions custom provider (reuses
+  the grok agent adapter).
+- **agy**: isolated `HOME` + `GOOGLE_GEMINI_BASE_URL` + Gemini `generateContent`.
 
 ### Proxy Adapter Composition
 
 ```mermaid
 flowchart LR
   subgraph Agents["Agent adapters"]
-    CodexAgent["codex<br/>Responses API"]
-    ClaudeAgent["claude<br/>Anthropic Messages API"]
-    GrokAgent["grok<br/>Chat Completions API"]
+    CodexAgent["codex<br/>Responses"]
+    ClaudeAgent["claude<br/>Messages"]
+    GrokAgent["grok / pi / cursor-openai<br/>Chat Completions"]
+    AgyAgent["agy<br/>generateContent"]
+    DevinAgent["devin<br/>Connect-RPC /exa.*"]
   end
 
   Common["COMMON request/events"]
 
   subgraph Backends["Backend adapters"]
-    CodexBackend["codex<br/>ChatGPT Codex Responses API"]
-    ClaudeBackend["claude<br/>Anthropic Messages API"]
-    GrokBackend["grok<br/>Grok CLI cloud API"]
-    ZaiBackend["zai<br/>ZAI Chat Completions API"]
+    CodexBackend["codex"]
+    ClaudeBackend["claude"]
+    GrokBackend["grok"]
+    ZaiBackend["zai"]
+    AgyBackend["agy"]
+    CursorBackend["cursor HTTP/2"]
+    DevinBackend["devin connect+proto"]
   end
 
   CodexAgent --> Common
   ClaudeAgent --> Common
   GrokAgent --> Common
+  AgyAgent --> Common
+  DevinAgent --> Common
   Common --> CodexBackend
   Common --> ClaudeBackend
   Common --> GrokBackend
   Common --> ZaiBackend
+  Common --> AgyBackend
+  Common --> CursorBackend
+  Common --> DevinBackend
 ```
 
-`zai` is backend-only because ASX does not launch a native ZAI agent.
+`zai` is backend-only (no native ZAI harness). `pi` is frontend-only (no Pi
+upstream). Cursor frontend reuses grok/claude wires; Cursor and Devin
+backends are `binary` family and never passthrough.
 
 ### Codex Namespace Tools (Multi-Agent)
 
@@ -462,24 +494,40 @@ A flat `function_call` named `multi_agent_v1` fails codex's tool registry lookup
 - `claude`: extended thinking is force-disabled for cross-provider agents — they cannot
   store Anthropic thinking blocks + signatures, and replaying a tool-use turn without them
   is a hard 400. `temperature`/`top_p`/`top_k` are never sent (newer models reject them).
-  Auth is the OAuth Bearer token with the `claude-code` beta headers.
-- `codex`: speaks the ChatGPT `backend-api/codex/responses` contract (stream-only; the
-  server accumulates when the agent asked for non-stream).
-- `zai`: a 200 response whose body carries an overload code (e.g. `1305`) is treated as
-  retryable via `isRetryable`.
+  Auth is the OAuth Bearer token with `claude-code` beta headers. Passthrough and COMMON
+  both inject the Claude Code identity system block (`CLAUDE_CODE_ID`) and default
+  `User-Agent: claude-code/2.1.69` — omitting the identity caused `/v1/messages` 429
+  while COMMON (which always sent it) succeeded.
+- `codex`: speaks the ChatGPT `backend-api/codex/responses` contract (stream-only;
+  `store:false`). A non-stream agent request drops passthrough and COMMON accumulates.
+- `zai`: thinking defaults **off** (`thinking: {type:'disabled'}`) on both passthrough
+  and COMMON unless the agent set `thinking.enabled` or a non-off `reasoningEffort`.
+  GLM-5.x otherwise streams `reasoning_content` first and same-family grok/cursor can
+  look empty. A 200 body with overload codes `1301/1302/1304/1305` is retryable.
+- `grok`: `error` COMMON events are framed as `delta.content` then stop — never a silent
+  empty 200. Non-stream COMMON also folds error text into the response body.
+- `devin`: upstream `GetChatMessage` is `application/connect+proto` (captured from
+  `devin` CLI 3000.10.21). Unframed JSON is HTTP 415; `application/connect+json` returns
+  200 with a fake `resource_exhausted` on every model. Response `f9` is thinking, `f3`
+  is answer text. Tool-call response frames are not decoded yet.
+- `cursor`: HTTP/2 `AgentService/Run` via `executeRequest`. Family `binary`.
 
 ### Proxy Robustness
 
 - Upstream calls retry transient failures (network errors, 408/429/5xx, provider
-  `isRetryable` body signals) with exponential backoff + jitter; auth/bad-request class
-  statuses (400/401/403/404/...) never retry.
-- Streaming tool-call fragments (`tool_call_delta`) are accumulated per index and emitted
-  as complete `tool_call` events at stream end, so agent adapters only frame whole calls.
-- Mid-stream upstream failures never surface as a 500: partial SSE may already be written,
-  so the proxy flushes accumulated tool calls, appends the error as SSE text, and closes
-  with a clean `done` event. Client disconnects cancel the upstream read.
-- OK upstream streams without an `event-stream` content type are passed through untouched
-  (only providers with body-level retry signals get a 200-body inspection).
+  `isRetryable` body signals) with exponential backoff + jitter. `Retry-After` is
+  honored (capped at 30s). Auth/bad-request class statuses including **415**
+  (400/401/403/404/405/410/415/422) are fatal and never retry.
+- Same-schema passthrough that gets 429/5xx cancels the consumed error body and
+  falls back to COMMON instead of piping an empty 200. Non-transient passthrough
+  failures return the original status (not a wrapped success).
+- Fetch abort is TTFB-only (`ASX_PROXY_TTFB_TIMEOUT_MS`, default 120s). The timer
+  is cleared when headers arrive so long SSE bodies are not killed mid-stream.
+- Streaming tool-call fragments (`tool_call_delta`) are accumulated per index and
+  emitted as complete `tool_call` events at stream end.
+- Mid-stream upstream failures never surface as a 500: the proxy flushes
+  accumulated tool calls, appends the error as SSE text, and closes with `done`.
+  Client disconnects cancel the upstream read.
 
 ## Adding a Provider
 

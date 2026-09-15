@@ -43,7 +43,7 @@ flowchart LR
 | `responses` | codex |
 | `generateContent` | agy / gemini |
 | `chat-completions` | grok / xai / pi / zai |
-| `binary` | cursor, devin — **항상** COMMON 또는 전용 surface. passthrough 금지 |
+| `binary` | cursor (`AgentService/Run` HTTP/2), devin (`GetChatMessage` `connect+proto`) — **항상** COMMON 또는 전용 surface. passthrough 금지. Devin JSON chat은 415 |
 
 판정은 제공자 이름이 아니라 **요청 path** (`wireFamilyForPath`) vs **백엔드 credential 패밀리**.
 
@@ -224,6 +224,8 @@ npm run build
 - [ ] Shape 결정 (credential / backend / agent / full) — 불필요한 어댑터를 만들지 않음
 - [ ] `docs/providers/<id>.md` 작성 (왜 + API + vault + COMMON 손실)
 - [ ] `docs/providers/README.md` 표, `PROVIDER_MATRIX.md`, 필요하면 `ARCHITECTURE.md` / README 표
+- [ ] 바이너리 와이어면 JSON 415 / 가짜 에러(Devin `resource_exhausted`)를 문서에 명시
+- [ ] 라이브 조합은 `scripts/live-matrix.mjs` + [`MATRIX_LIVE_REPORT.md`](./MATRIX_LIVE_REPORT.md)
 - [ ] 시크릿을 샘플·로그·커밋에 넣지 않음
 
 ### Credential

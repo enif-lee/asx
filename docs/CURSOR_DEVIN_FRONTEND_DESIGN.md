@@ -1,6 +1,9 @@
 # `asx cursor` / `asx devin` Frontend 지원 설계
 
-> 상태: Phase 1·2 구현됨 (`asx cursor` / `asx devin`). proto field number는 CLI 필드명 순서 기반 best-effort — 라이브 캡처로 확정 필요. 근거는 `docs/PROVIDER_MATRIX.md`와 두 CLI 바이너리 역분석 결과.
+> 상태: Phase 1·2 구현됨 (`asx cursor` / `asx devin`). 2026-09-14 라이브 매트릭스 66/66.
+> **Devin 백엔드** `GetChatMessage` 필드 번호는 CLI 3000.10.21 트래픽으로 확정 (`src/proxy/adapters/devin.ts`). JSON chat은 415 / 가짜 `resource_exhausted`.
+> **Devin 프론트엔드** `/exa.*` synthetic RPC와 `devin-agent` proto 번호는 여전히 이름 순서 best-effort (게이트웨이는 JSON도 받음).
+> 근거는 `docs/PROVIDER_MATRIX.md`, `docs/providers/devin.md`, 두 CLI 바이너리 역분석.
 > 핵심 결론: **둘 다 기술적으로 가능**하지만 접근 방식이 완전히 다르다.
 > - cursor: 별도 배포판 `agent-local`이 커스텀 endpoint를 **공식 지원** → asx는 env 주입만 하면 됨 (기존 harness 패턴).
 > - devin: `credentials.toml`의 `api_server_url`로 리디렉션 가능하지만, asx가 **Connect-RPC 서버를 직접 구현**해야 함 (신규 agent adapter + proto codec + RPC surface).
@@ -153,9 +156,9 @@ CLI가 호출하는 RPC 표면 (바이너리 strings + asx backend 지식 기반
 ### 2.3 wire codec
 
 - transport: Connect-RPC server-streaming. envelope = `flags(1B) + len(4B BE) + payload`; 종료 프레임 flag `0x02` + JSON trailer.
-- content-type: CLI(Rust/prost)는 `application/connect+proto` 송신 추정. Connect-JSON 강제 수단 없음 → **proto (de)serialization 필요**.
-- 재사용 자산: `src/proxy/adapters/cursor-proto.ts`의 minimal codec이 이미 범용 — `encodeField`, `decodeFields`, `splitFrames`, `frameMessage` 그대로 사용 가능.
-- 스키마: 필드명 대부분이 바이너리에 평문(`model_uid`, `chat_model_name`, `max_output_tokens`, `supports_tool_calls`, `interleave_thinking`, `delta_tokens`, `finish_reason` 등). field number는 (a) 바이너리 내 embedded descriptor 추출, (b) 실 트래픽 캡처(`WINDSURF_API_SERVER_URL`→로깅 프록시), (c) lenient decode(field number 기반 추정 + PoC 반복)로 확보.
+- content-type: **upstream `GetChatMessage`는 `application/connect+proto`만**. 언프레임 JSON은 415. Connect-JSON은 200 + 가짜 `resource_exhausted`. Status/models RPC는 JSON을 받는다.
+- 재사용 자산: `src/proxy/adapters/cursor-proto.ts`의 minimal codec — `encodeField`(wire 0/1/2/5), `decodeFields`, `splitFrames`, `frameMessage`.
+- 스키마: **백엔드 요청/응답 필드 번호는 라이브 캡처로 확정** (`docs/providers/devin.md`). 프론트엔드 synthetic `/exa.*` 와 `devin-agent` 쪽 번호는 이름 순서 best-effort.
 - `translate_to_windsurf_protobuf` 심볼 존재 → CLI 내부에서 proto 변환 레이어 확인됨.
 
 ### 2.4 신규 `devinAgent` adapter (`src/proxy/adapters/devin-agent.ts`)
@@ -168,7 +171,7 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
   → COMMON events → ChatMessageResponse proto → Connect envelope 프레임 스트림
 ```
 
-모델 라우팅: `GetCliModelConfigs` 응답의 `ClientModelConfig.model_uid`에 virtual id를 넣으면 CLI picker에 계정별 모델이 그대로 노출되고, `GetChatMessage` 요청의 `modelOrAlias`로 돌아온다 → 기존 virtual-model 라우팅 로직 재사용.
+모델 라우팅: `GetCliModelConfigs` 응답의 `ClientModelConfig.model_uid`에 virtual id를 넣으면 CLI picker에 계정별 모델이 그대로 노출된다. 게이트웨이로 들어오는 JSON chat은 `modelOrAlias` / `model`을 본다. **upstream으로 나갈 때** 모델 id는 proto `f21` 문자열이다.
 
 `ClientModelConfig` 필수 필드 매핑안: `model_uid`(virtual id), `model_info.model_name`/`chat_model_name`, `model_info.max_output_tokens`, `model_features.supports_tool_calls=true`, `allowed_tiers`/`is_recommended` 등 display 필드. PoC로 최소 필드셋 확정.
 
@@ -222,14 +225,16 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
 
 ### Phase 2 — `asx devin` (서버 구현)
 
-- [x] proto 스키마 주석 (`src/gateway/devin-rpc.ts` — field number는 이름 순서 best-effort)
+- [x] proto 스키마 주석 (`src/gateway/devin-rpc.ts` — frontend field number는 이름 순서 best-effort)
 - [x] Connect-RPC surface: `src/gateway/devin-rpc.ts` — envelope codec + 라우팅
 - [x] `devinAgent` adapter: ChatMessage → COMMON parse, COMMON → ChatMessageResponse stream
+- [x] 백엔드 `devin.ts`: 라이브 캡처 기반 `connect+proto` 인코딩 + `f3`/`f9` 파서
 - [x] `GetCliModelConfigs` → virtual 모델 변환기
 - [x] `GetUserStatus`/`GetCliTeamSettings` synthetic 응답
 - [x] `HARNESS_IDS += 'devin'`, `getAgentBinary('devin')='devin'`, `injectDevinProxy()`
 - [x] stub RPCs + 미구현 메서드 graceful 응답
-- [x] 테스트: adapter/RPC 단위 + gateway GetChatMessage 통합 (라이브 캡처 재생은 미착수)
+- [x] 테스트: adapter/RPC 단위 + gateway GetChatMessage 통합
+- [x] 라이브 캡처로 backend field number 확정 (CLI 3000.10.21). 응답 tool-call 프레임 디코딩은 미착수
 
 ### Phase 3 — vault/배포
 
@@ -242,7 +247,7 @@ devin CLI → POST /exa.api_server_pb.ApiServerService/GetChatMessage (connect+p
 |---|---|---|
 | `agent-local` 바이너리 미배포/획득 불가 | 중간 | 호스트 first-launch에서 공식 Agent Local installer 실행; 실패 시 경로 안내. Path B(AgentService 서버)는 보류 |
 | agent-local wire 상세 (모델 목록, tool call 스키마, 컨텍스트 관리) | 중간 | PoC echo 서버로 관찰 후 조정 |
-| devin proto 스키마 RE 작업량 | 높음 | cursor-proto codec 재사용으로 절감; lenient decode로 최소 필드만 |
+| devin proto 스키마 RE 작업량 | 낮음(백엔드 확정) / 중간(프론트엔드) | backend field map은 캡처 완료. 응답 tool-call·`f31`은 후속 |
 | devin CLI 버전 게이팅 (`cli_allowed_version_constraint`) | 중간 | synthetic TeamConfig에서 미설정/허용 값 |
 | Cursor/Devin 측 프로토콜·배포 정책 변경 | 중간 | backend cursor adapter와 동일한 "experimental" 취급, 버전 고정 권고 |
 
