@@ -186,4 +186,37 @@ describe('injectProxyEndpoint', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('points agent-local at the gateway with authless dummy credentials', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-cursor-'));
+    const env: NodeJS.ProcessEnv = { ASX_ACTIVE_PROFILE: 'personal.codex' };
+    try {
+      await injectProxyEndpoint('cursor', env, 'http://127.0.0.1:8080', tmp, 'codex');
+      expect(env.CURSOR_CONFIG_DIR).toBe(path.join(tmp, 'cursor'));
+      expect(env.CURSOR_LOCAL_AGENT_BASE_URL).toBe('http://127.0.0.1:8080/v1');
+      expect(env.CURSOR_LOCAL_AGENT_API_KEY).toBe('asx-proxy-dummy');
+      expect(env.CURSOR_ENABLE_AUTHLESS).toBe('1');
+      expect(env.CURSOR_LOCAL_AGENT_MAX_RETRIES).toBe('1');
+      expect(env.AGENT_LOCAL_MODELS).toContain('gpt-5.6-sol');
+      expect(env.CURSOR_LOCAL_AGENT_HEADERS).toBe('X-ASX-Profile: personal.codex');
+      expect(fs.existsSync(path.join(tmp, 'cursor', 'cli-config.json'))).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('writes isolated Devin credentials.toml aimed at the gateway', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-devin-'));
+    const env: NodeJS.ProcessEnv = {};
+    try {
+      await injectProxyEndpoint('devin', env, 'http://127.0.0.1:8080', tmp, 'codex');
+      expect(env.XDG_DATA_HOME).toBe(path.join(tmp, 'xdg'));
+      expect(env.WINDSURF_API_SERVER_URL).toBe('http://127.0.0.1:8080');
+      const cred = fs.readFileSync(path.join(tmp, 'xdg', 'devin', 'credentials.toml'), 'utf8');
+      expect(cred).toContain('windsurf_api_key = "asx-proxy-dummy"');
+      expect(cred).toContain('api_server_url = "http://127.0.0.1:8080"');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

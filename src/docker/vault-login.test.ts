@@ -3,9 +3,12 @@ import {
   resolveVaultLoginPlan,
   performVaultLogin,
   missingBinaryError,
+  defaultWhichInVault,
+  vaultWhichArgv,
   VAULT_LOGIN_PATH,
   type VaultLoginIO,
 } from './vault-login.js';
+import { VAULT_HARNESS_PREFIX } from './container.js';
 import { resolveHarnessRecipe } from '../engine/harness-install.js';
 
 function io(overrides: Partial<VaultLoginIO> & Pick<VaultLoginIO, 'exec'>): VaultLoginIO {
@@ -29,14 +32,9 @@ describe('resolveVaultLoginPlan', () => {
     expect(xai).toEqual({ kind: 'oauth', argv: ['grok', 'login'], bin: 'grok' });
   });
 
-  it('runs codex login inside the vault', () => {
+  it('runs codex login --device-auth inside the vault', () => {
     const plan = resolveVaultLoginPlan('codex');
-    expect(plan.kind).toBe('oauth');
-    if (plan.kind === 'oauth') {
-      expect(plan.argv[0]).toBe('codex');
-      expect(plan.argv).toContain('login');
-      expect(plan.bin).toBe('codex');
-    }
+    expect(plan).toEqual({ kind: 'oauth', argv: ['codex', 'login', '--device-auth'], bin: 'codex' });
   });
 
   it('does not exec zai/glm login binaries', () => {
@@ -71,14 +69,13 @@ describe('performVaultLogin — shipped command path', () => {
     const grok = await performVaultLogin('grok', { vaultUser: 'alice', io: mock });
 
     expect(claude.argv).toEqual(['claude', 'auth', 'login']);
-    expect(codex.argv?.[0]).toBe('codex');
-    expect(codex.argv).toContain('login');
+    expect(codex.argv).toEqual(['codex', 'login', '--device-auth']);
     expect(grok.argv).toEqual(['grok', 'login']);
     // exec receives the which-resolved absolute path, not the bare bin name
     // (per-user installs like ~/.local/bin are off the exec PATH).
     expect(seen).toEqual([
       ['/usr/local/bin/claude', 'auth', 'login'],
-      ['/usr/local/bin/codex', 'login'],
+      ['/usr/local/bin/codex', 'login', '--device-auth'],
       ['/usr/local/bin/grok', 'login'],
     ]);
     expect([claude.code, codex.code, grok.code]).toEqual([0, 0, 0]);
@@ -200,6 +197,15 @@ describe('performVaultLogin — shipped command path', () => {
     expect(VAULT_LOGIN_PATH.split(':')).toContain('/opt/asx-harnesses/bin');
     expect(resolveHarnessRecipe('grok')).toMatchObject({ bin: 'grok', installer: 'grok-cli' });
   });
+
+  it('looks up vault bins without a login shell that resets PATH', () => {
+    const argv = vaultWhichArgv('claude');
+    expect(argv[0]).toBe('bash');
+    expect(argv[1]).toBe('-c');
+    expect(argv[1]).not.toBe('-lc');
+    expect(argv[2]).toContain(`${VAULT_HARNESS_PREFIX}/bin/claude`);
+    expect(argv[2]).toContain('$HOME/.local/bin/claude');
+  });
 });
 
 describe('performVaultLogin harness progress', () => {
@@ -286,20 +292,49 @@ describe('vault PATH inside a running container (optional)', () => {
     for (const bin of bins) {
       const { stdout, stderr } = await execFileAsync('docker', [
         'exec', '-u', 'root', '-e', `PATH=${VAULT_LOGIN_PATH}`,
-        'asx-vault', 'bash', '-lc', `command -v ${bin} || true`,
+        'asx-vault', ...vaultWhichArgv(bin),
       ], { timeout: 8000 }).catch((e: any) => ({ stdout: e.stdout || '', stderr: e.stderr || '' }));
       const found = (stdout || '').trim();
       if (!found) {
         // Image may not have baked this harness; PATH itself must still include /usr/local/bin.
         const { stdout: pathOut } = await execFileAsync('docker', [
           'exec', '-u', 'root', '-e', `PATH=${VAULT_LOGIN_PATH}`,
-          'asx-vault', 'bash', '-lc', 'echo $PATH',
+          'asx-vault', 'bash', '-c', 'echo $PATH',
         ], { timeout: 8000 });
         expect(pathOut).toContain('/usr/local/bin');
+        expect(pathOut).toContain(`${VAULT_HARNESS_PREFIX}/bin`);
       } else {
         expect(found.length).toBeGreaterThan(0);
       }
       void stderr;
+    }
+  });
+
+  it('finds npm-installed harness bins as the vault user after install', async () => {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    try {
+      await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], { timeout: 4000 });
+    } catch {
+      return;
+    }
+    let status = '';
+    try {
+      const { stdout } = await execFileAsync('docker', ['inspect', '--format', '{{.State.Status}}', 'asx-vault'], { timeout: 4000 });
+      status = stdout.trim();
+    } catch {
+      return;
+    }
+    if (status !== 'running') return;
+
+    for (const [bin, user] of [['claude', 'personal.claude'], ['codex', 'personal.codex']] as const) {
+      const { stdout } = await execFileAsync('docker', [
+        'exec', 'asx-vault', 'sh', '-c', `test -x ${VAULT_HARNESS_PREFIX}/bin/${bin} && echo yes || true`,
+      ], { timeout: 8000 }).catch(() => ({ stdout: '' }));
+      if (!stdout.includes('yes')) continue;
+      const found = await defaultWhichInVault(bin, user);
+      expect(found, `${bin} as ${user}`).toBe(`${VAULT_HARNESS_PREFIX}/bin/${bin}`);
     }
   });
 });

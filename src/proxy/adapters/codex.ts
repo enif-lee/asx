@@ -9,13 +9,14 @@
 //        response.output_item.added/done {item:{type:function_call,...}},
 //        response.function_call_arguments.delta {delta}, response.completed.
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolDef, StreamCtx } from '../types.js';
+import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
+import { responsesUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
-import { sseEvent as resp, sseHeaders, toText } from './util.js';
+import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
 
-const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
+export const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
 
-function extractAuth(cred: string): { token: string; account: string } {
+export function codexAuthFromCred(cred: string): { token: string; account: string } {
   try {
     const d = JSON.parse(cred);
     const t = d.tokens || d;
@@ -25,15 +26,39 @@ function extractAuth(cred: string): { token: string; account: string } {
   }
 }
 
-// COMMON tool defs -> Responses flat function tools.
+// COMMON tool defs -> Responses flat function tools. Provider-native builtins pass
+// through for the kinds Codex knows; the rest are dropped, never faked as functions.
 function toResponsesTools(tools?: CommonToolDef[]): any[] {
-  return (tools || []).map((t) => ({
-    type: 'function',
-    name: t.name,
-    description: t.description || '',
-    parameters: t.parameters || { type: 'object', properties: {} },
-    strict: t.strict ?? false,
-  }));
+  return (tools || [])
+    .map((t) => {
+      if (t.native) {
+        if (t.native.kind === 'web_search') return { type: 'web_search' };
+        if (t.native.kind === 'codex_builtin') return t.native.raw as any;
+        return null;
+      }
+      return {
+        type: 'function',
+        name: t.name,
+        description: t.description || '',
+        parameters: t.parameters || { type: 'object', properties: {} },
+        strict: t.strict ?? false,
+      };
+    })
+    .filter(Boolean);
+}
+
+// COMMON parts -> Responses content items (image parts become input_image/output_image).
+function responsesContent(parts: CommonPart[] | undefined, fallback: string, assistant: boolean): any[] {
+  const textType = assistant ? 'output_text' : 'input_text';
+  const imgType = assistant ? 'output_image' : 'input_image';
+  const items: any[] = [];
+  for (const p of parts || []) {
+    if (p.type === 'text' && p.text) items.push({ type: textType, text: p.text });
+    else if (p.type === 'image') items.push({ type: imgType, image_url: `data:${p.mime};base64,${p.data}` });
+    // thinking parts are Responses-internal reasoning items — dropped on rebuild
+  }
+  if (items.length) return items;
+  return [{ type: textType, text: fallback }];
 }
 
 // COMMON messages -> Responses `input` items, preserving tool calls/results so a
@@ -47,7 +72,8 @@ function messagesToInput(messages: CommonMessage[]): any[] {
       continue;
     }
     if (m.role === 'assistant' && m.toolCalls?.length) {
-      if (m.content) out.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: m.content }] });
+      const content = responsesContent(m.parts, m.content, true);
+      if (content.length) out.push({ type: 'message', role: 'assistant', content });
       for (const tc of m.toolCalls) {
         out.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments || '{}' });
       }
@@ -56,7 +82,7 @@ function messagesToInput(messages: CommonMessage[]): any[] {
     out.push({
       type: 'message',
       role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: [{ type: m.role === 'assistant' ? 'output_text' : 'input_text', text: m.content }],
+      content: responsesContent(m.parts, m.content, m.role === 'assistant'),
     });
   }
   return out;
@@ -64,7 +90,7 @@ function messagesToInput(messages: CommonMessage[]): any[] {
 
 export const codexBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
-    const { token, account } = extractAuth(cred);
+    const { token, account } = codexAuthFromCred(cred);
     // Codex Responses forbids role=system in `input` — system goes only in `instructions`.
     // Fold any system-role messages (some agents leave them in the array) into instructions.
     const sys = [req.system, ...req.messages.filter((m) => m.role === 'system').map((m) => m.content)]
@@ -108,8 +134,13 @@ export const codexBackend: BackendAdapter = {
       if (!payload || payload === '[DONE]') continue;
       let j: any;
       try { j = JSON.parse(payload); } catch { continue; }
+      const u = responsesUsage(j);
+      if (u) out.push({ type: 'usage', usage: u });
       if (j.type === 'response.output_text.delta' && typeof j.delta === 'string') {
         out.push({ type: 'text', text: j.delta });
+      } else if (j.type === 'response.reasoning_summary_text.delta' && typeof j.delta === 'string') {
+        // Reasoning summaries surface as thinking deltas; unsigned, so they never replay upstream.
+        out.push({ type: 'thinking_delta', text: j.delta });
       } else if (j.type === 'response.output_item.added' && j.item?.type === 'function_call') {
         // Opening fragment carries id + name (and sometimes complete args inline).
         out.push({
@@ -165,8 +196,8 @@ function responsesInputToMessages(input: any): CommonMessage[] {
     // Codex uses the `developer` role for instructions; COMMON has no such role, so fold
     // it into `system` (real Anthropic/chat backends reject an unknown "developer" role).
     const role = it.role === 'developer' ? 'system' : (it.role || 'user');
-    const content = Array.isArray(it.content) ? toText(it.content) : (it.content ?? it.text ?? '');
-    if (content) out.push({ role, content });
+    const { parts, text } = chatContentParts(it.content ?? it.text);
+    if (text || parts?.length) out.push({ role, content: text, ...(parts ? { parts } : {}) });
   }
   return out;
 }
@@ -192,7 +223,18 @@ function parseTools(tools: any): { defs?: CommonToolDef[]; namespaces?: string[]
       continue;
     }
     const fn = t.function || t;
-    if (!fn.name) continue; // skip built-in tools (web_search, etc.) with no function shape
+    if (!fn.name) {
+      // Built-in tools (web_search, image_generation, ...) have no function shape — keep
+      // the raw def as a native builtin so same-family backends can replay it and mapped
+      // kinds (web_search) survive cross-wire.
+      if (t.type && t.type !== 'function') {
+        defs.push({
+          name: t.name || t.type,
+          native: { kind: t.type === 'web_search' ? 'web_search' : 'codex_builtin', raw: t },
+        });
+      }
+      continue;
+    }
     defs.push({ name: fn.name, description: fn.description, parameters: fn.parameters, strict: t.strict ?? fn.strict });
   }
   return { defs: defs.length ? defs : undefined, namespaces: namespaces.length ? namespaces : undefined };
@@ -284,6 +326,10 @@ export const codexAgent: AgentAdapter = {
         + resp('response.function_call_arguments.done', { type: 'response.function_call_arguments.done', item_id: itemId, output_index: idx, arguments: args })
         + resp('response.output_item.done', { type: 'response.output_item.done', output_index: idx, item });
     }
+
+    // thinking_delta/image events have no agent-side carrier here — drop them.
+    // (Codex reasoning summaries require the reasoning item wrapper the agent did not ask for.)
+    if (ev.type === 'thinking_delta' || ev.type === 'image' || ev.type === 'tool_call_delta') return out;
 
     // done or error: surface any error text, ensure at least one well-formed item, then complete.
     if (ev.type === 'error') { out += openText(); ctx.acc = (ctx.acc || '') + `[asx-proxy] ${ev.message}`; }

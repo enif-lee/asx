@@ -1,6 +1,11 @@
 # ASX Proxy 프로토콜 표준화 확장
 
-> 상태: 설계안 (구현 전).
+> 상태: Phase 0–4 구현됨. same-schema passthrough, COMMON parts(image/thinking), native builtin 전부 라이브.
+> 2026-09 추가: Devin 백엔드 `application/connect+proto`(JSON 415), ZAI thinking 기본 off,
+> Claude identity + `User-Agent` 패스스루, `Retry-After` / 415 fatal / passthrough→COMMON 폴백.
+> 라이브 매트릭스: [`MATRIX_LIVE_REPORT.md`](./MATRIX_LIVE_REPORT.md) (66/66).
+> 구현: `src/proxy/wire-family.ts` (패밀리 판정), `src/proxy/passthrough.ts` (rewrite + byte pipe),
+> `src/proxy/server.ts` + `src/gateway/server.ts` (분기·count_tokens), 각 어댑터.
 > 대상: `src/proxy/types.ts`, `src/proxy/adapters/*`, `src/gateway/server.ts`.
 > 전제: hub-and-spoke COMMON은 유지한다. 프로바이더 쌍별 converter는 추가하지 않는다.
 
@@ -8,7 +13,7 @@
 
 ## 1. 왜 확장하나
 
-지금 추론은 항상 COMMON을 탄다.
+Phase 1 이전에는 추론이 항상 COMMON을 탔다. 아래는 그 손실을 기록한 문제 진술이다. 지금은 same-schema면 passthrough다.
 
 ```text
 agent.parseRequest → CommonRequest → backend.buildRequest
@@ -76,14 +81,16 @@ agy / gemini                  → generateContent
 grok / xai / pi               → chat-completions
 ```
 
-`sourceFamily === targetFamily`이면 passthrough. Cursor·Devin 백엔드는 전용 바이너리 와이어라 항상 COMMON(또는 기존 `executeRequest`).
+`sourceFamily === targetFamily`이면 passthrough. Cursor 백엔드(`AgentService/Run` HTTP/2)와 Devin 백엔드(`GetChatMessage` `connect+proto`)는 패밀리 `binary`라 항상 COMMON. Codex 비스트림은 ChatGPT가 stream-only라 passthrough를 포기하고 COMMON이 누적한다.
 
 passthrough가 하는 일만:
 
 - 가상 모델 id → 실제 upstream 모델
 - vault credential → `Authorization` / 프로바이더 필수 헤더
 - Codex면 ChatGPT URL·`chatgpt-account-id`·`originator` 등 백엔드 제약
-- Claude면 `claude-code` OAuth 헤더. 에이전트가 보낸 `thinking` / system / tools는 유지
+- Claude면 `claude-code` OAuth 헤더 + identity 시스템 블록 삽입 + 기본 `User-Agent: claude-code/2.1.69`. 에이전트가 보낸 `thinking` / tools / extra system은 유지
+- ZAI면 에이전트가 `thinking`을 안 보낸 한 `thinking: {type:'disabled'}` 주입
+- 429/5xx면 소비한 에러 바디를 파이프하지 않고 COMMON으로 폴백. 그 외 실패는 원 상태코드
 - 응답은 content-type이 에이전트가 기대하는 SSE면 바이트 통과. 비스트림이면 바디 통과
 - Claude `POST /v1/messages/count_tokens`는 같은 스키마일 때 upstream으로 전달
 
@@ -218,8 +225,9 @@ interface CommonResponse {
 | Codex backend build | 유지 | `input_image` | reasoning.effort만, signature 없음 | flatten 유지 | 알려진 Responses tool만 |
 | Gemini agent/backend | 유지 | `inlineData` | thought → thinking (서명 없음) | functionCall | drop |
 | Grok / Chat | 유지 | image_url → part | 없음. effort만 | function | `web_search`만 후보 |
-| ZAI backend | 유지 | 지원 시 | `thinking.type` ← effort | function | drop |
-| Cursor / Devin backend | 지금 수준 | 되면 part | 모델 param만 | function | drop |
+| ZAI backend | 유지 | 지원 시 | 기본 `disabled`. enabled는 명시 thinking 또는 effort | function | drop |
+| Cursor backend | 텍스트 | drop | 모델 param만 | MCP function | drop |
+| Devin backend | 평탄 텍스트 | drop | 요청 미전송 / 응답 `f9`→`thinking_delta` | 요청 `f10` 전송, 응답 tool 프레임은 아직 디코딩하지 않음 | drop |
 
 교차 Claude 백엔드 제약(현행 유지, 범위만 좁힘):
 
@@ -243,6 +251,13 @@ interface CommonResponse {
 `src/proxy/server.ts`(세션 프록시)도 같은 판정을 쓴다. 판정 함수는 한곳 (`sameWireFamily(source, target)`).
 
 로깅: `passthrough` 여부를 request 로그에 남긴다. 디버그할 때 COMMON 손실과 인증 실패를 가른다.
+
+재시도 (`fetchUpstreamWithRetry`):
+
+- 408/429/5xx 및 `backend.isRetryable` (ZAI 200+1305 등)만 재시도. 지수 백오프 + jitter.
+- `Retry-After` 존중, 상한 30s.
+- **415는 fatal** (Devin JSON chat이 여기로 떨어진다 — 재시도해도 안 열린다).
+- TTFB 타임아웃만 abort (`ASX_PROXY_TTFB_TIMEOUT_MS`, 기본 120s). 헤더가 오면 타이머를 풀어 긴 SSE를 유지.
 
 ## 7. 단계
 
@@ -328,6 +343,8 @@ interface CommonResponse {
 - `ARCHITECTURE.md`의 Proxy 절에 same-schema / COMMON 분기와 thinking 제약을 반영한다
 - `docs/ADDING_AGENT_OR_PROVIDER.md`에 “same-schema면 passthrough, 아니면 COMMON parts”를 한 줄 넣는다
 - `docs/PROVIDER_MATRIX.md` Frontend/Backend 칸에 passthrough 여부를 표시한다
+- 바이너리 와이어(Cursor HTTP/2, Devin `connect+proto`)는 JSON 가정으로 되돌리지 않는다
+- 라이브 조합을 바꿨으면 `docs/MATRIX_LIVE_REPORT.md`를 갱신한다
 
 ## 10. 하지 않을 대안
 

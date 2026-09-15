@@ -8,7 +8,9 @@ import {
   loadRoutePriority,
   normalizeRoutePriority,
   preferProvider,
+  reorderFamilyBackends,
   saveRoutePriority,
+  toggleModelBackend,
 } from './route-priority.js';
 
 describe('detectFamily', () => {
@@ -67,6 +69,20 @@ describe('route priority policy', () => {
     expect(p.models['gpt-5.6-sol'].backends[0]).toEqual({ id: 'cursor', enabled: true });
     expect(p.families.gpt.backends[0].id).toBe('codex');
   });
+
+  it('toggleModelBackend flips that provider on the model and turns routing on', () => {
+    const off = { ...defaultRoutePriority(), enabled: false };
+    const p = toggleModelBackend(off, 'gpt-5.6-sol', 'cursor');
+    expect(p.enabled).toBe(true);
+    expect(p.models['gpt-5.6-sol'].backends.find((b) => b.id === 'cursor')?.enabled).toBe(false);
+    const back = toggleModelBackend(p, 'gpt-5.6-sol', 'cursor');
+    expect(back.models['gpt-5.6-sol'].backends.find((b) => b.id === 'cursor')?.enabled).toBe(true);
+  });
+
+  it('reorderFamilyBackends moves a backend by index', () => {
+    const p = reorderFamilyBackends(defaultRoutePriority(), 'gpt', 0, 2);
+    expect(p.families.gpt.backends.map((b) => b.id)).toEqual(['cursor', 'devin', 'codex', 'agy']);
+  });
 });
 
 describe('route-priority persist', () => {
@@ -93,5 +109,17 @@ describe('route-priority persist', () => {
     expect(loaded.families.gpt.backends[0].id).toBe('cursor');
     expect(loaded.families.gpt.backends.find((b) => b.id === 'codex')?.enabled).toBe(false);
     expect(saved.families.claude.backends[0].id).toBe('claude');
+  });
+
+  it('round-trips catalog visibility overrides', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-prio-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'route-priority.json');
+    saveRoutePriority({
+      ...defaultRoutePriority(),
+      catalog: { 'Claude-Sonnet-4.6': true, 'gpt-5.6-sol': false },
+    }, file);
+    const loaded = loadRoutePriority(file);
+    expect(loaded.catalog).toEqual({ 'claude-sonnet-4.6': true, 'gpt-5.6-sol': false });
   });
 });

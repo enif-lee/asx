@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getAsxConfigDir, ensureDirFor } from '../utils/platform.js';
+import { normalizeCatalog } from './model-catalog.js';
 
 export const ROUTE_FAMILIES = ['gpt', 'claude', 'grok', 'swe', 'cursor', 'glm', 'kimi', 'gemini', 'other'] as const;
 export type RouteFamily = (typeof ROUTE_FAMILIES)[number];
@@ -20,6 +21,8 @@ export interface RoutePriorityPolicy {
   families: Record<RouteFamily, RouteFamilyPref>;
   /** Per-model overrides, keyed by lowercase real_model. */
   models: Record<string, RouteFamilyPref>;
+  /** Catalog visibility overrides. Absent = release-date default (6 months). */
+  catalog?: Record<string, boolean>;
 }
 
 export const FAMILY_LABELS: Record<RouteFamily, string> = {
@@ -57,7 +60,7 @@ export function defaultFamilyPref(family: RouteFamily): RouteFamilyPref {
 export function defaultRoutePriority(): RoutePriorityPolicy {
   const families = {} as Record<RouteFamily, RouteFamilyPref>;
   for (const f of ROUTE_FAMILIES) families[f] = defaultFamilyPref(f);
-  return { enabled: true, families, models: {} };
+  return { enabled: true, families, models: {}, catalog: {} };
 }
 
 export function detectFamily(modelId: string): RouteFamily {
@@ -109,7 +112,7 @@ export function normalizeRoutePriority(raw: any): RoutePriorityPolicy {
       models[key] = mergeFamily(defaults.families[family], v);
     }
   }
-  return { enabled: raw.enabled !== false, families, models };
+  return { enabled: raw.enabled !== false, families, models, catalog: normalizeCatalog(raw.catalog) };
 }
 
 export function routePriorityPath(): string {
@@ -139,7 +142,44 @@ export function prefForModel(policy: RoutePriorityPolicy, modelId: string): Rout
   return policy.models[id] || policy.families[family];
 }
 
-/** Move `provider` to the front of this model's override (copying family defaults if needed). */
+/** Flip a provider on this model's override. Turns routing on so the chip state is visible. */
+export function toggleModelBackend(policy: RoutePriorityPolicy, modelId: string, provider: string): RoutePriorityPolicy {
+  const id = modelId.toLowerCase();
+  const prov = provider.toLowerCase();
+  const current = prefForModel(policy, id);
+  const backends = current.backends.map((b) => ({ ...b }));
+  const hit = backends.find((b) => b.id === prov);
+  if (hit) hit.enabled = !hit.enabled;
+  else backends.push({ id: prov, enabled: false });
+  return {
+    ...policy,
+    enabled: true,
+    models: {
+      ...policy.models,
+      [id]: { enabled: true, backends },
+    },
+  };
+}
+
+export function reorderFamilyBackends(
+  policy: RoutePriorityPolicy,
+  family: string,
+  from: number,
+  to: number,
+): RoutePriorityPolicy {
+  const fam = policy.families[family as RouteFamily];
+  if (!fam) return policy;
+  const n = fam.backends.length;
+  if (from === to || from < 0 || to < 0 || from >= n || to >= n) return policy;
+  const backends = fam.backends.map((b) => ({ ...b }));
+  const [item] = backends.splice(from, 1);
+  backends.splice(to, 0, item);
+  return {
+    ...policy,
+    families: { ...policy.families, [family]: { ...fam, backends } },
+  };
+}
+
 export function preferProvider(policy: RoutePriorityPolicy, modelId: string, provider: string): RoutePriorityPolicy {
   const id = modelId.toLowerCase();
   const prov = provider.toLowerCase();

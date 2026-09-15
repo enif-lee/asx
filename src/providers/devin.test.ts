@@ -3,23 +3,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ saved: null as string | null, accounts: [] as Array<{ name: string; email?: string }> }));
-
-vi.mock('../storage/secure-store.js', () => ({
-  getSecret: vi.fn(async () => state.saved),
-  setSecret: vi.fn(async (_p: string, _n: string, value: string) => { state.saved = value; }),
+const state = vi.hoisted(() => ({
+  vaultRead: null as string | null,
+  vaultUser: 'personal.devin' as string | null,
+  execCalls: [] as Array<{ cmd: string[]; user?: string }>,
+  failExec: false,
 }));
 
 vi.mock('../storage/account-store.js', () => ({
-  addAccount: vi.fn((a: { name: string; email?: string }) => { state.accounts.push(a); }),
+  addAccount: vi.fn(),
   setActive: vi.fn(),
+  getAccountByName: vi.fn((_name: string) => (
+    state.vaultUser
+      ? { provider: 'devin', name: _name, profileType: 'vault', vaultUser: state.vaultUser }
+      : null
+  )),
 }));
 
-vi.mock('node:child_process', () => ({
-  execFileSync: vi.fn(),
+vi.mock('../docker/credentials.js', () => ({
+  readVaultCredential: vi.fn(async () => state.vaultRead),
+  writeVaultCredential: vi.fn(async () => {}),
 }));
 
-import { execFileSync } from 'node:child_process';
+vi.mock('../docker/container.js', () => ({
+  execInVault: vi.fn(async (cmd: string[], opts: any = {}) => {
+    state.execCalls.push({ cmd, user: opts?.user });
+    if (state.failExec) throw new Error('ENOENT');
+    return { code: 0, stdout: '', stderr: '' };
+  }),
+}));
 
 import {
   devinAdapter,
@@ -61,16 +73,16 @@ function statusBody(over: Record<string, any> = {}) {
   };
 }
 
-describe('devin credentials file', () => {
-  const tmpDirs: string[] = [];
-  const prevXdgData = process.env.XDG_DATA_HOME;
+function resetState() {
+  state.vaultRead = null;
+  state.vaultUser = 'personal.devin';
+  state.execCalls = [];
+  state.failExec = false;
+}
+
+describe('devin credentials (vault-only)', () => {
   afterEach(() => {
-    state.saved = null;
-    state.accounts = [];
-    for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
-    tmpDirs.length = 0;
-    if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME;
-    else process.env.XDG_DATA_HOME = prevXdgData;
+    resetState();
     vi.restoreAllMocks();
   });
 
@@ -91,46 +103,40 @@ describe('devin credentials file', () => {
     expect(devinServerUrlFromCred('api_server_url = "https://x.example.com///"')).toBe('https://x.example.com');
   });
 
-  it('loads the native credentials file honoring XDG_DATA_HOME', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-'));
-    tmpDirs.push(dir);
-    fs.mkdirSync(path.join(dir, 'devin'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'devin', 'credentials.toml'), TOML);
-    process.env.XDG_DATA_HOME = dir;
+  it('reads usage from the vault container credential', async () => {
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(statusBody()), { status: 200 }));
     try {
-      await devinAdapter.loadCurrent('personal.devin');
-      expect(state.saved).toBe(TOML);
-      expect(state.accounts[0]).toMatchObject({ name: 'personal.devin', email: 'enif.lee@gmail.com' });
-      expect(fetchSpy).toHaveBeenCalledWith(
-        expect.stringContaining('/exa.seat_management_pb.SeatManagementService/GetUserStatus'),
-        expect.any(Object),
-      );
+      const usage = await devinAdapter.getUsage!('personal.devin');
+      expect(usage).toContain('plan=Pro');
+      expect(usage).toContain('daily:');
+      expect(usage).toContain('weekly:');
     } finally {
       fetchSpy.mockRestore();
     }
   });
 
-  it('fails loudly when not logged in', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-devin-'));
-    tmpDirs.push(dir);
-    process.env.XDG_DATA_HOME = dir;
-    await expect(devinAdapter.loadCurrent('x.devin')).rejects.toThrow(/devin auth login/);
+  it('reports no stored credential when the vault is empty', async () => {
+    state.vaultRead = null;
+    await expect(devinAdapter.getUsage!('personal.devin')).resolves.toBe('No stored credential for this account.');
+    await expect(devinAdapter.getUsage!()).resolves.toBe('No stored credential for this account.');
   });
 
   it('uses devin auth login as the CLI login command', () => {
     expect(devinAdapter.getLoginCommand?.()).toEqual(['devin', 'auth', 'login']);
   });
 
-  it('never reports expiry (rejected sessions surface login hints)', async () => {
-    await expect(devinAdapter.isExpired!('x')).resolves.toBe(false);
+  it('exposes no host snapshot APIs', () => {
+    expect(devinAdapter.loadCurrent).toBeUndefined();
+    expect(devinAdapter.getCurrentCredential).toBeUndefined();
+    expect(devinAdapter.getCurrentEmail).toBeUndefined();
+    expect(devinAdapter.clearCurrent).toBeUndefined();
   });
 });
 
 describe('devin usage', () => {
   afterEach(() => {
-    state.saved = null;
-    state.accounts = [];
+    resetState();
     vi.restoreAllMocks();
   });
 
@@ -170,7 +176,7 @@ describe('devin usage', () => {
   });
 
   it('fetches live status for getUsage', async () => {
-    state.saved = TOML;
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(statusBody()), { status: 200 }));
     try {
       const usage = await devinAdapter.getUsage!('personal.devin');
@@ -186,17 +192,17 @@ describe('devin usage', () => {
   });
 
   it('surfaces a login hint when the session is rejected', async () => {
-    state.saved = TOML;
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 401 }));
     try {
-      await expect(devinAdapter.getUsage!('a')).resolves.toMatch(/devin auth login/);
+      await expect(devinAdapter.getUsage!('a')).resolves.toMatch(/asx login devin/);
     } finally {
       fetchSpy.mockRestore();
     }
   });
 
   it('exposes structured quotas with day/week-derived starts', async () => {
-    state.saved = TOML;
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(statusBody()), { status: 200 }));
     try {
       await expect(devinAdapter.getQuotas!('personal.devin')).resolves.toEqual([
@@ -209,17 +215,15 @@ describe('devin usage', () => {
   });
 
   it('returns empty quotas without a usable key', async () => {
-    state.saved = null;
+    state.vaultRead = null;
     await expect(devinAdapter.getQuotas!('a')).resolves.toEqual([]);
   });
 });
 
 describe('devin refresh', () => {
   afterEach(() => {
-    state.saved = null;
-    state.accounts = [];
+    resetState();
     vi.restoreAllMocks();
-    vi.mocked(execFileSync).mockReset();
   });
 
   function liveStatus() {
@@ -238,7 +242,7 @@ describe('devin refresh', () => {
   }
 
   it('detects expiry only on auth rejection', async () => {
-    state.saved = TOML;
+    state.vaultRead = TOML;
     let fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 401 }));
     await expect(devinAdapter.isExpired!('a')).resolves.toBe(true);
     fetchSpy.mockRestore();
@@ -251,55 +255,42 @@ describe('devin refresh', () => {
     await expect(devinAdapter.isExpired!('a')).resolves.toBe(false);
     fetchSpy.mockRestore();
 
-    state.saved = null;
+    state.vaultRead = null;
     await expect(devinAdapter.isExpired!('a')).resolves.toBe(false);
   });
 
-  it('validates the staged session via the CLI and reports alive', async () => {
-    state.saved = TOML;
-    const seen: Array<{ file: string; args: string[]; env: any }> = [];
-    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], opts: any) => {
-      seen.push({ file, args, env: opts?.env });
-      return '';
-    }) as any);
-    const before = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('asx-devin-refresh-'));
+  it('triggers devin auth status inside the vault and reports alive', async () => {
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(liveStatus());
     try {
       const r = await devinAdapter.refresh!('a');
       expect(r.ok).toBe(true);
       expect(r.message).toMatch(/alive/);
-      expect(seen).toHaveLength(1);
-      expect(seen[0].file).toBe('devin');
-      expect(seen[0].args).toEqual(['auth', 'status']);
-      expect(seen[0].env.XDG_DATA_HOME).toContain('asx-devin-refresh-');
-      // Staged credential home is cleaned up.
-      const after = fs.readdirSync(os.tmpdir()).filter((d) => d.startsWith('asx-devin-refresh-'));
-      expect(after).toEqual(before);
+      expect(state.execCalls).toHaveLength(1);
+      expect(state.execCalls[0].cmd).toEqual(['devin', 'auth', 'status']);
+      expect(state.execCalls[0].user).toBe('personal.devin');
     } finally {
       fetchSpy.mockRestore();
     }
   });
 
-  it('adopts a key rotated by the CLI trigger', async () => {
-    state.saved = TOML;
-    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], opts: any) => {
-      const staged = path.join(opts.env.XDG_DATA_HOME, 'devin', 'credentials.toml');
-      fs.writeFileSync(staged, TOML.replace('devin-session-test-key', 'devin-session-rotated'));
-      return '';
-    }) as any);
+  it('adopts a key rotated inside the vault', async () => {
+    const { readVaultCredential } = await import('../docker/credentials.js');
+    vi.mocked(readVaultCredential)
+      .mockResolvedValueOnce(TOML)
+      .mockResolvedValue(TOML.replace('devin-session-test-key', 'devin-session-rotated'));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(liveStatus());
     try {
       const r = await devinAdapter.refresh!('a');
       expect(r.ok).toBe(true);
       expect(r.message).toMatch(/adopted rotated/);
-      expect(state.saved).toContain('devin-session-rotated');
     } finally {
       fetchSpy.mockRestore();
     }
   });
 
   it('reports disconnected when the session is rejected', async () => {
-    state.saved = TOML;
+    state.vaultRead = TOML;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 401 }));
     try {
       const r = await devinAdapter.refresh!('a');
@@ -311,9 +302,9 @@ describe('devin refresh', () => {
     }
   });
 
-  it('stays resilient when the CLI binary is missing', async () => {
-    state.saved = TOML;
-    vi.mocked(execFileSync).mockImplementation(() => { throw new Error('ENOENT'); });
+  it('stays resilient when the in-vault CLI trigger fails', async () => {
+    state.vaultRead = TOML;
+    state.failExec = true;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(liveStatus());
     try {
       const r = await devinAdapter.refresh!('a');
@@ -421,7 +412,7 @@ describe('devin refresh', () => {
   });
 
   it('fails fast without a stored credential', async () => {
-    state.saved = null;
+    state.vaultRead = null;
     const r = await devinAdapter.refresh!('a');
     expect(r.ok).toBe(false);
   });

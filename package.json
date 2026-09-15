@@ -40,7 +40,7 @@
   ],
   "author": "",
   "license": "MIT",
-  "description": "Cross-platform multi-account switcher for Claude Code, Codex, Cursor, Grok, Z.AI, Devin and more. Credentials in OS keychain, non-destructive login, instant switch, usage via list -u. (asx = as eXtended)",
+  "description": "Cross-platform multi-account switcher for Claude Code, Codex, Cursor, Grok, Z.AI, Devin and more. Vault-only credentials, local gateway proxy, usage via list -u. (asx = as eXtended)",
   "dependencies": {
     "@inquirer/prompts": "^8.5.2",
     "@radix-ui/react-slot": "^1.3.3",

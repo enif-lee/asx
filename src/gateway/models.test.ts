@@ -9,7 +9,9 @@ import {
   humanModelName,
   presentedModelLabel,
   sortVirtualModelsByLabel,
+  visibleVirtualModels,
 } from './models.js';
+import { defaultRoutePriority } from './route-priority.js';
 import { clearRemoteModelCache } from '../proxy/models.js';
 
 describe('Virtual Models Routing & Parsing', () => {
@@ -107,6 +109,15 @@ describe('presented model labels', () => {
       realModel: 'glm-5.3',
     });
   });
+
+  it('hides catalog-disabled models from the picker list', () => {
+    const models = buildVirtualModelsFrom(
+      [{ name: 'ed.codex', provider: 'codex' }],
+      () => [{ id: 'gpt-5.6-sol' }, { id: 'gpt-5.2' }],
+    );
+    const visible = visibleVirtualModels(models, { ...defaultRoutePriority(), catalog: { 'gpt-5.2': false } });
+    expect(visible.map((m) => m.realModel)).toEqual(['gpt-5.6-sol']);
+  });
 });
 
 describe('virtual model union', () => {
@@ -137,6 +148,19 @@ describe('virtual model union', () => {
     expect(ordered[0]).toBe('personal.codex GPT 5.6 Sol');
     expect(ordered).toContain('personal.grok Grok 4.5');
     expect(ordered).toContain('personal.zai GLM5.2');
+  });
+
+  it('does not expose frontend-only pi accounts as backend models', () => {
+    const models = buildVirtualModelsFrom(
+      [
+        { name: 'personal', provider: 'pi' },
+        { name: 'personal.grok', provider: 'grok' },
+      ],
+      (provider) => provider === 'pi'
+        ? [{ id: 'asx-proxy' }]
+        : [{ id: 'grok-4.5' }],
+    );
+    expect(models.map((m) => m.id)).toEqual(['personal.grok Grok 4.5']);
   });
 
   it('tries every account credential instead of stopping at the first provider failure', async () => {

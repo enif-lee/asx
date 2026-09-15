@@ -1,124 +1,98 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   stored: JSON.stringify({ tokens: { access_token: 'expired', refresh_token: 'refresh' } }),
   refreshed: JSON.stringify({ email: 'fresh@example.com', tokens: { access_token: 'fresh', refresh_token: 'refresh' } }),
-  saved: null as string | null,
-  calls: [] as Array<{ cmd: string; envHome?: string }>,
-}));
-
-vi.mock('node:child_process', async () => {
-  const fs = await import('node:fs');
-  const path = await import('node:path');
-  return {
-    execSync: vi.fn((cmd: string, opts: any = {}) => {
-      state.calls.push({ cmd, envHome: opts.env?.CODEX_HOME });
-      if (!opts.env?.CODEX_HOME) throw new Error('missing CODEX_HOME');
-      // Native Codex refreshes auth.json in place inside its CODEX_HOME.
-      fs.writeFileSync(path.join(opts.env.CODEX_HOME, 'auth.json'), state.refreshed);
-      return '';
-    }),
-  };
-});
-
-vi.mock('../storage/secure-store.js', () => ({
-  getSecret: vi.fn(async () => state.stored),
-  setSecret: vi.fn(async (_provider: string, _name: string, value: string) => {
-    state.saved = value;
-  }),
+  vaultRead: null as string | null,
+  vaultUser: 'personal.codex',
+  execCalls: [] as Array<{ cmd: string[]; user?: string }>,
 }));
 
 vi.mock('../storage/account-store.js', () => ({
   addAccount: vi.fn(),
+  getAccountByName: vi.fn((_name: string) => (
+    state.vaultUser
+      ? { provider: 'codex', name: _name, profileType: 'vault', vaultUser: state.vaultUser }
+      : null
+  )),
+}));
+
+vi.mock('../docker/credentials.js', () => ({
+  readVaultCredential: vi.fn(async () => state.vaultRead),
+  writeVaultCredential: vi.fn(async () => {}),
+}));
+
+vi.mock('../docker/container.js', () => ({
+  execInVault: vi.fn(async (cmd: string[], opts: any = {}) => {
+    state.execCalls.push({ cmd, user: opts.user });
+    // In-vault Codex refreshes auth.json in place.
+    state.vaultRead = state.refreshed;
+    return { code: 0, stdout: '', stderr: '' };
+  }),
 }));
 
 import { codexAdapter, codexWindowLabel, mapCodexQuotas } from './codex.js';
 
-function configDir(home: string): string {
-  if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'asx');
-  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'asx');
-  return path.join(home, '.config', 'asx');
-}
-
-describe('codex refresh (in-place, profile home is the SSOT)', () => {
-  let home: string;
-  let profileHome: string;
-  let prevHome: string | undefined;
-  let prevAppData: string | undefined;
-  let prevXdg: string | undefined;
-  let prevCodexHome: string | undefined;
-
-  beforeEach(() => {
-    home = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-codex-'));
-    prevHome = process.env.HOME;
-    prevAppData = process.env.APPDATA;
-    prevXdg = process.env.XDG_CONFIG_HOME;
-    prevCodexHome = process.env.CODEX_HOME;
-    process.env.HOME = home;
-    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
-    process.env.XDG_CONFIG_HOME = path.join(home, '.config');
-    // Simulate a stored account: the profile home already holds the credential.
-    profileHome = path.join(configDir(home), 'profiles', 'codex-acct');
-    fs.mkdirSync(profileHome, { recursive: true });
-    fs.writeFileSync(path.join(profileHome, 'auth.json'), state.stored);
+describe('codex login command', () => {
+  it('uses device-auth so vault login does not need a browser on the container', () => {
+    expect(codexAdapter.getLoginCommand?.()).toEqual(['codex', 'login', '--device-auth']);
   });
 
+  it('exposes no host snapshot APIs', () => {
+    expect(codexAdapter.loadCurrent).toBeUndefined();
+    expect(codexAdapter.getCurrentCredential).toBeUndefined();
+    expect(codexAdapter.getCurrentEmail).toBeUndefined();
+    expect(codexAdapter.clearCurrent).toBeUndefined();
+  });
+});
+
+describe('codex refresh (in-vault, container auth.json is the SSOT)', () => {
   afterEach(() => {
-    state.saved = null;
-    state.calls = [];
-    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
-    if (prevAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = prevAppData;
-    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-    if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
-    fs.rmSync(home, { recursive: true, force: true });
+    state.vaultRead = state.stored;
+    state.vaultUser = 'personal.codex';
+    state.execCalls = [];
+    vi.unstubAllGlobals();
   });
 
-  it('refreshes in the profile home and leaves an unrelated shared default untouched', async () => {
-    const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-codex-shared-'));
-    const sharedAuth = path.join(sharedHome, 'auth.json');
-    fs.writeFileSync(sharedAuth, 'shared'); // different from the stored profile cred
-    process.env.CODEX_HOME = sharedHome;
+  it('refreshes inside the vault container as the vault user', async () => {
+    state.vaultRead = state.stored;
 
-    try {
-      const result = await codexAdapter.refresh!('acct');
+    const result = await codexAdapter.refresh!('acct');
 
-      expect(result.ok).toBe(true);
-      // Refresh happened in the profile home (the SSOT), not a temp dir.
-      expect(state.calls).toHaveLength(1);
-      expect(state.calls[0].cmd).toBe('codex doctor --summary');
-      expect(state.calls[0].envHome).toBe(profileHome);
-      expect(fs.readFileSync(path.join(profileHome, 'auth.json'), 'utf8')).toBe(state.refreshed);
-      // The unrelated shared default is left alone.
-      expect(fs.readFileSync(sharedAuth, 'utf8')).toBe('shared');
-    } finally {
-      fs.rmSync(sharedHome, { recursive: true, force: true });
-    }
+    expect(result.ok).toBe(true);
+    expect(result.message).toMatch(/in-vault/);
+    expect(state.execCalls).toHaveLength(1);
+    expect(state.execCalls[0].cmd).toEqual(['codex', 'doctor', '--summary']);
+    expect(state.execCalls[0].user).toBe('personal.codex');
+    expect(state.vaultRead).toBe(state.refreshed);
   });
 
-  it('also updates the shared default when it holds the same (now stale) credential', async () => {
-    const sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-codex-shared-'));
-    const sharedAuth = path.join(sharedHome, 'auth.json');
-    fs.writeFileSync(sharedAuth, state.stored); // matches the profile's old cred
-    process.env.CODEX_HOME = sharedHome;
+  it('fails cleanly when the vault has no credential', async () => {
+    state.vaultRead = null;
 
-    try {
-      const result = await codexAdapter.refresh!('acct');
+    const result = await codexAdapter.refresh!('acct');
 
-      expect(result.ok).toBe(true);
-      expect(fs.readFileSync(path.join(profileHome, 'auth.json'), 'utf8')).toBe(state.refreshed);
-      expect(fs.readFileSync(sharedAuth, 'utf8')).toBe(state.refreshed);
-    } finally {
-      fs.rmSync(sharedHome, { recursive: true, force: true });
-    }
+    expect(result.ok).toBe(false);
+    expect(result.needsRelogin).toBe(true);
+    expect(state.execCalls).toHaveLength(0);
+  });
+
+  it('fails cleanly for accounts without a vault user', async () => {
+    state.vaultRead = state.stored;
+    state.vaultUser = null;
+
+    const result = await codexAdapter.refresh!('acct');
+
+    expect(result.ok).toBe(false);
   });
 });
 
 describe('codex window labels (from limit_window_seconds)', () => {
   afterEach(() => {
+    state.vaultRead = state.stored;
+    state.vaultUser = 'personal.codex';
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('labels 18000s as 5h and 604800s as 7d', () => {
@@ -129,6 +103,7 @@ describe('codex window labels (from limit_window_seconds)', () => {
   });
 
   it('renders Pro shape (weekly primary, null secondary) as 7d only', async () => {
+    state.vaultRead = state.stored;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       plan_type: 'pro',
       rate_limit: {
@@ -149,6 +124,7 @@ describe('codex window labels (from limit_window_seconds)', () => {
   });
 
   it('renders Plus shape (5h primary + 7d secondary) as both windows', async () => {
+    state.vaultRead = state.stored;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       plan_type: 'plus',
       rate_limit: {
@@ -166,6 +142,12 @@ describe('codex window labels (from limit_window_seconds)', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('reports no stored credential when the vault is empty', async () => {
+    state.vaultRead = null;
+    const usage = await codexAdapter.getUsage!('acct');
+    expect(usage).toBe('No stored credential for this account.');
   });
 
   it('maps payloads to structured quotas with real window starts', () => {
@@ -188,6 +170,7 @@ describe('codex window labels (from limit_window_seconds)', () => {
   });
 
   it('exposes structured quotas from the live endpoint', async () => {
+    state.vaultRead = state.stored;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       plan_type: 'pro',
       rate_limit: {

@@ -61,6 +61,13 @@ describe('cursor-proto codec', () => {
     expect(frames[1].payload).toHaveLength(100);
     expect(errors).toEqual([{ code: 'invalid_argument', message: 'nope' }]);
     expect(rest).toHaveLength(2); // partial tail preserved
+
+    const okTrailer = new Uint8Array(7);
+    okTrailer[0] = 0x02;
+    okTrailer[4] = 2;
+    okTrailer[5] = 0x7b; // {
+    okTrailer[6] = 0x7d; // }
+    expect(splitFrames(okTrailer).errors).toEqual([]);
   });
 
   it('decodes protobuf Value JSON (scalars, struct, list)', () => {
@@ -209,6 +216,12 @@ describe('cursor run response', () => {
     const second = parser.push(frame); // identical replay
     expect(first).toEqual([{ type: 'tool_call_delta', index: 0, id: 'call_1', name: 't', argsDelta: '{}' }]);
     expect(second).toEqual([]);
+  });
+
+  it('flushes a done event when the cursor stream closes without one', () => {
+    const parser = new CursorRunParser();
+    expect(parser.flush()).toEqual([{ type: 'done' }]);
+    expect(parser.flush()).toEqual([]);
   });
 });
 

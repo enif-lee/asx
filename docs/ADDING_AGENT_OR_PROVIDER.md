@@ -1,204 +1,270 @@
 # Adding an Agent or Provider
 
-This guide lists the implementation points for adding a new provider, a new native agent, or both.
+새 제공자·하네스를 넣을 때 이 체크리스트를 따른다. 이미 있는 제공자의 API/이유 설명은 [`docs/providers/`](./providers/README.md). 와이어 표준의 배경은 [`PROXY_PROTOCOL.md`](./PROXY_PROTOCOL.md). 타입 소스는 `src/proxy/types.ts`.
 
-ASX has three separate concerns:
+ASX는 세 층을 나눈다.
 
 ```mermaid
 flowchart LR
-  Profile["Profile home<br/>credential/profile"]
-  Agent["Native agent<br/>CLI process"]
-  Backend["Backend provider<br/>upstream API"]
-  Proxy["ASX Proxy<br/>wire conversion"]
+  Profile["Profile / vault credential"]
+  Agent["Host native CLI"]
+  Backend["Upstream API"]
+  Proxy["Gateway proxy"]
 
-  Profile --> Agent
-  Agent -- "same wire" --> Backend
-  Agent -- "different wire" --> Proxy --> Backend
+  Profile --> Backend
+  Agent -- "same wire family" --> Proxy
+  Proxy -- "passthrough or COMMON" --> Backend
 ```
 
-## First Decision
+제공자 쌍별 converter를 만들지 않는다. 어댑터는 **자기 와이어 ↔ COMMON**만 안다.
 
-Decide which shape you are adding:
+---
+
+## First decision
 
 | Shape | Example | Required work |
 |---|---|---|
-| Credential provider only | API-key service with no CLI | provider adapter |
-| Backend only | ZAI routed through Codex/Grok | backend adapter + models |
-| Native agent only | New CLI using existing backend | harness id + inject + agent adapter |
-| Full provider + agent | Claude, Codex, Grok style | provider adapter + agent adapter + backend adapter |
+| Credential only | 키만 받고 추론은 안 함 | `ProviderAdapter` |
+| Backend only | ZAI | provider + `BackendAdapter` + models + vault api-token |
+| Native agent only | Pi | harness id + inject + `AgentAdapter` (기존 wire 재사용 가능) |
+| Full | Claude, Codex, Grok | provider + agent + backend + vault OAuth recipe |
 
-New providers also need vault login support (the `asx login` path): a `resolveVaultLoginPlan()` mapping, a container credential path, and a harness installer recipe — see Release Checklist.
+`src/cli.ts`에 제공자 분기를 넣지 않는다. lifecycle이 정말 다를 때만.
 
-Keep provider-specific behavior inside the provider or proxy adapter. Add branches in `src/cli.ts` only when the lifecycle really differs.
+---
 
-## Provider Adapter
+## COMMON model
 
-Provider adapters live under `src/providers` and implement `ProviderAdapter` from `src/providers/base.ts`.
+교차 와이어만 COMMON을 탄다. 같은 패밀리(`src/proxy/wire-family.ts`)는 `passthrough.ts`가 auth/URL/model만 바꾸고 바이트를 파이프한다.
 
-Checklist:
-
-- Add or reuse a provider adapter module.
-- Register it in `src/providers/index.ts`.
-- Add provider aliases or target names to `normalizeProvider()` / `KNOWN_TARGET_PROVIDERS` only when users should type those names.
-- Add focused tests for `loadCurrent`, `login`, `getUsage`, `getQuotas`, and `refresh` only when implemented.
-
-Adapter responsibilities:
-
-| Method | When to implement |
+| Path family | Providers |
 |---|---|
-| `loadCurrent(name)` | The provider has a native credential or env key ASX can snapshot. |
-| `login(name)` | ASX must collect an API key or run a custom login flow. |
-| `getLoginCommand()` | The provider already has a native CLI login command. |
-| `getCurrentCredential()` | `asx list` should mark the live account in the System column. |
-| `getUsage(name)` | A stable usage or quota endpoint exists. |
-| `getQuotas(name)` | The dashboard should show labeled quota windows with real starts. |
-| `isExpired()` / `refresh()` | Stored credentials expire and can be refreshed safely. |
-| `clearCurrent()` | Login should temporarily remove local native state before a fresh native login. |
+| `messages` | claude |
+| `responses` | codex |
+| `generateContent` | agy / gemini |
+| `chat-completions` | grok / xai / pi / zai |
+| `binary` | cursor (`AgentService/Run` HTTP/2), devin (`GetChatMessage` `connect+proto`) — **항상** COMMON 또는 전용 surface. passthrough 금지. Devin JSON chat은 415 |
 
-## Profile Home Rules
+판정은 제공자 이름이 아니라 **요청 path** (`wireFamilyForPath`) vs **백엔드 credential 패밀리**.
 
-Use `src/storage/secure-store.ts` for credentials:
+### Request / message / parts
 
 ```ts
-await setSecret(provider, name, rawCredential);
-const rawCredential = await getSecret(provider, name);
+CommonPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mime: string; data: string }          // raw base64, data-URL 아님
+  | { type: 'thinking'; text: string; signature?: string; opaque?: boolean }
+
+CommonMessage = {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string                    // fallback. parts가 있으면 parts 우선
+  parts?: CommonPart[]
+  toolCalls?: { id, name, arguments }[]
+  toolCallId?: string
+  toolName?: string
+  isError?: boolean
+}
+
+CommonRequest = {
+  model, system?, messages, tools?, toolNamespaces?,
+  toolChoice?, parallelToolCalls?, stream, maxTokens?, temperature?,
+  reasoningEffort?,          // high / low / …
+  thinking?,                 // enabled | disabled | auto
+  sourceFamily?,             // 서버가 넣음. 백엔드의 교차 thinking 정책에 사용
+}
 ```
 
-Rules:
+규칙:
 
-- Each profile's home directory is the source of truth for its stored credential.
-- `setSecret`/`getSecret` read/write a `0600` file inside the profile home (`<asx config>/profiles/<provider>-<name>/`), named to match the provider's native auth file so the same directory can be handed to the native CLI via its home env var.
-- `asx login` creates vault profiles backed by an isolated Linux user in the Docker credential vault (mirrored to the host secure store).
-- Account metadata belongs in `src/storage/account-store.ts`, not with the credential.
-- Prefer plain `0600` files under the asx config dir. Use provider-native secure storage only when the provider itself does so, such as Claude on macOS Keychain.
-- Do not store secrets in README, config samples, tests, or logs.
-- Preserve the provider's native credential shape when snapshotting. If the native file is a JSON wrapper, store the wrapper unless there is a clear reason to extract one field.
+- `thinking.signature` / `opaque`는 **같은 패밀리로 다시 나갈 때만** 재주입. 교차면 drop. Claude unsigned thinking을 Codex에 넣으면 400.
+- 이미지를 못 받는 백엔드는 drop. 대체 텍스트를 만들지 않음.
+- `system`은 `CommonRequest.system`에 모은다. 메시지 `role: system`은 백엔드가 fold.
 
-Launched harnesses run on the host pointed at the gateway; only `asx login` (vault) writes credentials.
+### Native tools (builtins)
 
-## Native Agent Configuration
-
-If ASX launches a new native CLI through the gateway, register its harness id in `src/cli-surface.ts` (`HARNESS_IDS`), add launch support in `src/gateway/launch.ts`, and add a lazy vault install recipe in `src/engine/harness-install.ts` (installed on `asx login`, not baked into the Docker image):
-
-Checklist:
-
-- Use the native CLI's real config/home environment variable.
-- Seed only the files required to make the agent start.
-- Keep generated runtime files inside the profile home.
-- Add bypass flags only if the native CLI already supports them.
-- Add config injection in `src/proxy/inject.ts` when this agent can be routed through the gateway.
-- Add an injection test in `src/proxy/inject.test.ts`.
-
-Prefer profile homes (or temp dirs for launch-time injection) over editing the user's global native config. Use the provider's real home env var when the provider's own refresh/session flow expects a consistent config path.
-
-## Proxy Adapter
-
-ASX Proxy uses a hub-and-spoke shape:
-
-```mermaid
-flowchart LR
-  AgentWire["agent wire"]
-  Common["COMMON request/events"]
-  BackendWire["backend wire"]
-
-  AgentWire --> Common --> BackendWire
-  BackendWire --> Common --> AgentWire
+```ts
+CommonToolDef = {
+  name, description?, parameters?, strict?, builtinType?,
+  native?: { kind: string; raw: unknown }
+}
 ```
 
-Do not add provider-to-provider converters. Each adapter only converts between its own wire format and `COMMON` from `src/proxy/types.ts`. Same-schema passthrough and the COMMON part expansion are specified in [Proxy Protocol](./PROXY_PROTOCOL.md).
+| kind | 출처 | 아는 백엔드 |
+|---|---|---|
+| `web_search` | Claude `web_search_*`, Codex `web_search`, Gemini `google_search` | claude / codex / agy (각자 와이어로 replay) |
+| `anthropic_builtin` | `bash_20250124` 등 | claude only — raw replay |
+| `codex_builtin` | Responses builtin | codex only |
+| `codex_namespace` | `multi_agent_v1` 그룹 | 교차 시 `${ns}__${name}` flatten |
+| `gemini_builtin` | Gemini 기타 builtin | agy only |
 
-### Backend Provider
+모르는 `native.kind`는 **빼고** 요청한다. 빈 function으로 위장하지 않는다. Chat Completions(grok/zai/pi)는 function만 통과.
 
-Add a backend adapter when a stored profile can call an upstream API.
+### Events
 
-Checklist:
+```ts
+CommonEvent =
+  | { type: 'text'; text }
+  | { type: 'thinking_delta'; text?; signature? }
+  | { type: 'image'; mime, data }
+  | { type: 'tool_call_delta'; index, id?, name?, argsDelta? }
+  | { type: 'tool_call'; id, name, arguments }   // 서버가 delta를 모은 뒤 한 번에
+  | { type: 'done'; finishReason? }
+  | { type: 'error'; message }
+```
 
-- Add `src/proxy/adapters/<provider>.ts`.
-- Implement `BackendAdapter.buildRequest()`.
-- Implement `BackendAdapter.parseStreamChunk()`.
-- Register it in `src/proxy/adapters/index.ts`.
-- Add default choices in `src/proxy/models.ts`.
-- Add adapter tests in `src/proxy/adapters/adapters.test.ts`.
+에이전트 어댑터는 주로 `text` / `tool_call` / `done`을 프레임한다. 못 나르는 이벤트는 `''`를 반환 (스트림을 닫지 말 것).
 
-`buildRequest()` receives the raw stored credential. Stored backend credentials never leave the gateway; launched agents only see the gateway endpoint.
+바이너리 백엔드는 `parseStreamChunk` 대신 `createBinaryParser` + 필요하면 `executeRequest` (Cursor HTTP/2).
 
-### Native Agent Frontend
+---
 
-Add an agent adapter when a CLI sends requests to ASX Proxy.
+## Provider adapter (`src/providers`)
 
-Checklist:
+`ProviderAdapter` (`base.ts`): vault credential 조회, login, usage, refresh. **원칙: host credential/Keychain/host 파일/host env를 읽지 않는다.** 모든 런타임 조회는 `readVaultAccountCredential(provider, accountName)` (`src/providers/vault-credential.ts`) — vault user가 없는 계정은 credential 없음.
 
-- Implement `AgentAdapter.parseRequest()`.
-- Implement streaming headers and chunk formatting.
-- Implement non-stream response formatting.
-- Register the agent adapter in `src/proxy/adapters/index.ts`.
-- Add config injection in `src/proxy/inject.ts`.
-- Add server or adapter tests for the wire format.
+- 모듈 추가 후 `src/providers/index.ts` 등록.
+- 사용자가 치는 별명은 `normalizeProvider()` / `KNOWN_TARGET_PROVIDERS`.
+- 시크릿은 컨테이너 안 native 파일 모양 그대로 (`src/docker/credentials.ts` `getProviderCredPath`).
+- 메타데이터는 `account-store.ts`. README/로그에 시크릿 금지.
 
-Keep unsupported features explicit. If tools, images, cache control, or provider-specific metadata are not translated, pass through only when safe or return a clear error.
-
-## Models
-
-Backend model choices live in `src/proxy/models.ts`.
-
-Checklist:
-
-- Add a default model list for the backend provider.
-- Use `id` for what the agent sees.
-- Use `model` for the upstream model id.
-- Use `effort` only when the backend supports reasoning effort.
-- Keep `ASX_<PROVIDER>_MODELS` override working.
-
-The first model is the default used by injected agent config.
-
-## Usage Tracking
-
-Add `getUsage()` only when there is a stable provider endpoint.
-
-Rules:
-
-- Prefer quota endpoints over local logs.
-- One line per window: `<label>: [bar] used X% - resets yyyy-MM-dd HH:mm (... left)`.
-- Use `renderUsageBar(usedPct, elapsedFrac)` for quota bars (used-fill, level colors, elapsed shading).
-- Show used percent only (no remaining percent, no `(used/limit)` duplicates, no `billingPeriodEnd=` lines).
-- Do not label usage statistics as limits.
-- On auth failure, return a clear re-login or failed-fetch message.
-
-Add `getQuotas()` alongside `getUsage()` so the dashboard can render one bar per window:
-
-- Return windows in the same order as the text lines, each with `label`, `used`, `limit: 100`, `resetsAt`, and the real `windowStart`.
-- Derive `windowStart` from the API (cycle/period start) or from fixed window lengths — never from fetch time.
-- Return `[]` when quota is unknowable; omit the method entirely when the provider has no window quota (gateway falls back to text parsing).
-
-## Tests
-
-Minimum tests by change type:
-
-| Change | Test file |
+| Method | 구현할 때 |
 |---|---|
-| Provider credential flow | `src/providers/*.test.ts` |
-| Profile-home storage behavior | `src/storage/secure-store.test.ts` |
-| Proxy adapter | `src/proxy/adapters/adapters.test.ts` |
-| Proxy routing/models | `src/proxy/server.test.ts` |
-| Config injection | `src/proxy/inject.test.ts` |
-| CLI flow | CLI-level test or focused provider/proxy tests |
+| `login` | API key 플로우 (zai, pi+`PI_AUTH_JSON`, agy). `vaultUser`에 `writeVaultCredential`으로 직접 기록 |
+| `getLoginCommand` | vault `docker exec`에 넘길 argv. 없으면 vault OAuth 불가 (pi) |
+| `getUsage` / `getQuotas` | 안정적인 쿼터 API가 있을 때만. remaining %는 used로 뒤집을지 문서화 |
+| `isExpired` / `refresh` | 만료+갱신이 안전할 때만. 갱신 결과는 vault에만 기록 (host 동기화 없음) |
 
-Run:
+---
+
+## Native agent (frontend)
+
+게이트웨이가 이미 아는 와이어면 **agent 어댑터를 새로 만들지 않는다** (Pi→grok, `asx cursor`→grok/claude).
+
+1. `src/cli-surface.ts` — `HARNESS_IDS` (+ alias)
+2. `src/gateway/launch.ts` — `getAgentBinary`, bypass 플래그, (cursor면) 바이너리 해석/설치
+3. `src/proxy/inject.ts` — 격리 home + dummy cred + base URL. 유저 글로벌 config를 건드리지 않음
+4. 필요하면 `AgentAdapter` (`parseRequest`, `formatStreamChunk`, `formatResponse`, `formatModels`) + `adapters/index.ts` `AGENTS`
+5. 전용 HTTP surface가 있으면 `gateway/server.ts` (예: Devin `/exa.*`)
+6. `inject.test.ts` + adapter/server 테스트
+
+호스트에 없는 바이너리:
+
+- vault login용 OAuth CLI → `harness-install.ts` (아래)
+- 호스트 전용 바이너리(agent-local) → launch-time installer. vault recipe에 넣지 말 것
+
+---
+
+## Backend adapter
+
+1. `src/proxy/adapters/<id>.ts` — `buildRequest`, `parseStreamChunk` (또는 binary parser)
+2. `adapters/index.ts` `BACKENDS`
+3. `src/proxy/models.ts` 기본 모델 + `ASX_<ID>_MODELS`
+4. `refreshBackendChoices`에 라이브 카탈로그 URL이 있으면 추가
+5. `adapters.test.ts` / `parts-thinking.test.ts`에 교차 손실을 명시
+
+`buildRequest`는 vault의 raw credential만 받는다. 에이전트에게 시크릿을 주지 않는다.
+
+---
+
+## Vault login + harness installer
+
+`asx login` 기본 경로. 이미지에 CLI를 굽지 않는다. 첫 로그인 때 `/opt/asx-harnesses`에 lazy install.
+
+| 넣을 곳 | 하는 일 |
+|---|---|
+| `src/engine/harness-install.ts` `HARNESS_RECIPES` | `id`, `bin`, `kind: 'oauth' \| 'api-token'`, `npmPackage` 또는 `installer`/`installScript` |
+| `OAUTH_HARNESS_IDS` | oauth면 추가. zai 같은 api-token은 넣지 않음 |
+| `src/docker/vault-login.ts` `resolveVaultLoginPlan` | argv + 특수 env (cursor: `AGENT_CLI_CREDENTIAL_STORE=file`) |
+| `src/docker/credentials.ts` `getProviderCredPath` | 컨테이너 안 native 파일 경로 + fallback |
+| 인스톨러 부작용 | grok 심볼릭 링크 정규화, devin setup 실패 허용, cursor per-user `~/.local/bin` |
+
+`kind: 'api-token'` → `ensureHarness`는 which/install을 건너뛴다.
+
+호스트 `asx <harness>`는 vault에 설치된 바이너리를 쓰지 않는다. 코딩 UX는 항상 호스트 spawn.
+
+---
+
+## Models / usage / dashboard
+
+- `id` = 에이전트 피커에 보이는 가상 id (`<account> <Pretty>` 등)
+- `model` = upstream id
+- `effort` = 백엔드가 받을 때만
+- 첫 엔트리가 inject 기본 모델
+- `getUsage` 한 줄: `<label>: [bar] used X% - resets yyyy-MM-dd HH:mm`
+- `getQuotas()` 윈도우 순서 = 텍스트 줄 순서. `windowStart`는 API 주기 (fetch 시각 금지)
+- 쿼터를 모르면 `[]` 또는 메서드 생략
+
+---
+
+## Tests (최소)
+
+| 변경 | 테스트 |
+|---|---|
+| credential | `src/providers/*.test.ts` |
+| vault plan / cred path | `vault-login.test.ts`, `credentials.test.ts` |
+| installer recipe | `harness-install.test.ts` |
+| wire adapter | `adapters.test.ts`, `parts-thinking.test.ts` |
+| inject | `inject.test.ts` |
+| 전용 RPC | `devin-rpc.test.ts` 등 |
+| launch / binary | `launch.test.ts` |
 
 ```bash
 npm test
 npm run build
 ```
 
-## Release Checklist
+---
 
-- Provider is registered.
-- Native agent target is normalized if users can type it.
-- Profile credentials are stored through `secure-store.ts`.
-- Vault login works: `resolveVaultLoginPlan()` mapping, container credential path, and a lazy harness installer recipe (npm package, curl installer, or install script) so `asx login` installs the CLI into `/opt/asx-harnesses` on first use.
-- Native config writes stay inside the vault; the gateway serves credentials to host harnesses.
-- Proxy adapter is registered for each supported role: agent, backend, or both.
-- Model choices appear through `/models` and `/v1/models`.
-- Usage output follows the `<label>: [bar] used X% - resets ...` spec and matches `getQuotas()` windows.
-- README supported-provider table is updated.
-- `ARCHITECTURE.md` is updated when the provider adds a new credential or proxy pattern.
+## Release checklist
+
+복사해서 이슈/PR에 붙인다.
+
+### 공통
+
+- [ ] Shape 결정 (credential / backend / agent / full) — 불필요한 어댑터를 만들지 않음
+- [ ] `docs/providers/<id>.md` 작성 (왜 + API + vault + COMMON 손실)
+- [ ] `docs/providers/README.md` 표, `PROVIDER_MATRIX.md`, 필요하면 `ARCHITECTURE.md` / README 표
+- [ ] 바이너리 와이어면 JSON 415 / 가짜 에러(Devin `resource_exhausted`)를 문서에 명시
+- [ ] 라이브 조합은 `scripts/live-matrix.mjs` + [`MATRIX_LIVE_REPORT.md`](./MATRIX_LIVE_REPORT.md)
+- [ ] 시크릿을 샘플·로그·커밋에 넣지 않음
+
+### Credential
+
+- [ ] `src/providers/<id>.ts` + `index.ts` + `normalizeProvider` alias
+- [ ] 컨테이너 native 파일 모양 그대로 `writeVaultCredential`
+- [ ] (있으면) `getUsage`+`getQuotas`+`refresh` vault 기반 테스트
+
+### Vault
+
+- [ ] `HARNESS_RECIPES` + oauth면 `OAUTH_HARNESS_IDS`
+- [ ] `resolveVaultLoginPlan` (api-token / oauth argv / 특수 env)
+- [ ] `getProviderCredPath` + 실제 CLI가 쓰는 fallback
+- [ ] 인스톨러가 root-only 링크를 만들면 정규화 (grok 패턴)
+- [ ] `asx login <id>`로 컨테이너 안에서 로그인 → host `asx list`에 계정 출현
+
+### Backend
+
+- [ ] `BackendAdapter` 등록, 기본 모델, 라이브 models URL 또는 명시적 내장 기본값
+- [ ] same-family면 `wireFamilyForProvider`가 올바른 패밀리인지 확인
+- [ ] binary면 `executeRequest` / `createBinaryParser`, passthrough 제외
+- [ ] native builtin: 아는 kind만 replay, 나머지 drop
+- [ ] thinking/signature 교차 정책 (Claude 패턴)
+- [ ] `isRetryable`이 필요하면 200-바디 코드까지 (ZAI 패턴)
+- [ ] 교차 손실을 테스트에 명시
+
+### Frontend
+
+- [ ] `HARNESS_IDS` / alias
+- [ ] `getAgentBinary` + inject (격리 home, dummy cred, base URL)
+- [ ] 기존 wire면 어댑터 재사용. 전용 RPC면 gateway surface
+- [ ] 호스트 전용 바이너리면 launch install (vault recipe와 분리)
+- [ ] bypass 플래그는 CLI가 실제로 받는 것만
+- [ ] `asx <harness>` → 피커에 가상 모델 → 다른 계정 백엔드로 한 턴
+
+### 하지 말 것
+
+- [ ] 제공자 쌍 converter (`claudeToCodex.ts` 금지)
+- [ ] 하네스가 안 치는 API (Gemini Interactions, Codex WS, image generation, …)
+- [ ] stock `cursor-agent`에 base-url 강제 / AgentService 서버를 frontend로 구현
+- [ ] vault에 `agent-local` 넣기
+- [ ] unknown builtin을 fake function으로 보내기

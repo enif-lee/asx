@@ -19,7 +19,7 @@ describe('windowBarLayout', () => {
     expect(b.level).toBe('danger');
   });
 
-  it('clips fill to elapsed and exposes a dimmed over-pace segment', () => {
+  it('clips fill to elapsed and exposes a bright over-pace segment', () => {
     const b = windowBarLayout({ usedPct: 80, elapsedPct: 50 });
     expect(b.fillPct).toBe(50);
     expect(b.elapsedWidthPct).toBe(50);

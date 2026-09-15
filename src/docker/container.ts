@@ -131,6 +131,12 @@ export function shouldRebuildVaultImage(opts: {
   return 'rebuild';
 }
 
+/** Old tsc images launched `dist/gateway/bin.js`; current bind-mount only has the vite bundle. */
+export function imageStartsGatewayBundle(cmd: string[] | undefined | null): boolean {
+  if (!cmd?.length) return false;
+  return cmd.some((c) => String(c).includes(GATEWAY_BUNDLE_FILE));
+}
+
 function readImageStamp(): string | undefined {
   try {
     const v = fs.readFileSync(vaultImageStampPath(), 'utf8').trim();
@@ -182,6 +188,20 @@ function writeLoadedCodeMs(ms: number): void {
   const file = vaultCodeStampPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${ms}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+async function imageCmd(imageName: string): Promise<string[] | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      'docker',
+      ['image', 'inspect', '--format', '{{json .Config.Cmd}}', imageName],
+      { timeout: 4000 },
+    );
+    const parsed = JSON.parse(stdout);
+    return Array.isArray(parsed) ? parsed.map(String) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function imageLabel(imageName: string, key: string): Promise<string | undefined> {
@@ -250,12 +270,15 @@ export async function ensureVaultImage(imageName = DEFAULT_VAULT_IMAGE): Promise
   const imageHash = await imageLabel(imageName, IMAGE_INPUTS_LABEL);
   const stampHash = imageHash || readImageStamp();
   const action = shouldRebuildVaultImage({ labeled, currentHash, stampHash });
-  if (action === 'skip' || action === 'migrate') {
+  const bundleOk = imageStartsGatewayBundle(await imageCmd(imageName));
+  if ((action === 'skip' || action === 'migrate') && bundleOk) {
     if (action === 'migrate') writeImageStamp(currentHash);
     return;
   }
 
-  console.log('Rebuilding vault image (Dockerfile changed)...');
+  console.log(bundleOk
+    ? 'Rebuilding vault image (Dockerfile changed)...'
+    : 'Rebuilding vault image (gateway entry is not asx-gateway.mjs)...');
   await runDockerBuild([
     'build',
     '-t', imageName,
@@ -471,6 +494,15 @@ export async function ensureVaultRunning(
     hostDistDir,
   }), { timeout: 15_000 });
   writeLoadedCodeMs(latestCodeMs);
+  // A fresh image wipes /etc/passwd while /home/* persists in the volume —
+  // recreate every known vault user so usage/refresh/login keep working.
+  try {
+    const { reprovisionVaultUsers } = await import('./users.js');
+    const fixed = await reprovisionVaultUsers();
+    if (fixed.length) console.log(`Recreated ${fixed.length} vault user(s): ${fixed.join(', ')}`);
+  } catch (e: any) {
+    console.log(`Warning: could not reprovision vault users (${e?.message || e})`);
+  }
 }
 
 export async function stopVault(containerName = DEFAULT_VAULT_CONTAINER): Promise<void> {

@@ -1,21 +1,11 @@
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
-import { addAccount, setActive } from '../storage/account-store.js';
-import { getSecret, setSecret } from '../storage/secure-store.js';
-import { getCursorAgentVersion, getCursorCliAuthPath, getCursorStateVscdbPath } from '../utils/platform.js';
+import { writeVaultCredential } from '../docker/credentials.js';
+import { getCursorAgentVersion } from '../utils/platform.js';
 import { renderUsageBar, formatReset, elapsedFromRange } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 import type { ProviderAdapter } from './base.js';
-
-const require = createRequire(import.meta.url);
+import { readVaultAccountCredential } from './vault-credential.js';
 
 const P = 'cursor';
-
-export interface CursorNativeAuth {
-  accessToken: string;
-  refreshToken?: string;
-  email?: string;
-}
 
 /** Pull a Cursor access token out of a stored credential blob (JSON or raw). */
 export function cursorTokenFromCred(cred?: string | null): string {
@@ -28,76 +18,6 @@ export function cursorTokenFromCred(cred?: string | null): string {
     ).trim();
   } catch {
     return raw;
-  }
-}
-
-function cellText(v: unknown): string {
-  if (v == null) return '';
-  if (typeof v === 'string') return v;
-  if (v instanceof Uint8Array) return new TextDecoder().decode(v);
-  if (Buffer.isBuffer(v)) return v.toString('utf8');
-  return String(v);
-}
-
-export function parseCursorAuthRows(rows: Record<string, string>): CursorNativeAuth | null {
-  const accessToken = (rows['cursorAuth/accessToken'] || '').trim();
-  if (!accessToken) return null;
-  const refreshToken = (rows['cursorAuth/refreshToken'] || '').trim() || undefined;
-  const email = (rows['cursorAuth/cachedEmail'] || '').trim() || undefined;
-  return { accessToken, refreshToken, email };
-}
-
-/** Read Cursor desktop JWT from state.vscdb (ItemTable). */
-export function readCursorNativeAuth(dbPath = getCursorStateVscdbPath()): CursorNativeAuth | null {
-  if (!fs.existsSync(dbPath)) return null;
-  try {
-    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const stmt = db.prepare('SELECT key, value FROM ItemTable WHERE key LIKE ?');
-      const rows: Record<string, string> = {};
-      for (const row of stmt.all('cursorAuth/%') as Array<{ key: string; value: unknown }>) {
-        rows[row.key] = cellText(row.value);
-      }
-      return parseCursorAuthRows(rows);
-    } finally {
-      db.close();
-    }
-  } catch {
-    return null;
-  }
-}
-
-function credJson(auth: CursorNativeAuth): string {
-  return JSON.stringify({
-    accessToken: auth.accessToken,
-    refreshToken: auth.refreshToken,
-    email: auth.email,
-  });
-}
-
-export function parseCursorCliAuthFile(raw: string): CursorNativeAuth | null {
-  try {
-    const d = JSON.parse(raw);
-    const accessToken = cursorTokenFromCred(raw);
-    if (!accessToken) return null;
-    return {
-      accessToken,
-      refreshToken: String(d?.refreshToken || d?.refresh_token || '').trim() || undefined,
-      email: String(d?.email || '').trim() || undefined,
-    };
-  } catch {
-    const token = raw.trim();
-    return token ? { accessToken: token } : null;
-  }
-}
-
-export function readCursorCliAuth(filePath = getCursorCliAuthPath()): CursorNativeAuth | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    return parseCursorCliAuthFile(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return null;
   }
 }
 
@@ -228,40 +148,13 @@ async function fetchCursorUsageSummary(cookie: string, usageUrl = CURSOR_USAGE_U
 }
 
 async function resolveCursorSessionToken(accountName?: string): Promise<string> {
-  if (accountName) {
-    const cred = await getSecret(P, accountName).catch(() => null);
-    return cursorTokenFromCred(cred);
-  }
-  return readCursorCliAuth()?.accessToken || '';
-}
-
-async function storeCursorAccount(name: string, auth: CursorNativeAuth, label?: string): Promise<void> {
-  await setSecret(P, name, credJson(auth));
-  addAccount({ provider: P, name, label: label || name, email: auth.email });
-  setActive(P, name);
+  if (!accountName) return '';
+  const { raw } = await readVaultAccountCredential(P, accountName);
+  return cursorTokenFromCred(raw);
 }
 
 export const cursorAdapter: ProviderAdapter = {
   name: P,
-
-  async loadCurrent(name: string, label?: string) {
-    const cli = readCursorCliAuth();
-    if (cli?.accessToken) {
-      await storeCursorAccount(name, cli, label);
-      return;
-    }
-    throw new Error('No active Cursor CLI credential found. Run `asx login cursor` (vault `cursor-agent login`).');
-  },
-
-  async loadLongLivedToken(accountName: string, token: string) {
-    const t = token.trim();
-    if (!t) throw new Error('Cursor access token cannot be empty');
-    await storeCursorAccount(accountName, { accessToken: t });
-  },
-
-  async getCurrentEmail() {
-    return readCursorCliAuth()?.email;
-  },
 
   async getUsage(accountName?: string) {
     const token = await resolveCursorSessionToken(accountName);
@@ -336,11 +229,9 @@ export const cursorAdapter: ProviderAdapter = {
     return out;
   },
 
-  async clearCurrent() {},
-
   async isExpired(accountName?: string) {
-    const cred = await getSecret(P, accountName || '').catch(() => null);
-    const token = cursorTokenFromCred(cred);
+    const { raw } = await readVaultAccountCredential(P, accountName);
+    const token = cursorTokenFromCred(raw);
     if (!token) return false;
     const claims = decodeJwtClaims(token);
     if (!claims || typeof claims.exp !== 'number') return false; // opaque token — can't pre-check
@@ -349,14 +240,16 @@ export const cursorAdapter: ProviderAdapter = {
 
   async refresh(accountName?: string) {
     const name = accountName || '';
-    const cred = await getSecret(P, name).catch(() => null);
+    const { raw: cred, vaultUser } = await readVaultAccountCredential(P, name);
     if (!cred) return { ok: false, message: 'no stored credential' };
+    if (!vaultUser) return { ok: false, message: 'no vault user for this account', needsRelogin: true };
     let stored: any = null;
     try { stored = JSON.parse(cred); } catch { stored = null; }
 
-    // 1. API-key exchange — the CLI's own refresh path
+    // API-key exchange — the CLI's own refresh path
     // (POST {endpoint}/auth/exchange_user_api_key, Bearer apiKey, {}).
-    const apiKey = String(stored?.apiKey || process.env.CURSOR_API_KEY || '').trim();
+    // Only the key stored in the vault is used; host env/session is never read.
+    const apiKey = String(stored?.apiKey || '').trim();
     if (apiKey) {
       const endpoint = (process.env.CURSOR_API_ENDPOINT || CURSOR_DEFAULT_ENDPOINT).replace(/\/+$/, '');
       try {
@@ -368,54 +261,22 @@ export const cursorAdapter: ProviderAdapter = {
         if (res.ok) {
           const j: any = await res.json().catch(() => null);
           if (j?.accessToken && j?.refreshToken) {
-            await setSecret(P, name, JSON.stringify({
+            await writeVaultCredential(vaultUser, P, JSON.stringify({
               accessToken: j.accessToken,
               refreshToken: j.refreshToken,
               email: stored?.email,
               apiKey,
             }));
-            return { ok: true, message: 'refreshed via API key exchange' };
+            return { ok: true, message: 'refreshed via API key exchange [vault synced]' };
           }
         }
-      } catch { /* fall through to live adoption */ }
+      } catch { /* fall through */ }
     }
-
-    // 2. Adopt the live CLI session when it belongs to the same user and is
-    // fresher. The sub-match guard keeps vault profiles from adopting a
-    // different host-live account.
-    try {
-      const live = readCursorCliAuth();
-      const liveToken = live?.accessToken || '';
-      const storedToken = cursorTokenFromCred(cred);
-      if (live && liveToken && storedToken && liveToken !== storedToken) {
-        const liveClaims = decodeJwtClaims(liveToken);
-        const storedClaims = decodeJwtClaims(storedToken);
-        const liveSub = liveClaims?.sub;
-        const storedSub = storedClaims?.sub;
-        const liveExp = typeof liveClaims?.exp === 'number' ? liveClaims.exp : null;
-        const storedExp = typeof storedClaims?.exp === 'number' ? storedClaims.exp : null;
-        const liveFresh = liveExp != null && liveExp * 1000 > Date.now() + 60_000;
-        if (liveSub && storedSub && liveSub === storedSub && liveFresh && (storedExp == null || liveExp > storedExp)) {
-          await setSecret(P, name, JSON.stringify({
-            accessToken: live.accessToken,
-            refreshToken: live.refreshToken,
-            email: live.email || stored?.email,
-            ...(stored?.apiKey ? { apiKey: stored.apiKey } : {}),
-          }));
-          return { ok: true, message: 'adopted live Cursor session' };
-        }
-      }
-    } catch { /* fall through */ }
 
     return { ok: false, message: `cursor session refresh unavailable — ${CURSOR_LOGIN_HINT}`, needsRelogin: true };
   },
 
   getLoginCommand() {
     return ['cursor-agent', 'login'];
-  },
-
-  async getCurrentCredential() {
-    const cli = readCursorCliAuth();
-    return cli?.accessToken ? credJson(cli) : null;
   },
 };

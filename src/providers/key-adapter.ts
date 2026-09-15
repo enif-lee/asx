@@ -1,49 +1,16 @@
-import fs from 'node:fs';
-import { setSecret, getSecret } from '../storage/secure-store.js';
-import { addAccount, setActive, getAccount } from '../storage/account-store.js';
+import { addAccount, setActive } from '../storage/account-store.js';
+import { writeVaultCredential } from '../docker/credentials.js';
 import { renderUsageBar, formatReset, elapsedFromRange } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
-import { ensureDirFor, getGrokAuthPath, getGrokVersion } from '../utils/platform.js';
+import { getGrokVersion } from '../utils/platform.js';
 import type { ProviderAdapter } from './base.js';
+import { readVaultAccountCredential } from './vault-credential.js';
 
 const ZAI_BASE_URL = 'https://api.z.ai/api/coding/paas/v4';
 const ZAI_QUOTA_URL = 'https://api.z.ai/api/monitor/usage/quota/limit';
 
-function getEnvKey(provider: string): string | undefined {
-  const prefix = provider.toUpperCase();
-  return process.env[`${prefix}_API_KEY`]
-    || process.env[`${prefix}_KEY`]
-    || (provider === 'grok' ? process.env.XAI_API_KEY : undefined);
-}
-
-function getGrokAuthFile(): any | undefined {
-  try {
-    const grokPath = getGrokAuthPath();
-    if (fs.existsSync(grokPath)) {
-      return JSON.parse(fs.readFileSync(grokPath, 'utf8'));
-    }
-  } catch {}
-  return undefined;
-}
-
-function getGrokAuth(): any | undefined {
-  const data = getGrokAuthFile();
-  if (!data || typeof data !== 'object') return undefined;
-  if (data.key) return data;
-  return Object.values(data)[0] as any;
-}
-
 function parseJson(raw: string): any | undefined {
   try { return JSON.parse(raw); } catch { return undefined; }
-}
-
-function grokAuthFileFromCredential(raw: string): any {
-  const data = parseJson(raw);
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    if (data.key) return { asx: data };
-    return data;
-  }
-  return { asx: { key: raw } };
 }
 
 function grokBearer(raw: string): string {
@@ -54,23 +21,6 @@ function grokBearer(raw: string): string {
     if (entry?.key) return entry.key;
   }
   return raw;
-}
-
-function writeGrokAuth(raw: string): void {
-  const p = getGrokAuthPath();
-  ensureDirFor(p);
-  fs.writeFileSync(p, JSON.stringify(grokAuthFileFromCredential(raw)), { mode: 0o600 });
-  try { fs.chmodSync(p, 0o600); } catch {}
-}
-
-function tryExtractGrokEmail(): string | undefined {
-  const auth = getGrokAuth();
-  return auth?.email;
-}
-
-function parseGrokTokenInfo(token: string): any {
-  if (!token || !token.startsWith('ey')) return null;
-  return decodeJwtClaims(token);
 }
 
 // Extract the grok OIDC auth entry (object with key/refresh_token/oidc_*) from a
@@ -296,12 +246,8 @@ async function testZaiKey(key: string): Promise<void> {
 }
 
 async function resolveKeyAdapterSecret(provider: string, accountName?: string): Promise<string | null> {
-  const key: string | null = await getSecret(provider, accountName || '');
-  if (key || provider !== 'grok') return key;
-  const env = process.env.XAI_API_KEY || process.env['XAI_API_KEY'];
-  if (env) return env;
-  // Fallback for Grok accounts loaded from ~/.grok/auth.json (no XAI env)
-  return getGrokAuth()?.key || null;
+  const { raw } = await readVaultAccountCredential(provider, accountName);
+  return raw;
 }
 
 interface GrokBillingFetch {
@@ -400,29 +346,9 @@ async function fetchZaiQuotas(accountName: string): Promise<Array<{
 export function createKeyAdapter(provider: string): ProviderAdapter {
   return {
     name: provider,
-    async loadCurrent(accountName: string, label?: string) {
-      // Prefer real key from env so it gets stored in the single vault (matching openusage credential handling).
-      let val = getEnvKey(provider);
-      if (!val && provider === 'grok') {
-        // For Grok consumer/CLI accounts, read the token from ~/.grok/auth.json
-        // (openusage appears to use this for subscription quota without XAI_API_KEY env)
-        const auth = getGrokAuthFile();
-        if (auth) {
-          // Store the full auth file so the native CLI issuer key is preserved.
-          val = JSON.stringify(auth);
-        }
-      }
-      if (!val) val = 'demo-key-' + accountName; // demo only
-      let email: string | undefined;
-      if (provider === 'grok') {
-        email = tryExtractGrokEmail();
-      }
-      await setSecret(provider, accountName, val);
-
-      addAccount({ provider, name: accountName, label: label || accountName, email });
-    },
-    async login(accountName: string, label?: string) {
+    async login(accountName: string, label?: string, vaultUser?: string) {
       if (provider !== 'zai') throw new Error(`Login flow is not supported for provider '${provider}'.`);
+      if (!vaultUser) throw new Error('Z.AI login requires a vault user.');
       const envKey = process.env.ASX_ZAI_API_KEY;
       const key = (envKey || await (async () => {
         const { password } = await import('@inquirer/prompts');
@@ -431,7 +357,8 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
       if (!key) throw new Error('No Z.AI API key provided.');
 
       await testZaiKey(key);
-      await setSecret(provider, accountName, key);
+      // The key lives in the vault container only — never the host store.
+      await writeVaultCredential(vaultUser, provider, key);
       addAccount({ provider, name: accountName, label: label || accountName });
       setActive(provider, accountName);
     },
@@ -454,7 +381,7 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
             const { defBody, credBody, rejectedStatus, unreachable } = await fetchGrokBillingBodies(key);
 
             if (rejectedStatus) {
-              return `Grok session rejected (HTTP ${rejectedStatus}) — run \`grok login\` then \`asx login grok\``;
+              return `Grok session rejected (HTTP ${rejectedStatus}) — re-login: asx login grok`;
             }
             if (defBody || credBody) {
               const snap = parseGrokBilling(defBody, credBody);
@@ -468,10 +395,8 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
 
           // Pure xAI API keys (xai-…): /v1/api-key carries key metadata only
           // (name/team/status) — balances live behind the Management API which
-          // inference keys cannot call. Show metadata + rate-limit headers,
-          // plus prepaid balance when a management key is configured.
+          // inference keys cannot call. Show metadata + rate-limit headers.
           const lines: string[] = [];
-          let teamId: string | undefined;
           try {
             const keyRes = await fetch(`${base}/api-key`, { headers: { Authorization: `Bearer ${key}` } });
             if (keyRes.status === 401 || keyRes.status === 403) {
@@ -482,32 +407,13 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
               if (kinfo) {
                 const parts: string[] = [];
                 if (kinfo.name) parts.push(`key=${kinfo.name}`);
-                if (kinfo.team_id) { parts.push(`team=${kinfo.team_id}`); teamId = kinfo.team_id; }
+                if (kinfo.team_id) parts.push(`team=${kinfo.team_id}`);
                 if (kinfo.api_key_disabled) parts.push('disabled');
                 else if (kinfo.api_key_blocked || kinfo.team_blocked) parts.push('blocked');
                 if (parts.length) lines.push(parts.join(' '));
               }
             }
           } catch {}
-
-          const mgmtKey = process.env.XAI_MANAGEMENT_KEY || process.env.XAI_MANAGEMENT_API_KEY;
-          const mgmtTeam = teamId || process.env.XAI_TEAM_ID;
-          if (mgmtKey && mgmtTeam) {
-            try {
-              const balRes = await fetch(`https://management-api.x.ai/v1/billing/teams/${mgmtTeam}/prepaid/balance`, {
-                headers: { Authorization: `Bearer ${mgmtKey}` },
-              });
-              if (balRes.ok) {
-                const bal: any = await balRes.json().catch(() => null);
-                const totalCents = grokNumVal(bal?.total);
-                if (totalCents != null) {
-                  // Ledger is inverted: remaining credit shows as negative cents.
-                  const remaining = Math.abs(totalCents) / 100;
-                  lines.push(`balance=$${remaining.toFixed(2)}`);
-                }
-              }
-            } catch {}
-          }
 
           try {
             const modelsRes = await fetch(`${base}/models`, { headers: { Authorization: `Bearer ${key}` } });
@@ -521,7 +427,7 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
           } catch {}
 
           if (lines.length === 0) {
-            return `Grok key (no live quota — set XAI_MANAGEMENT_KEY + XAI_TEAM_ID for prepaid balance)`;
+            return `Grok key (no live quota data)`;
           }
           return lines.join('\n');
         }
@@ -553,29 +459,6 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
     ...(provider === 'grok' ? { getQuotas: fetchGrokQuotas } : {}),
     ...(provider === 'zai' ? { getQuotas: fetchZaiQuotas } : {}),
 
-    async getCurrentEmail() {
-      if (provider === 'grok') {
-        return tryExtractGrokEmail();
-      }
-      return undefined;
-    },
-
-    async getCurrentCredential() {
-      if (provider === 'grok') {
-        const auth = getGrokAuthFile();
-        return auth ? JSON.stringify(auth) : null;
-      }
-      // For other key providers (e.g. zai), prefer the env if present
-      return getEnvKey(provider) || null;
-    },
-
-    async clearCurrent() {
-      if (provider === 'grok') {
-        try { fs.rmSync(getGrokAuthPath(), { force: true }); } catch {}
-      }
-      // Other API-key providers have no local persistent session to clear.
-    },
-
     getLoginCommand() {
       if (provider === 'grok') return ['grok', 'login'];
       return null;
@@ -586,7 +469,7 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
     // (no refresh path) are treated as never-expiring.
     async isExpired(accountName?: string) {
       if (provider !== 'grok') return false;
-      const raw = await getSecret(provider, accountName || '');
+      const { raw } = await readVaultAccountCredential(provider, accountName);
       if (!raw) return false;
       const entry = grokEntryFromRaw(raw);
       if (entry?.refresh_token) {
@@ -599,13 +482,13 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
     // Refresh a grok OIDC account using its stored refresh_token. Mirrors the
     // claude-code adapter direct OAuth grant (no native binary needed). On
     // success, the rotated access_token/refresh_token/expires_at are written back
-    // to the asx vault (preserving the original issuer-keyed wrapper), and pushed
-    // to the native ~/.grok/auth.json if it holds this account's old credential.
+    // to the vault container (preserving the original issuer-keyed wrapper).
     async refresh(accountName?: string) {
       if (provider !== 'grok') return { ok: true, message: 'no refresh needed (api key)' };
       const name = accountName || '';
-      const raw = await getSecret(provider, name);
+      const { raw, vaultUser } = await readVaultAccountCredential(provider, name);
       if (!raw) return { ok: false, message: 'no stored credential' };
+      if (!vaultUser) return { ok: false, message: 'no vault user for this account', needsRelogin: true };
       const data = parseJson(raw);
       const entry = grokEntryFromRaw(raw);
       if (!entry?.refresh_token) return { ok: false, message: 'no refresh token stored', needsRelogin: true };
@@ -631,21 +514,9 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
         // { key, ... } flat form.
         newRaw = JSON.stringify(updatedEntry);
       }
-      await setSecret(provider, name, newRaw);
+      await writeVaultCredential(vaultUser, provider, newRaw);
 
-      // Leftover system-typed records used ~/.grok/auth.json as the native home.
-      // Vault accounts keep the credential in the secure store only.
-      let syncedNative = false;
-      try {
-        const acc = getAccount(provider, name);
-        const isSystem = acc?.profileType === 'system';
-        if (isSystem) {
-          writeGrokAuth(newRaw);
-          syncedNative = true;
-        }
-      } catch {}
-
-      return { ok: true, message: `refreshed (expires ${updatedEntry.expires_at})${syncedNative ? ' [native synced]' : ''}` };
+      return { ok: true, message: `refreshed (expires ${updatedEntry.expires_at}) [vault synced]` };
     },
   };
 }

@@ -10,12 +10,12 @@ Store each profile's credential under an isolated Linux user in the Docker vault
 
 ## ✨ Features
 
-- **Multiple accounts, one workflow**: Keep work, personal, and team accounts for Claude Code, Codex, Grok, Z.AI, Pi, Devin, and other providers.
-- **Vault-backed accounts**: Log in once with `asx login` — each profile lives under its own isolated Linux user in the Docker credential vault, mirrored for gateway fallback.
-- **One gateway, any harness**: `asx start` brings up the vault + gateway + menubar; `asx claude` / `asx codex` / ... route requests through it with per-account virtual models (`$profile $name`, e.g. `ed.codex GPT 5.6 Sol`).
-- **Cross-provider models**: Pick another account's model from the gateway list so one harness can talk to Claude, Grok, Z.AI, Devin, and others. Tool calling and Codex multi-agent subagents (`spawn_agent`/collab) work across providers.
-- **Usage at a glance**: Show live quota, credits, and rate-limit information with `asx list -u` (compact table with pace bars).
-- **Safer login management**: Log in inside the isolated vault container, keep each profile's credential in its own vault home with a host mirror.
+- **Multiple accounts, one workflow**: Keep work, personal, and team accounts for Claude Code, Codex, Grok, Z.AI, Cursor, Pi, Devin, and other providers.
+- **Vault-only accounts**: Log in once with `asx login` — each profile is an isolated Linux user in the Docker credential vault. The vault is the only credential store; the host keychain, host config files, and host env vars are never read.
+- **One gateway, any harness**: `asx start` brings up the vault + gateway + menubar; `asx claude` / `asx codex` / `asx cursor` / `asx devin` / … route requests through `http://127.0.0.1:8080` with per-account virtual models (`$profile $name`, e.g. `ed.codex GPT 5.6 Sol`).
+- **Cross-provider models**: Pick another account's model from the gateway list so one harness can talk to Claude, Codex, Grok, Z.AI, Cursor, Devin, and others. Same-schema requests pass through; different wires transcode through COMMON. Tool calling and Codex multi-agent subagents (`spawn_agent`/collab) work across providers.
+- **Usage at a glance**: Live quota bars with `asx list -u` (used fill + window-pace shading). Per-request token stats persist in `stats.sqlite`.
+- **Safer login management**: Log in inside the isolated vault container; each profile's credential lives only in its own vault home.
 - **Cross-platform installer**: Install from GitHub Releases on macOS, Linux, and Windows.
 
 ## 📦 Installation
@@ -63,26 +63,30 @@ asx list -u
 asx start
 asx claude
 asx codex
+asx cursor
+asx devin
 asx agy --help
 
 # Pick a backend from the gateway model list (e.g. ed.codex GPT 5.6 Sol)
 asx status
 ```
 
-## 🖥️ Menubar Desktop Manager & OpenRouter Dashboard
+## 🖥️ Menubar & Dashboard
 
-ASX includes a native macOS menubar application (`desktop/asx-menubar`) and embedded web dashboard (`http://127.0.0.1:8080/dashboard`). Both are managed through `asx start` / `asx stop` — no separate commands needed:
-- **Gateway Status**: Online/offline pill, request/account/model counters, and one-click reload.
-- **Accounts**: Every stored profile with one usage bar per quota window (used fill, level colors, elapsed-window shading) plus reset times and pace notes.
-- **Virtual Models (`GET /v1/models`)**: Short labels (`$profile $name`) for Cursor, VS Code, and other OpenAI-compatible tools, with copy buttons.
+ASX includes a native macOS menubar app (`desktop/asx-menubar`) and an embedded web dashboard at `http://127.0.0.1:8080/dashboard`. Both start and stop with `asx start` / `asx stop` — no extra commands. Right-click the menubar icon to quit.
+
+- **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
+- **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
+- **Virtual models (`GET /v1/models`)**: Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
+- **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`.
 
 ## 📋 Commands
 
 | Command | Description |
 |---------|-------------|
 | `asx start` / `asx stop` / `asx status` | Start, stop, or check the full stack (Docker vault + gateway + macOS menubar app). `status` also reports menubar state. |
-| `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. |
-| `asx list [provider] [-u/-d]` | List stored accounts in a compact table. `-u/--usage` shows live quota bars with window-pace shading. `-d/--debug` dumps stored credentials. |
+| `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` / `asx cursor` / `asx devin` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. `asx cursor` uses `agent-local` and installs it on first launch if missing. |
+| `asx list [provider] [-u/-d/-v/-s]` | List stored accounts in a compact table. `-u/--usage` shows live quota bars with window-pace shading. `-d/--debug` shows vault credential presence (never content). `-v/--vault` shows the Linux username. `-s/--system` shows the Active marker. |
 | `asx login [provider] [name] [--long-lived] [--vault-user <username>]` | Login and store a profile in the Docker vault (default). `--long-lived` stores a pasted Claude token; `--vault-user` sets a custom Linux username. |
 | `asx rename <from> <to>` | Rename an account. |
 | `asx remove [provider] <name>` (alias: `rm`) | Remove a stored account. |
@@ -91,14 +95,14 @@ ASX includes a native macOS menubar application (`desktop/asx-menubar`) and embe
 
 | Provider     | Identifier           | Auth                                                                                  | Usage                                  |
 |--------------|----------------------|---------------------------------------------------------------------------------------|----------------------------------------|
-| Claude Code  | `claude`             | Native access/refresh tokens (vault Linux user); optional long-lived `CLAUDE_CODE_OAUTH_TOKEN` | 5h / 7d bars                           |
-| Codex        | `codex`              | Native `codex login`; `~/.codex/auth.json` (respects `$CODEX_HOME`)                    | Plan windows (Plus 5h+7d, Pro 7d)      |
-| Grok / xAI   | `grok` (alias: `xai`) | Native `grok login`; `~/.grok/auth.json` (respects `$GROK_HOME`)                      | Weekly pool + monthly allowance        |
+| Claude Code  | `claude`             | Vault `claude auth login`; optional long-lived `CLAUDE_CODE_OAUTH_TOKEN` | 5h / 7d bars                           |
+| Codex        | `codex`              | Vault `codex login --device-auth`        | Plan windows (Plus 5h+7d, Pro 7d)      |
+| Grok / xAI   | `grok` (alias: `xai`) | Vault `grok login`                      | Weekly pool + monthly allowance        |
 | Z.AI         | `zai`                | API key via `asx login zai` prompt (stored in the vault)                              | Token quota via monitor API            |
-| Cursor       | `cursor`             | `cursor-agent login` (vault); usage-summary quota API                                 | Total / auto / API bars                |
-| Pi           | `pi`                 | In-TUI `/login`; `~/.pi/agent/auth.json` (respects `$PI_CODING_AGENT_DIR`)             | Account label only (no quota API)      |
-| Antigravity  | `agy` (alias: `gemini`) | Native sign-in; `~/.gemini/oauth_creds.json`, or `GEMINI_API_KEY`                   | Session info only (no quota API)       |
-| Devin        | `devin`              | Native `devin auth login`; `~/.local/share/devin/credentials.toml` (respects `$XDG_DATA_HOME`) | Daily / weekly quota windows   |
+| Cursor       | `cursor`             | Vault `cursor-agent login`; usage-summary quota API                                 | Total / auto / API bars                |
+| Pi           | `pi`                 | In-TUI `/login` in `asx vault shell`, or `PI_AUTH_JSON`             | Account label only (no quota API)      |
+| Antigravity  | `agy` (alias: `gemini`) | API key via `asx login agy` prompt (stored in the vault)                   | Session info only (no quota API)       |
+| Devin        | `devin`              | Vault `devin auth login` | Daily / weekly quota windows   |
 
 More providers can be added easily via the adapter pattern.
 
@@ -106,18 +110,20 @@ More providers can be added easily via the adapter pattern.
 
 ### Vault Profiles
 
-- A **vault profile** is created with `asx login`. It owns an isolated Linux user inside the Docker credential vault (`/home/<user>` in the `asx-vault` container), where the provider-native credential lives. A copy is mirrored to the host secure store so the gateway token fallback keeps working.
-- There is no current sharing control for sessions/skills/agents/hooks/settings, and no one-off profile runner. Launch uses a scratch harness home and the gateway; leftover `share` / `profileType` values on old account records are ignored.
+- A **vault profile** is created with `asx login`. It owns an isolated Linux user inside the Docker credential vault (`/home/<user>` in the `asx-vault` container), where the provider-native credential lives. Nothing is stored on the host — host keychains, config files, and env vars are never read.
+- There is no host credential mirror and no sharing control for sessions/skills/agents/hooks/settings. Launch uses a scratch harness home and the gateway; leftover `share` / `profileType` values on old account records are ignored.
+- Recreating the vault image wipes `/etc/passwd` while `/home/*` persists — `asx start` reprovisions every known vault Linux user before the gateway serves traffic, and restarts the gateway when `asx-gateway.mjs` is newer than the running process.
 - Re-running `asx login` for an existing name upgrades that account to a vault profile.
-- Provider *native* state (your default login, used when you run the tool directly):
-  - Claude native credential: Claude Keychain item on macOS, `.credentials.json` on Linux/Windows.
-  - Codex native credential: `~/.codex/auth.json`.
-  - Grok native credential: `~/.grok/auth.json`.
-  - Cursor native credential: `~/.cursor/auth.json` (macOS) or `$XDG_CONFIG_HOME/cursor/auth.json` (Linux).
-  - Devin native credential: `~/.local/share/devin/credentials.toml` (respects `$XDG_DATA_HOME`).
-  - Antigravity native credential: `~/.gemini/oauth_creds.json`.
-  - Pi native credential: `~/.pi/agent/auth.json` (respects `$PI_CODING_AGENT_DIR`).
+- Provider *native* state (used when you run the tool directly inside the vault container):
+  - Claude: container `~/.claude/.credentials.json`.
+  - Codex: container `~/.codex/auth.json`.
+  - Grok: container `~/.grok/credentials.json`.
+  - Cursor: container `~/.config/cursor/auth.json`.
+  - Devin: container `~/.local/share/devin/credentials.toml`.
+  - Antigravity: container `~/.gemini/oauth_creds.json`.
+  - Pi: container credential injected via `PI_AUTH_JSON`.
   - ZAI: no native agent state; asx stores the API key in the vault.
+- `list -s` shows the Active marker for the selected account.
 
 ### Login And Execution
 
@@ -126,17 +132,26 @@ More providers can be added easily via the adapter pattern.
 - `asx login zai [name]` asks for an API key (or reads `ASX_ZAI_API_KEY`), validates it with `GET https://api.z.ai/api/coding/paas/v4/models`, then stores it in the vault.
 - Providers without an in-vault login binary (e.g. `pi`, which only supports interactive `/login`) print guidance: finish login via `asx vault shell <user>`, then re-run `asx login` to capture the credential.
 - `asx [harness]` (e.g. `asx claude`, `asx codex`) ensures the gateway is running, injects the gateway endpoint into a temp config/env, and spawns the host agent binary pointed at it. Extra args are forwarded; `-b/--bypass` injects full-access flags.
-- `list -s` marks the account whose stored credential matches the live system login (native keychain/auth files).
+- `list -s` shows the Active marker; `list -d` shows vault credential status (presence + size, never content).
 
 ## 🖥️ Development
 
 ```bash
-npm run dev          # run with tsx
-npm run build        # tsc + chmod
-npm test
+npm run dev          # vite-node src/cli.ts
+npm run build        # tsc --noEmit + Vite CLI/gateway/dashboard bundles
+npm test             # vitest run
 ```
 
-Developer guide: [Adding an Agent or Provider](docs/ADDING_AGENT_OR_PROVIDER.md)
+Live harness × backend matrix (needs a running gateway and vault accounts):
+
+```bash
+node dist/cli.js start
+node scripts/live-matrix.mjs
+```
+
+Latest measured result: [docs/MATRIX_LIVE_REPORT.md](docs/MATRIX_LIVE_REPORT.md) (5 harnesses × 6 backends, 66/66).
+
+Developer guides: [Architecture](ARCHITECTURE.md) · [Proxy protocol](docs/PROXY_PROTOCOL.md) · [Adding an Agent or Provider](docs/ADDING_AGENT_OR_PROVIDER.md) · [Provider implementations](docs/providers/README.md) · [Capability matrix](docs/PROVIDER_MATRIX.md)
 
 Release:
 

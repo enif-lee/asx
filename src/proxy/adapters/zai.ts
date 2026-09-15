@@ -1,8 +1,19 @@
 import type { BackendAdapter, CommonRequest, CommonEvent } from '../types.js';
+import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from './util.js';
 
-const ZAI_URL = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
+export const ZAI_URL = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
+
+function chatDeltaText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => {
+    if (typeof part === 'string') return part;
+    if (part && typeof part === 'object' && typeof (part as any).text === 'string') return (part as any).text;
+    return '';
+  }).join('');
+}
 
 // z.ai signals transient overload/rate limits with these codes — sometimes on a 200 body
 // ({"error":{"code":"1305","message":"...temporarily overloaded..."}}), which generic 5xx/429
@@ -29,10 +40,14 @@ export const zaiBackend: BackendAdapter = {
       temperature: req.temperature,
     };
     // GLM reasoning control. z.ai's coding endpoint takes `thinking: {type}` (not OpenAI's
-    // reasoning_effort). ponytail: high/max collapse to "enabled" — swap to reasoning_effort
-    // if z.ai confirms it accepts graded effort. No effort (e.g. glm-4.5-air) -> model default.
+    // reasoning_effort). Cross-family agents cannot store GLM thinking blocks, so default off.
     const effort = req.reasoningEffort || choice.effort;
-    if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
+    const crossFamily = req.sourceFamily != null && req.sourceFamily !== 'chat-completions';
+    // Default off: GLM-5.x otherwise streams reasoning_content and may never emit `content`.
+    if (req.thinking === 'enabled') body.thinking = { type: 'enabled' };
+    else if (req.thinking === 'disabled' || crossFamily) body.thinking = { type: 'disabled' };
+    else if (effort && effort !== 'none' && effort !== 'off') body.thinking = { type: 'enabled' };
+    else body.thinking = { type: 'disabled' };
     const tools = chatToolsFromCommon(req.tools);
     if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = req.toolChoice; }
     return {
@@ -53,9 +68,13 @@ export const zaiBackend: BackendAdapter = {
       const payload = line.slice(5).trim();
       if (!payload || payload === '[DONE]') continue;
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
+      const u = chatUsage(j.usage);
+      if (u) out.push({ type: 'usage', usage: u });
       const ch = j.choices?.[0];
-      const text = ch?.delta?.content ?? ch?.message?.content;
-      if (typeof text === 'string' && text) out.push({ type: 'text', text });
+      const reasoning = ch?.delta?.reasoning_content ?? ch?.message?.reasoning_content;
+      if (typeof reasoning === 'string' && reasoning) out.push({ type: 'thinking_delta', text: reasoning });
+      const text = chatDeltaText(ch?.delta?.content ?? ch?.message?.content);
+      if (text) out.push({ type: 'text', text });
       const toolCalls = ch?.delta?.tool_calls ?? ch?.message?.tool_calls;
       if (Array.isArray(toolCalls)) out.push(...parseChatToolDeltas(toolCalls));
       if (ch?.finish_reason) out.push({ type: 'done', finishReason: ch.finish_reason });

@@ -8,10 +8,13 @@ import {
   forEachUpstreamEvent,
   toolAccumulator,
 } from '../proxy/server.js';
-import type { StreamCtx } from '../proxy/types.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
+import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
+import type { CommonUsage, StreamCtx } from '../proxy/types.js';
+import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
-import { defaultStatsManager } from './stats.js';
-import { parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel } from './models.js';
+import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
+import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, visibleVirtualModels } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
@@ -25,6 +28,7 @@ import {
   preferProvider,
   saveRoutePriority,
 } from './route-priority.js';
+import { handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
 export { tryServeDashboard } from './dashboard-static.js';
 
 export interface GatewayCredential {
@@ -37,6 +41,8 @@ export interface GatewayServerOptions {
   host?: string;
   defaultProfile?: string;
   getCredential?: (accountName: string) => Promise<GatewayCredential | null>;
+  /** Stats backend override (tests). Defaults to the shared sqlite manager. */
+  stats?: GatewayStatsManager;
 }
 
 export interface GatewayHandle {
@@ -55,10 +61,18 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+async function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
 export function detectSourceProvider(urlPath: string, req: { headers: http.IncomingHttpHeaders }): string {
   if (urlPath.includes('/messages')) return 'claude';
   if (urlPath.includes('/responses')) return 'codex';
-  if (urlPath.includes('/generateContent')) return 'gemini';
+  if (/generatecontent/i.test(urlPath)) return 'gemini'; // :generateContent / :streamGenerateContent
   if (urlPath.includes('/chat/completions') || urlPath.includes('/completions')) {
     const ua = String(req.headers['user-agent'] || '');
     if (/\bcodex\b/i.test(ua)) return 'codex';
@@ -67,10 +81,33 @@ export function detectSourceProvider(urlPath: string, req: { headers: http.Incom
   return 'codex';
 }
 
+// Account + credential resolution shared by inference and count_tokens (which needs
+// the backend family to decide between upstream passthrough and local estimate).
+async function resolveTarget(
+  opts: GatewayServerOptions,
+  requestedModel: string,
+  headerProfile?: string,
+): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null }> {
+  const route = parseModelRoute(requestedModel, headerProfile);
+  const stored = listAccounts();
+  const targetAccount = route.accountName
+    || opts.defaultProfile
+    || stored.find((a) => a.name === 'personal.codex')?.name
+    || getActive('codex')
+    || getActive('claude')
+    || stored[0]?.name
+    || 'default';
+  const cred = opts.getCredential
+    ? await opts.getCredential(targetAccount)
+    : await defaultTokenManager.getCredential(targetAccount);
+  return { route, targetAccount, cred };
+}
+
 
 export async function startGatewayServer(opts: GatewayServerOptions = {}): Promise<GatewayHandle> {
   const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
+  const stats = opts.stats ?? defaultStatsManager;
 
   const server = http.createServer(async (req, res) => {
     const reqId = randomUUID().slice(0, 8);
@@ -109,9 +146,39 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // 4. Desktop / Dashboard REST API: Stats
     if (req.method === 'GET' && urlPath === '/api/stats') {
-      const stats = defaultStatsManager.getAll();
+      const rows = stats.getAll();
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(stats));
+      res.end(JSON.stringify(rows));
+      return;
+    }
+
+    // Per-request token history for the future stats page. Read-only rollups
+    // over the sqlite request log: totals, per-account/model splits, daily
+    // series (?days=, ?account=, ?provider=, ?model=).
+    if (req.method === 'GET' && urlPath === '/api/stats/summary') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const filter = {
+        ...(q.get('account') ? { account: q.get('account') as string } : {}),
+        ...(q.get('provider') ? { provider: q.get('provider') as string } : {}),
+        ...(q.get('model') ? { model: q.get('model') as string } : {}),
+      };
+      const summary = stats.getSummary(Number(q.get('days')) || 7, filter);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(summary));
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/stats/requests') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const filter = {
+        ...(q.get('account') ? { account: q.get('account') as string } : {}),
+        ...(q.get('provider') ? { provider: q.get('provider') as string } : {}),
+        ...(q.get('model') ? { model: q.get('model') as string } : {}),
+        ...(q.get('status') ? { status: q.get('status') as string } : {}),
+      };
+      const rows = stats.getRecent(Number(q.get('limit')) || 50, filter);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rows));
       return;
     }
 
@@ -146,9 +213,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         } catch {
           quotas = [];
         }
-        if (quotas.length) defaultStatsManager.setQuotas(a.accountName, a.provider, quotas);
+        if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
+        else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
       }));
-      const rows = buildUsageRows(accounts, defaultStatsManager.getAll());
+      const rows = buildUsageRows(accounts, stats.getAll());
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(rows));
       return;
@@ -170,7 +238,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     if (req.method === 'GET' && urlPath === '/api/model-groups') {
-      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
+      const force = (req.url || '').includes('refresh=1');
+      if (!force) void refreshAndBuildVirtualModels();
+      const virtualModels = sortVirtualModelsByLabel(
+        force ? await refreshAndBuildVirtualModels() : buildVirtualModels(),
+      );
       const policy = loadRoutePriority();
       const groups = groupModelsByRealId(virtualModels.map((m) => ({
         id: m.id,
@@ -221,7 +293,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // 6. Models API (GET /v1/models or GET /models)
     if (req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath)) {
-      const virtualModels = sortVirtualModelsByLabel(await refreshAndBuildVirtualModels());
+      const virtualModels = sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels()));
       const choices = virtualModels.map((m) => ({ id: m.id, model: m.realModel }));
       const responseData = urlPath.includes('v1beta')
         ? pickAgent('agy')!.formatModels!(choices)
@@ -244,9 +316,62 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    if (req.method === 'POST' && isDevinRpcPath(urlPath)) {
+      let clientClosed = false;
+      res.on('close', () => {
+        if (!res.writableEnded) clientClosed = true;
+      });
+      try {
+        const raw = await readRawBody(req);
+        await handleDevinRpc({
+          req,
+          res,
+          raw,
+          urlPath,
+          reqId,
+          isCancelled: () => clientClosed,
+          resolveTarget: (model, header) => resolveTarget(opts, model, header),
+          listVirtualIds: async () => sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())).map((m) => m.id),
+        });
+      } catch (err: any) {
+        dlog(`[gateway:${reqId}] devin-rpc error: ${err?.message || err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Devin RPC error', message: err?.message || String(err) }));
+        } else {
+          try { res.end(); } catch {}
+        }
+      }
+      return;
+    }
+
     const isCountTokens = req.method === 'POST' && /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath);
     if (isCountTokens) {
       const rawBody = await readBody(req);
+      let bodyObj: any = {};
+      try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
+      const { route, cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      // Claude-family backend answers count_tokens for real on the same wire.
+      if (cred && wireFamilyForProvider(cred.provider) === 'messages') {
+        const up = rewritePassthrough(cred.provider, {
+          path: urlPath, body: bodyObj, cred: cred.token, model: route.realModel,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          try {
+            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(cred.provider.toLowerCase()) ?? undefined);
+            if (upstreamRes.ok) {
+              dlog(`[gateway:${reqId}] count_tokens -> upstream passthrough ${upstreamRes.status}`);
+              await pipeUpstreamResponse(upstreamRes, res, () => false);
+              return;
+            }
+            try { await upstreamRes.body?.cancel(); } catch {}
+          } catch (e: any) {
+            dlog(`[gateway:${reqId}] count_tokens passthrough failed: ${e?.message || e} — local estimate`);
+          }
+        }
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ input_tokens: estimateAnthropicInputTokens(rawBody) }));
       return;
@@ -278,20 +403,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       try { body = rawBody ? JSON.parse(rawBody) : {}; } catch {}
 
       const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
-      const requestedModel = body.model || '';
-      const route = parseModelRoute(requestedModel, headerProfile);
-
-      const stored = listAccounts();
-      const targetAccount = route.accountName
-        || opts.defaultProfile
-        || stored.find((a) => a.name === 'personal.codex')?.name
-        || getActive('codex')
-        || getActive('claude')
-        || stored[0]?.name
-        || 'default';
-      const cred = opts.getCredential
-        ? await opts.getCredential(targetAccount)
-        : await defaultTokenManager.getCredential(targetAccount);
+      // agy/gemini carries the model in the URL path, not body.model.
+      const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
+      const requestedModel = body.model || pathModel;
+      const { route, targetAccount, cred } = await resolveTarget(opts, requestedModel, headerProfile);
 
       if (!cred) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -306,22 +421,82 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const sourceProvider = detectSourceProvider(urlPath, req);
       const targetProvider = cred.provider.toLowerCase();
 
+      // Same wire family on both ends → rewrite auth/model and pipe bytes through;
+      // COMMON transcode runs only when the families differ.
+      const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(sourceProvider);
+      const targetFamily = wireFamilyForProvider(targetProvider);
+      const reqStartedAt = Date.now();
+      const finishRequest = (
+        usage: CommonUsage,
+        status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error',
+        extra?: { httpStatus?: number; stream?: boolean; error?: string },
+      ) => {
+        stats.recordRequest({
+          account: targetAccount, provider: targetProvider, model: route.realModel,
+          source: sourceProvider, stream: extra?.stream, status,
+          httpStatus: extra?.httpStatus, durationMs: Date.now() - reqStartedAt,
+          input: usage.input, output: usage.output, cached: usage.cached, reasoning: usage.reasoning,
+          error: extra?.error,
+        });
+      };
+      if (sameWireFamily(sourceFamily, targetFamily)) {
+        const up = rewritePassthrough(targetProvider, {
+          path: urlPath, body, cred: cred.token, model: route.realModel,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
+          dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
+          const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
+          if (upstreamRes.ok && errText == null) {
+            let usage = newUsageAcc();
+            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
+              family: targetFamily ?? undefined,
+              onUsage: (u) => { usage = mergeUsage(usage, u); },
+            });
+            finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
+              httpStatus: upstreamRes.status, stream: body?.stream !== false,
+            });
+            return;
+          }
+          try { await upstreamRes.body?.cancel(); } catch {}
+          if (transient) {
+            dlog(`[gateway:${reqId}] passthrough ${upstreamRes.status} — COMMON fallback`);
+          } else {
+            finishRequest(newUsageAcc(), 'upstream_error', {
+              httpStatus: upstreamRes.status, stream: body?.stream !== false, error: (errText || '').slice(0, 300),
+            });
+            res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+            res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+            return;
+          }
+        } else {
+          dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
+        }
+      }
+
       const agent = pickAgent(sourceProvider);
       const backend = pickBackend(targetProvider);
 
       if (!agent || !backend) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}` }));
+        const status = backend ? 500 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: backend
+            ? `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}`
+            : `Provider '${targetProvider}' is not a routable inference backend`,
+        }));
         return;
       }
 
       const common = agent.parseRequest(urlPath, body);
+      common.sourceFamily = sourceFamily;
       const up = backend.buildRequest(common, cred.token);
 
       dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
       const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
-      defaultStatsManager.recordUsage(targetAccount, targetProvider);
 
       const ctx: StreamCtx = {
         id: 'chatcmpl-asx-' + reqId,
@@ -333,6 +508,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       if (!upstreamRes.ok || errText != null) {
         const detail = (errText ?? '').slice(0, 300);
+        finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
         const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
         if (common.stream) {
           res.writeHead(200, agent.streamHeaders());
@@ -349,12 +525,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       if (common.stream) {
         res.writeHead(200, agent.streamHeaders());
         let sawDone = false;
+        let usage = newUsageAcc();
         const tools = toolAccumulator();
         const flush = () => { for (const t of tools.list()) res.write(agent.formatStreamChunk(t, ctx)); tools.clear(); };
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done') { flush(); sawDone = true; }
+            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
             res.write(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
           flush();
@@ -373,14 +551,20 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
           try { res.end(); } catch {}
+          finishRequest(usage, clientClosed ? 'client_cancelled' : sawDone ? 'ok' : 'error', {
+            httpStatus: upstreamRes.status, stream: true,
+          });
         }
       } else {
         let text = '';
         let finishReason: string | undefined;
+        let usage = newUsageAcc();
         const tools = toolAccumulator();
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'text') text += ev.text;
+            else if (ev.type === 'error') text += ev.message;
             else if (ev.type === 'tool_call_delta') tools.push(ev);
             else if (ev.type === 'done') finishReason = ev.finishReason;
           }, { isCancelled: () => clientClosed });
@@ -388,6 +572,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
+          finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
+            httpStatus: upstreamRes.status, stream: false,
+          });
         }
         const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
         res.writeHead(200, { 'Content-Type': 'application/json' });

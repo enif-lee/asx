@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { ProxyHandle, ProxyStartOptions, CommonEvent, StreamCtx } from './types.js';
 import { pickAgent, pickBackend } from './adapters/index.js';
 import { normalizeToolArguments } from './adapters/util.js';
-import { backendChoices, refreshBackendChoices } from './models.js';
+import { backendChoices, refreshBackendChoices, resolveChoice } from './models.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire-family.js';
+import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
 import { dlog } from '../utils/log.js';
 
 // Short-lived in-process proxy for one exec session.
@@ -66,10 +68,30 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       }
 
       // Claude Code (and the Anthropic SDK) POST /v1/messages/count_tokens and expect
-      // { input_tokens: number }. Backends don't share this wire, so estimate locally —
-      // accuracy only matters for UI meters / budget gates, not for inference quality.
+      // { input_tokens: number }. A Claude backend can answer for real (same wire) —
+      // forward upstream. Anything else estimates locally; accuracy only matters for
+      // UI meters / budget gates, not for inference quality.
       if (isCountTokens) {
         const rawBody = await readBody(req);
+        if (wireFamilyForProvider(backendProvider) === 'messages' && cred) {
+          let bodyObj: any = {};
+          try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+          const up = rewritePassthrough(backendProvider, {
+            path: urlPath, body: bodyObj, cred,
+            model: resolveChoice(backendProvider, bodyObj.model).model,
+            agentHeaders: req.headers,
+          });
+          if (up) {
+            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, backend ?? undefined);
+            if (upstreamRes.ok) {
+              dlog(`[asx-proxy] count_tokens -> upstream passthrough ${upstreamRes.status}`);
+              await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+              return;
+            }
+            dlog(`[asx-proxy] count_tokens upstream ${upstreamRes.status} — local estimate`);
+            try { await upstreamRes.body?.cancel(); } catch {}
+          }
+        }
         const inputTokens = estimateAnthropicInputTokens(rawBody);
         dlog(`[asx-proxy] count_tokens ~${inputTokens}`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -89,7 +111,42 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       const rawBody = await readBody(req);
       let body: any; try { body = rawBody ? JSON.parse(rawBody) : {}; } catch { body = {}; }
 
+      // Same wire family on both ends → rewrite auth/model and pipe bytes through.
+      // The request path decides the wire the agent actually sent; the backend provider
+      // decides the upstream wire. COMMON runs only when the families differ.
+      const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(agentProvider);
+      const targetFamily = wireFamilyForProvider(backendProvider);
+      if (sameWireFamily(sourceFamily, targetFamily) && cred) {
+        const requestedModel = body.model
+          || decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
+        const up = rewritePassthrough(backendProvider, {
+          path: urlPath, body, cred,
+          model: resolveChoice(backendProvider, requestedModel).model,
+          agentHeaders: req.headers,
+        });
+        if (up) {
+          dlog(`[asx-proxy] passthrough ${sourceFamily} -> ${up.url} model=${requestedModel}`);
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
+          dlog(`[asx-proxy] upstream ${up.url} -> ${upstreamRes.status}`);
+          const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
+          if (upstreamRes.ok && errText == null) {
+            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+            return;
+          }
+          try { await upstreamRes.body?.cancel(); } catch {}
+          if (transient) {
+            dlog(`[asx-proxy] passthrough ${upstreamRes.status} — COMMON fallback`);
+          } else {
+            res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+            res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+            return;
+          }
+        }
+        dlog('[asx-proxy] passthrough unavailable — COMMON fallback');
+      }
+
       const common = agent.parseRequest(urlPath, body);
+      common.sourceFamily = sourceFamily;
       dlog(`[asx-proxy] req model=${common.model} msgs=${common.messages.length} stream=${common.stream} prompt~="${(common.messages.at(-1)?.content || '').slice(0, 50)}"`);
 
       const up = backend.buildRequest(common, cred);
@@ -128,7 +185,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done') { flush(); sawDone = true; }
+            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
             res.write(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
           flush(); // stream may end without an explicit 'done'
@@ -326,7 +383,16 @@ const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 
 // HTTP statuses that are never worth retrying — the request itself is invalid or auth is wrong.
 // Retrying these only wastes time and makes "connection keeps failing" worse.
-const FATAL_STATUS = new Set([400, 401, 403, 404, 405, 410, 422]);
+const FATAL_STATUS = new Set([400, 401, 403, 404, 405, 410, 415, 422]);
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const sec = Number(header);
+  if (Number.isFinite(sec) && sec >= 0) return Math.min(sec * 1000, 30_000);
+  const when = Date.parse(header);
+  if (!Number.isNaN(when)) return Math.min(Math.max(0, when - Date.now()), 30_000);
+  return undefined;
+}
 
 // Distinguish a thrown fetch error that may be transient (network timeout, DNS hiccup,
 // connection reset) from one that is permanent (e.g. invalid URL). We err on the side of
@@ -400,10 +466,12 @@ export async function fetchUpstreamWithRetry(
   const ttfbMs = resolveTtfbTimeoutMs(opts);
   let lastRes: Response | undefined;
   let lastText = '';
+  let nextDelay: number | undefined;
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
-      // Exponential backoff with jitter; cap grows with attempts to tolerate longer outages.
-      const backoff = Math.min(30000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 500);
+      // Exponential backoff with jitter; honor Retry-After when the upstream sent one.
+      const backoff = nextDelay ?? (Math.min(30000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 500));
+      nextDelay = undefined;
       dlog(`[asx-proxy] retry ${attempt}/${retries} after ${backoff}ms (overload)`);
       await sleep(backoff);
     }
@@ -436,7 +504,11 @@ export async function fetchUpstreamWithRetry(
     // Fatal HTTP status — no point retrying (auth failure, bad request, etc.).
     if (FATAL_STATUS.has(res.status)) return { res, errText: text };
     const retryable = RETRYABLE_STATUS.has(res.status) || !!backend?.isRetryable?.(res.status, text);
-    if (attempt < retries && retryable) continue;
+    if (attempt < retries && retryable) {
+      const ra = parseRetryAfterMs(res.headers.get('retry-after'));
+      if (ra != null) nextDelay = Math.max(ra, 200);
+      continue;
+    }
     return { res, errText: text };
   }
   if (!lastRes) throw new Error(lastText || 'upstream fetch failed'); // only network errors, no Response

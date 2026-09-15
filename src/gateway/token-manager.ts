@@ -1,6 +1,5 @@
 import { listAccounts, getAccountByName } from '../storage/account-store.js';
-import { getSecret, setSecret } from '../storage/secure-store.js';
-import { readVaultCredential, writeVaultCredential } from '../docker/credentials.js';
+import { readVaultCredential } from '../docker/credentials.js';
 import { SingleFlight } from './single-flight.js';
 import { getAdapter } from '../providers/index.js';
 import { dlog } from '../utils/log.js';
@@ -38,6 +37,8 @@ export class GatewayTokenManager {
     }
 
     return this.singleFlight.do(cacheKey, async () => {
+      // Vault-only: the container is the single source of truth. Accounts
+      // without a vault user have no credential (no host fallback).
       let rawCred: string | null = null;
 
       if (vaultUser) {
@@ -46,10 +47,6 @@ export class GatewayTokenManager {
         } catch (e: any) {
           dlog(`[token-manager] failed reading vault credential for ${vaultUser}: ${e?.message}`);
         }
-      }
-
-      if (!rawCred) {
-        rawCred = await getSecret(provider, accountName);
       }
 
       if (!rawCred) {
@@ -66,12 +63,10 @@ export class GatewayTokenManager {
           if (adapter.refresh) {
             const res = await adapter.refresh(accountName);
             if (res.ok) {
-              const updated = await getSecret(provider, accountName);
-              if (updated) {
-                token = updated;
-                // Sync back to container vault user home
-                if (vaultUser) await writeVaultCredential(vaultUser, provider, updated).catch(() => {});
-              }
+              const updated = vaultUser
+                ? await readVaultCredential(vaultUser, provider).catch(() => null)
+                : null;
+              if (updated) token = updated;
             }
           }
         }

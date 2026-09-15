@@ -34,120 +34,15 @@ export function getConfigBaseDir(): string {
   return process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
 }
 
-export function getHomeDotDir(name: string): string {
-  // ~/.name  (common for claude, codex, grok, etc.)
-  return path.join(os.homedir(), `.${name}`);
-}
-
-// === Claude Code ===
-export function getClaudeConfigDir(): string {
-  // CLAUDE_CONFIG_DIR overrides the base (affects credentials on non-mac)
-  if (process.env.CLAUDE_CONFIG_DIR) {
-    return expandHome(process.env.CLAUDE_CONFIG_DIR);
-  }
-  return getHomeDotDir('claude');
-}
-
-export function getClaudeCredentialsPath(): string {
-  const base = getClaudeConfigDir();
-  // On mac the real creds are in Keychain; this path is used on Linux/Win (and as fallback)
-  return path.join(base, '.credentials.json');
-}
-
-// === Codex ===
-export function getCodexHome(): string {
-  if (process.env.CODEX_HOME) return expandHome(process.env.CODEX_HOME);
-  return getHomeDotDir('codex');
-}
-
-export function getCodexAuthPath(): string {
-  return path.join(getCodexHome(), 'auth.json');
-}
-
 // === Grok ===
+// Host home is only used to read the installed CLI version for API headers
+// (never credentials — those live in the vault container).
 export function getGrokHome(): string {
   if (process.env.GROK_HOME) return expandHome(process.env.GROK_HOME);
-  return getHomeDotDir('grok');
+  return path.join(os.homedir(), '.grok');
 }
 
-export function getGrokAuthPath(): string {
-  return path.join(getGrokHome(), 'auth.json');
-}
-
-// === Pi coding agent (https://pi.dev) ===
-// Config lives under PI_CODING_AGENT_DIR (default ~/.pi/agent): auth.json, models.json, sessions/, …
-export function getPiAgentDir(): string {
-  if (process.env.PI_CODING_AGENT_DIR) return expandHome(process.env.PI_CODING_AGENT_DIR);
-  return path.join(getHomeDotDir('pi'), 'agent');
-}
-
-export function getPiAuthPath(): string {
-  return path.join(getPiAgentDir(), 'auth.json');
-}
-
-/** Cursor desktop `state.vscdb` (holds cursorAuth/accessToken). Override with ASX_CURSOR_VSCDB. */
-export function getCursorStateVscdbPath(): string {
-  const override = (process.env.ASX_CURSOR_VSCDB || '').trim();
-  if (override) return expandHome(override);
-  return path.join(getConfigBaseDir(), 'Cursor', 'User', 'globalStorage', 'state.vscdb');
-}
-
-/**
- * cursor-agent CLI auth.json after `cursor-agent login`.
- * Darwin: ~/.cursor/auth.json  Linux: ~/.config/cursor/auth.json
- */
-export function getCursorCliAuthPath(): string {
-  const override = (process.env.ASX_CURSOR_AUTH_FILE || '').trim();
-  if (override) return expandHome(override);
-  const plat = getPlatform();
-  if (plat === 'darwin') return path.join(os.homedir(), '.cursor', 'auth.json');
-  if (plat === 'win32') {
-    const appdata = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    return path.join(appdata, 'Cursor', 'auth.json');
-  }
-  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  return path.join(xdg, 'cursor', 'auth.json');
-}
-
-// === Devin CLI (https://devin.ai) ===
-// Auth lives in XDG data dir: $XDG_DATA_HOME/devin/credentials.toml
-// (default ~/.local/share/devin/credentials.toml), holding windsurf_api_key
-// plus server URLs. Settings live under XDG_CONFIG_HOME/devin/.
-export function getDevinDataDir(): string {
-  const xdg = (process.env.XDG_DATA_HOME || '').trim();
-  if (xdg) return path.join(expandHome(xdg), 'devin');
-  return path.join(os.homedir(), '.local', 'share', 'devin');
-}
-
-export function getDevinCredentialsPath(): string {
-  return path.join(getDevinDataDir(), 'credentials.toml');
-}
-
-export function getDevinConfigDir(): string {
-  // Devin honors XDG on all platforms (macOS included: ~/.config/devin).
-  const xdg = (process.env.XDG_CONFIG_HOME || '').trim();
-  if (xdg) return path.join(expandHome(xdg), 'devin');
-  return path.join(os.homedir(), '.config', 'devin');
-}
-
-// === Antigravity (agy) ===
-export function getAgyHome(): string {
-  return getHomeDotDir('gemini');
-}
-
-export function getAgyAuthPath(): string {
-  return path.join(getAgyHome(), 'oauth_creds.json');
-}
-
-export function getAgyAccountsPath(): string {
-  return path.join(getAgyHome(), 'google_accounts.json');
-}
-
-// Backward-compat aliases
-export const getGeminiHome = getAgyHome;
-export const getGeminiAuthPath = getAgyAuthPath;
-export const getGeminiAccountsPath = getAgyAccountsPath;
-
+// Generic helper to ensure parent dir
 
 // Generic helper to ensure parent dir
 export function ensureDirFor(filePath: string): void {
@@ -165,13 +60,6 @@ export function getAsxConfigDir(): string {
 
 export function getAsxAccountsPath(): string {
   return path.join(getAsxConfigDir(), 'accounts.json');
-}
-
-// Persistent per-profile home directories live here. Isolated agent profiles use
-// this as the native CLI home (CODEX_HOME/CLAUDE_CONFIG_DIR/GROK_HOME). Claude on
-// macOS stores the OAuth secret in the matching hashed Keychain service.
-export function getAsxProfilesDir(): string {
-  return path.join(getAsxConfigDir(), 'profiles');
 }
 
 // Read the installed grok CLI version from ~/.grok/version.json, with a fallback

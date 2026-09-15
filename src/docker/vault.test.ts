@@ -94,3 +94,21 @@ describe.skipIf(!dockerAvailable)('Docker Credential Vault (Live Container)', { 
     expect(res2.stdout.trim()).toBe(TEST_USER_2);
   });
 });
+
+describe.skipIf(!dockerAvailable)('vault user reprovisioning (image-recreate durability)', () => {
+  it('reprovisionVaultUsers is idempotent and keeps account users present', async () => {
+    const { reprovisionVaultUsers } = await import('./users.js');
+    const { listAccounts } = await import('../storage/account-store.js');
+    const fixed = await reprovisionVaultUsers();
+    expect(Array.isArray(fixed)).toBe(true);
+    const expected = new Set(
+      listAccounts()
+        .filter((a) => a.profileType === 'vault' && a.vaultUser)
+        .map((a) => a.vaultUser as string),
+    );
+    for (const u of expected) {
+      const check = await execInVault(['id', '-u', u]);
+      expect(check.code, `vault user ${u} exists`).toBe(0);
+    }
+  });
+});

@@ -68,11 +68,20 @@ function catalogFromInject(frontend: string, env: NodeJS.ProcessEnv, tempDir: st
     if (fromMap.length) return fromMap;
     return settings.model ? [settings.model] : [];
   }
+  if (frontend === 'cursor') {
+    return (env.AGENT_LOCAL_MODELS || '').split(',').filter(Boolean);
+  }
+  if (frontend === 'devin') {
+    const cred = path.join(env.XDG_DATA_HOME as string, 'devin', 'credentials.toml');
+    return fs.existsSync(cred) && fs.readFileSync(cred, 'utf8').includes('asx-proxy-dummy')
+      ? ['asx-proxy-dummy']
+      : [];
+  }
   return [];
 }
 
 describe('harness dummy auth + model catalog (shipped inject)', () => {
-  const harnesses = ['claude', 'codex', 'grok', 'pi', 'agy'] as const;
+  const harnesses = ['claude', 'codex', 'grok', 'pi', 'agy', 'cursor', 'devin'] as const;
 
   for (const harness of harnesses) {
     it(`injects dummy auth and a non-empty catalog for ${harness}`, async () => {

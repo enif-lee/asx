@@ -1,4 +1,5 @@
 import { execInVault } from './container.js';
+import { listAccounts } from '../storage/account-store.js';
 import type { VaultUser } from './types.js';
 
 /** Image/system accounts that must never be reused as vault POSIX users. */
@@ -129,4 +130,41 @@ export async function inspectUserCredentials(username: string): Promise<VaultUse
   }
 
   return creds;
+}
+
+/**
+ * Recreate POSIX users wiped by a fresh vault image. /home/* persists in the
+ * volume, so after a container recreate every known vault account still has a
+ * home dir but no Linux user — execInVault as that user (usage, refresh,
+ * login status) fails until the user exists again.
+ *
+ * Idempotent: existing users are untouched; ensureVaultUser also re-fixes
+ * home-dir ownership (fresh images assign new UIDs).
+ */
+export async function reprovisionVaultUsers(): Promise<string[]> {
+  let accounts: Array<{ profileType?: string; vaultUser?: string }>;
+  try {
+    accounts = listAccounts();
+  } catch {
+    return [];
+  }
+  const users = new Set<string>();
+  for (const a of accounts) {
+    const u = a.vaultUser;
+    if (a.profileType === 'vault' && typeof u === 'string' && /^[a-zA-Z0-9._-]+$/.test(u)) {
+      users.add(u);
+    }
+  }
+  const fixed: string[] = [];
+  for (const u of users) {
+    try {
+      const check = await execInVault(['id', '-u', u]);
+      if (check.code === 0) continue;
+      await ensureVaultUser(u);
+      fixed.push(u);
+    } catch {
+      // One bad account must not block the rest.
+    }
+  }
+  return fixed;
 }

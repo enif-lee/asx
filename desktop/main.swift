@@ -16,8 +16,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             button.imageScaling = .scaleProportionallyDown
             button.title = ""
             button.toolTip = "asx"
-            button.action = #selector(togglePopover)
+            button.action = #selector(statusClicked)
             button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 540))
@@ -27,16 +28,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         webView = WKWebView(frame: container.bounds)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
-        webView.setValue(true, forKey: "drawsBackground")
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.wantsLayer = true
+        webView.layer?.backgroundColor = NSColor(calibratedWhite: 0.067, alpha: 1).cgColor
+        if #available(macOS 12.0, *) {
+            webView.underPageBackgroundColor = NSColor(calibratedWhite: 0.067, alpha: 1)
+        }
         container.addSubview(webView)
 
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         let viewController = NSViewController()
         viewController.view = container
         popover.contentSize = NSSize(width: 440, height: 540)
         popover.contentViewController = viewController
         popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .darkAqua)
 
         loadDashboard()
+    }
+
+    func isDashboardLoaded() -> Bool {
+        guard let url = webView.url, let host = url.host else { return false }
+        return host == "127.0.0.1" && url.path.hasPrefix("/dashboard")
+    }
+
+    @objc func statusClicked() {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        // Right-click (or Ctrl+click) opens the menu; left-click toggles the popover.
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            showStatusMenu()
+        } else {
+            togglePopover()
+        }
+    }
+
+    func showStatusMenu() {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "Quit asx", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
     }
 
     @objc func togglePopover() {
@@ -44,7 +80,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             if popover.isShown {
                 popover.performClose(nil)
             } else {
-                loadDashboard()
+                if isDashboardLoaded() {
+                    webView.evaluateJavaScript("window.__asxRefresh&&window.__asxRefresh()", completionHandler: nil)
+                } else {
+                    loadDashboard()
+                }
                 popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
                 NSApp.activate(ignoringOtherApps: true)
             }

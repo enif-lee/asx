@@ -12,6 +12,7 @@ import {
   hashImageInputs,
   imageInputsStale,
   shouldRebuildVaultImage,
+  imageStartsGatewayBundle,
   shouldReloadGatewayCode,
   latestDistJsMtimeMs,
   vaultUserExecEnv,
@@ -97,6 +98,13 @@ describe('vault container run plan', () => {
     expect(shouldRebuildVaultImage({ labeled: true, currentHash: 'aaa', stampHash: 'aaa' })).toBe('skip');
     expect(shouldRebuildVaultImage({ labeled: true, currentHash: 'bbb', stampHash: 'aaa' })).toBe('rebuild');
     expect(shouldRebuildVaultImage({ labeled: false, currentHash: 'aaa', stampHash: 'aaa' })).toBe('rebuild');
+  });
+
+  it('rejects pre-vite image commands that still launch dist/gateway/bin.js', () => {
+    expect(imageStartsGatewayBundle(['node', '/app/dist/asx-gateway.mjs'])).toBe(true);
+    expect(imageStartsGatewayBundle(['node', 'dist/asx-gateway.mjs'])).toBe(true);
+    expect(imageStartsGatewayBundle(['node', 'dist/gateway/bin.js'])).toBe(false);
+    expect(imageStartsGatewayBundle(undefined)).toBe(false);
   });
 
   it('hashes image input files stably and changes when content changes', () => {

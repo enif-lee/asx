@@ -12,8 +12,7 @@ const __dirname = path.dirname(__filename);
 import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
 import { listAccounts, getActive, getAccountByName, setProfileType } from './storage/account-store.js';
-import { getSecret } from './storage/secure-store.js';
-import { HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
+import { HARNESS_ALIASES, HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
 import {
   isDockerAvailable,
   getVaultStatus,
@@ -91,18 +90,18 @@ const program = new Command();
 
 program
   .name('asx')
-  .description('Multi-account switcher: asx [harness] talks to the Docker gateway. Credentials live in provider-native stores.')
+  .description('Multi-account switcher: asx [harness] talks to the Docker gateway. Credentials live in the Docker vault container.')
   // Keep `-v` free for `asx list -v` (vault columns). Version is `--version` only.
   .version('0.3.0', '--version');
 
 program
   .command('list [provider]')
   .alias('ls')
-  .description('List accounts per provider (or all). -u usage, -d credentials, -v vault, -s active/system.')
+  .description('List accounts per provider (or all). -u usage, -d vault status, -v vault, -s active.')
   .option('-u, --usage', 'Show usage/quota bars for each listed account')
-  .option('-d, --debug', 'Show stored credentials (debug mode)')
+  .option('-d, --debug', 'Show vault credential status (debug mode)')
   .option('-v, --vault', 'Show vault Linux user for each account')
-  .option('-s, --system', 'Show Active and System columns')
+  .option('-s, --system', 'Show Active column')
   .action(async (provider?: string, opts: { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean } = {}) => {
     let provs: string[] = [];
     let singleName: string | undefined;
@@ -132,9 +131,9 @@ program
     }
 
     // Collect rows across providers; empty providers are skipped entirely.
-    type Row = { p: string; name: string; email: string; vaultUser?: string; vaultLabel?: string; active: boolean; live: boolean; usage: string };
+    type Row = { p: string; name: string; email: string; vaultUser?: string; vaultLabel?: string; active: boolean; usage: string };
     const rows: Row[] = [];
-    const debugCreds: Array<{ p: string; name: string; cred: string }> = [];
+    const debugVault: Array<{ p: string; name: string; status: string }> = [];
 
     for (const p of provs) {
       const accts = singleName
@@ -144,37 +143,14 @@ program
       const active = getActive(p);
       const adapter = getAdapter(p);
 
-      // Detect which (if any) of our stored accounts matches the *actual* credential
-      // currently loaded in the system (keychain / ~/.codex/auth.json / ~/.grok/auth.json etc.)
-      let liveCredential: string | null = null;
-      try {
-        liveCredential = await (adapter.getCurrentCredential?.() ?? Promise.resolve(null));
-      } catch {}
-
-      let getSecretFn: ((provider: string, name: string) => Promise<string | null>) | null = null;
-      if (liveCredential) {
-        try {
-          const mod = await import('./storage/secure-store.js');
-          getSecretFn = mod.getSecret;
-        } catch {}
-      }
-
       for (const a of accts) {
-        let live = false;
-        if (liveCredential && getSecretFn) {
-          try {
-            const stored = await getSecretFn(p, a.name);
-            if (stored === liveCredential) live = true;
-          } catch {}
-        }
-
         if (opts.debug) {
+          // Vault credential presence only — never content.
           try {
-            const { getSecret } = await import('./storage/secure-store.js');
-            const cred = await getSecret(p, a.name);
-            debugCreds.push({ p, name: a.name, cred: cred || '(none)' });
+            const raw = a.vaultUser ? await readVaultCredential(a.vaultUser, p).catch(() => null) : null;
+            debugVault.push({ p, name: a.name, status: raw ? `vault:${a.vaultUser} (${raw.length} bytes)` : '(no vault credential)' });
           } catch (e: any) {
-            debugCreds.push({ p, name: a.name, cred: `error - ${e.message || e}` });
+            debugVault.push({ p, name: a.name, status: `error - ${e.message || e}` });
           }
         }
 
@@ -197,7 +173,6 @@ program
           vaultUser: a.vaultUser,
           vaultLabel: a.label,
           active: a.name === active,
-          live,
           usage,
         });
       }
@@ -245,7 +220,6 @@ program
       vaultUser: r.vaultUser,
       vaultLabel: r.vaultLabel,
       active: r.active,
-      live: r.live,
       usage: r.usage,
     })), { vault: opts.vault, system: opts.system, usage: opts.usage });
     const table = new Table({
@@ -266,10 +240,6 @@ program
         if (nameIdx >= 0) cells[nameIdx] = chalk.green(r.name);
         if (activeIdx >= 0) cells[activeIdx] = chalk.green('*');
       }
-      if (opts.system && r.live) {
-        const sysIdx = col('System');
-        if (sysIdx >= 0) cells[sysIdx] = chalk.cyan('●');
-      }
       const usageIdx = col('Usage');
       if (usageIdx >= 0 && !r.usage) cells[usageIdx] = chalk.gray('—');
       table.push(cells);
@@ -280,12 +250,12 @@ program
     // (only those shade elapsed window time brighter than the future).
     const PACE_PROVIDERS = new Set(['codex', 'claude', 'cursor', 'grok', 'devin']);
     if (opts.usage && rows.some((r) => r.usage && PACE_PROVIDERS.has(r.p))) {
-      console.log(chalk.gray('  ▒ = elapsed window time (usage past ▒ means over pace)'));
+      console.log(chalk.gray('  ▒ = elapsed window time (bright usage past the estimate means over pace)'));
     }
 
     if (opts.debug) {
-      for (const d of debugCreds) {
-        console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.cred}`));
+      for (const d of debugVault) {
+        console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.status}`));
       }
     }
   });
@@ -319,11 +289,6 @@ async function runVaultLoginFlow(
   const p = provider.toLowerCase();
   if (opts.longLived && (p === 'claude' || p === 'claude-code')) {
     try {
-      const adapter = getAdapter(provider);
-      if (typeof adapter.loadLongLivedToken !== 'function') {
-        console.error(chalk.red(`No long-lived token login for provider '${provider}'.`));
-        return null;
-      }
       const token = process.env.ASX_CLAUDE_CODE_OAUTH_TOKEN || await (async () => {
         const { password } = await import('@inquirer/prompts');
         return password({ message: 'Paste Claude long-lived token:' });
@@ -332,9 +297,8 @@ async function runVaultLoginFlow(
         console.error(chalk.red('No token provided.'));
         return null;
       }
-      await adapter.loadLongLivedToken(targetName, token);
-      const secret = await getSecret(provider, targetName);
-      if (secret) await writeVaultCredential(vaultUser, provider, secret);
+      const { makeLongLivedTokenCredential } = await import('./providers/claude-code.js');
+      await writeVaultCredential(vaultUser, provider, makeLongLivedTokenCredential(token));
     } catch (e: any) {
       console.error(chalk.red(e.message || e));
       return null;
@@ -355,9 +319,7 @@ async function runVaultLoginFlow(
           console.error(chalk.red(`No API-key login for provider '${plan.provider}'.`));
           return null;
         }
-        await adapter.login(targetName);
-        const secret = await getSecret(plan.provider, targetName);
-        if (secret) await writeVaultCredential(vaultUser, plan.provider, secret);
+        await adapter.login(targetName, undefined, vaultUser);
       } catch (e: any) {
         console.error(chalk.red(e.message || e));
         return null;
@@ -381,7 +343,8 @@ async function runVaultLoginFlow(
     }
   }
 
-  // Inspect generated credential (also finds API-key / long-lived tokens mirrored above)
+  // Inspect the generated credential in the vault (also finds API-key /
+  // long-lived tokens written above).
   const cred = await readVaultCredential(vaultUser, provider);
   if (!cred) {
     console.log(chalk.yellow(`[asx vault] No credential file detected yet for ${provider} under ${vaultUser}. You can complete login later via: asx vault shell ${vaultUser}`));
@@ -398,9 +361,6 @@ async function runVaultLoginFlow(
       console.log(chalk.yellow(`[asx vault] Devin model cache capture skipped: ${e?.message || e}`));
     }
   }
-
-  const { setSecret } = await import('./storage/secure-store.js');
-  await setSecret(provider, targetName, cred);
 
   const { addAccount } = await import('./storage/account-store.js');
   addAccount({
@@ -449,11 +409,9 @@ program
       }
       const prov = acct.provider;
 
-      // Rename in secure vault first
-      const { renameSecret } = await import('./storage/secure-store.js');
-      await renameSecret(prov, fromName, toName);
-
-      // Then rename in metadata store (also updates active markers)
+      // Rename in the metadata store (also updates active markers).
+      // Credentials live in the vault container under the vault user, which is
+      // unchanged by a rename, so there is nothing else to move.
       const { renameAccount } = await import('./storage/account-store.js');
       renameAccount(fromName, toName);
 
@@ -491,8 +449,6 @@ program
       }
       const ok = removeAccount(prov, nm);
       if (ok) {
-        const { deleteSecret } = await import('./storage/secure-store.js');
-        await deleteSecret(prov, nm);
         console.log(chalk.green(`Removed ${prov}/${nm}`));
       } else console.log('Not found');
     } catch (e: any) {
@@ -619,7 +575,7 @@ vaultUserCmd
     else console.error(chalk.red(`Failed to remove vault user: ${username}`));
   });
 
-const harnessNames = [...HARNESS_IDS, 'gemini'] as const;
+const harnessNames = [...HARNESS_IDS, ...Object.keys(HARNESS_ALIASES)] as const;
 for (const name of harnessNames) {
   const harness = resolveHarnessId(name)!;
   program

@@ -1,13 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
-import { setSecret, getSecret } from '../storage/secure-store.js';
-import { addAccount } from '../storage/account-store.js';
-import { getClaudeConfigDir, getClaudeCredentialsPath, getPlatform, ensureDirFor } from '../utils/platform.js';
-import { deleteClaudeKeychainCredential, getClaudeKeychainService, readClaudeKeychainCredential, writeClaudeKeychainCredential } from '../utils/claude-keychain.js';
+import { writeVaultCredential } from '../docker/credentials.js';
 import type { ProviderAdapter } from './base.js';
 import { renderUsageBar, formatReset, elapsedFromEndAndWindow, toMs } from '../utils/bar.js';
+import { readVaultAccountCredential } from './vault-credential.js';
 
 
 
@@ -28,7 +23,7 @@ export function normalizeClaudeCodeOAuthToken(input: string): string {
   return token.trim();
 }
 
-function makeLongLivedTokenCredential(token: string): string {
+export function makeLongLivedTokenCredential(token: string): string {
   return JSON.stringify({ type: LONG_LIVED_TOKEN_TYPE, token: normalizeClaudeCodeOAuthToken(token) });
 }
 
@@ -50,11 +45,9 @@ export function isClaudeCodeLongLivedToken(raw: string): boolean {
   }
 }
 
-async function extractClaudeEmail(credJson: string): Promise<string | undefined> {
+/** Resolve the account email for a pasted long-lived token (login-time only). */
+export async function claudeEmailForToken(token: string): Promise<string | undefined> {
   try {
-    const token = getClaudeCodeOAuthToken(credJson);
-    if (!token) return undefined;
-
     const { status, data } = await fetchAnthropicJson('/api/oauth/profile', token);
     if (status < 200 || status >= 300 || !data) return undefined;
     return data?.email_address || data?.email || data?.account?.email_address || data?.account?.email || data?.email;
@@ -62,81 +55,6 @@ async function extractClaudeEmail(credJson: string): Promise<string | undefined>
     return undefined;
   }
 }
-
-function readCurrentCredentials(): string | null {
-  const filePath = getClaudeCredentialsPath();
-  const plat = getPlatform();
-  if (plat === 'darwin') {
-    const scopedDir = process.env.CLAUDE_CONFIG_DIR ? getClaudeConfigDir() : null;
-    const secureDir = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
-    const secureStorageIsSet = Object.prototype.hasOwnProperty.call(process.env, 'CLAUDE_SECURESTORAGE_CONFIG_DIR');
-    // Claude 2.1.220+ resolves secure storage from this variable when defined;
-    // defined-but-empty selects the default (unsuffixed) store.
-    const storageDir = secureStorageIsSet
-      ? (secureDir || null)
-      : scopedDir;
-    if (storageDir) {
-      // Hash the exported string exactly as Claude does. Unlike ordinary path use,
-      // a symlink or trailing slash here changes the Keychain service identity.
-      const scoped = readClaudeKeychainCredential(getClaudeKeychainService(storageDir));
-      if (scoped) return scoped;
-      // An explicit config dir naming the default profile is still the default
-      // profile. Such users may only have Claude's legacy unsuffixed item.
-      if (!secureStorageIsSet && isSameDirectory(storageDir, getClaudeConfigDir()) && isDefaultClaudeConfigDir(storageDir)) {
-        const legacy = readClaudeKeychainCredential(getClaudeKeychainService());
-        if (legacy) return legacy;
-      }
-      if (fs.existsSync(filePath)) {
-        try {
-          const raw = fs.readFileSync(filePath, 'utf8');
-          if (raw) return raw;
-        } catch {}
-      }
-      return null;
-    }
-
-    // Preferred on macOS: the login Keychain.
-    const services = [getClaudeKeychainService(), 'Claude Code - credentials', 'claude-code-credentials'];
-    for (const svc of services) {
-      const out = readClaudeKeychainCredential(svc);
-      if (out) return out;
-    }
-    // A true Keychain miss may legitimately fall back to Claude's plaintext
-    // store. An unavailable Keychain already propagated above, so this is not
-    // the stale-fallback-after-lock case.
-    if (fs.existsSync(filePath)) {
-      try {
-        const raw = fs.readFileSync(filePath, 'utf8');
-        if (raw) return raw;
-      } catch {}
-    }
-    return null;
-  }
-  // Linux / Win file
-  const p = filePath;
-  if (fs.existsSync(p)) {
-    try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
-  }
-  return null;
-}
-
-function isSameDirectory(a: string, b: string): boolean {
-  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; }
-}
-
-function isDefaultClaudeConfigDir(dir: string): boolean {
-  if (!process.env.HOME) return false;
-  try { return isSameDirectory(dir, path.join(process.env.HOME, '.claude')); } catch { return false; }
-}
-
-export type ClaudeCredentialFingerprint = string | null;
-
-type ClaudeIdentitySnapshot = {
-  email?: string;
-  organizationUuid?: string;
-  accountUuid?: string;
-  credential?: string | null;
-};
 
 function parseClaudeOAuth(raw: string): any | null {
   try {
@@ -147,139 +65,21 @@ function parseClaudeOAuth(raw: string): any | null {
   }
 }
 
-export function claudeCredentialFingerprint(raw: string | null | undefined): ClaudeCredentialFingerprint {
-  if (!raw) return null;
-  const oauth = parseClaudeOAuth(raw);
-  const refreshToken = oauth?.refreshToken;
-  if (typeof refreshToken !== 'string' || !refreshToken) return null;
-  return crypto.createHash('sha256').update(refreshToken).digest('hex');
-}
-
-export function claudeCredentialGeneration(raw: string | null | undefined): number | null {
-  if (!raw) return null;
-  const oauth = parseClaudeOAuth(raw);
-  const expiresAt = Number(oauth?.expiresAt);
-  return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : null;
-}
-
-export function newerClaudeCredential(candidate: string | null | undefined, baseline: string | null | undefined): boolean {
-  const a = claudeCredentialGeneration(candidate);
-  const b = claudeCredentialGeneration(baseline);
-  if (a == null || b == null) return false;
-  return a > b;
-}
-
-function readCurrentIdentitySnapshot(): ClaudeIdentitySnapshot | null {
-  const configDir = getClaudeConfigDir();
-  const configPath = path.join(configDir, '.claude.json');
-  try {
-    const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const oauth = data?.oauthAccount || {};
-    if (!oauth.emailAddress && !oauth.accountUuid) return null;
-    return {
-      email: oauth.emailAddress || undefined,
-      organizationUuid: oauth.organizationUuid || undefined,
-      accountUuid: oauth.accountUuid || undefined,
-      credential: readCurrentCredentials(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function identityDriftedSince(identity: ClaudeIdentitySnapshot): boolean {
-  const now = readCurrentIdentitySnapshot();
-  if (!identity || !now) return false;
-  return identity.email !== now.email
-    || identity.organizationUuid !== now.organizationUuid
-    || identity.accountUuid !== now.accountUuid;
-}
-
-function credentialDriftedSince(raw: string, baseline: string | null | undefined): boolean {
-  const before = claudeCredentialFingerprint(baseline);
-  const now = claudeCredentialFingerprint(readCurrentCredentials());
-  return Boolean(before && now && before !== now);
-}
-
-async function fetchOAuthProfile(token: string): Promise<any | null> {
-  try {
-    const { status, data } = await fetchAnthropicJson('/api/oauth/profile', token);
-    return status >= 200 && status < 300 ? data ?? null : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Verify that a credential belongs to the local Claude identity. Resolved
- * disagreement refuses the capture; an unresolved network/schema answer is
- * advisory so existing setups remain usable. UUID wins when both sides have it.
- */
-async function verifyCredentialOwner(raw: string, identity: ClaudeIdentitySnapshot | null): Promise<string | undefined> {
-  const token = getClaudeCodeOAuthToken(raw);
-  if (!token || !identity) return undefined;
-  const oauth = parseClaudeOAuth(raw);
-  if (oauth?.expiresAt && Number(oauth.expiresAt) < Date.now()) return undefined;
-
-  const profile = await fetchOAuthProfile(token);
-  if (!profile) return undefined;
-  const resolvedEmail = profile.email_address || profile.email || profile.account?.email_address || profile.account?.email || undefined;
-  const resolvedUuid = profile.uuid || profile.account?.uuid || undefined;
-  const resolvedOrg = profile.organizationUuid ?? profile.organization?.organization_uuid ?? undefined;
-
-  if (identity.accountUuid && resolvedUuid) {
-    if (resolvedUuid !== identity.accountUuid) {
-      throw new Error(`Claude credential owner mismatch: token belongs to account ${resolvedUuid}, but local metadata says ${identity.accountUuid}.`);
-    }
-  } else if (identity.email && resolvedEmail) {
-    if (resolvedEmail.toLowerCase() !== identity.email.toLowerCase()) {
-      throw new Error(`Claude credential owner mismatch: token belongs to ${resolvedEmail}, but local metadata says ${identity.email}.`);
-    }
-  }
-
-  if (resolvedOrg != null && identity.organizationUuid !== undefined && resolvedOrg !== identity.organizationUuid) {
-    throw new Error(`Claude credential owner mismatch: token belongs to organization ${resolvedOrg}, but local metadata says ${identity.organizationUuid}.`);
-  }
-  return resolvedEmail;
-}
-
-function readScopedAccountEmail(): string | undefined {
-  if (!process.env.CLAUDE_CONFIG_DIR) return undefined;
-  try {
-    const p = path.join(path.dirname(getClaudeCredentialsPath()), '.claude.json');
-    const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-    return data?.oauthAccount?.emailAddress || data?.oauthAccount?.email || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeActiveCredentials(raw: string): void {
-  const plat = getPlatform();
-  if (plat === 'darwin') {
-    const svc = getClaudeKeychainService(process.env.CLAUDE_CONFIG_DIR ? getClaudeConfigDir() : null);
-    writeClaudeKeychainCredential(svc, raw);
-    return;
-  }
-
-  // non-mac: write the credentials file (0600)
-  const p = getClaudeCredentialsPath();
-  ensureDirFor(p);
-  fs.writeFileSync(p, raw);
-  try { fs.chmodSync(p, 0o600); } catch {}
-}
-
-// Returns { status, data }. status 0 = network error. Non-2xx (esp. 401) means the
-// stored token is expired/invalid — the caller must not fall back to stale local data.
 async function fetchOAuthUsage(token: string): Promise<{ status: number; data: any | null; retryAfter?: string | null }> {
   return fetchAnthropicJson('/api/oauth/usage', token);
 }
 
 async function fetchAnthropicJson(path: string, token: string): Promise<{ status: number; data: any | null; retryAfter?: string | null }> {
+  // Header identity copied from openusage's ClaudeUsageClient: the OAuth usage
+  // endpoint rate-limits aggressively without a `claude-code/*` User-Agent
+  // (persistent 429s on the generic bucket).
   const headers = {
     'Authorization': `Bearer ${token}`,
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
     'anthropic-version': '2023-06-01',
     'anthropic-beta': 'oauth-2025-04-20',
+    'User-Agent': 'claude-code/2.1.69',
   };
   try {
     const res = await fetch(`https://api.anthropic.com${path}`, { headers });
@@ -319,83 +119,114 @@ function fetchAnthropicJsonWithCurl(path: string, headers: Record<string, string
   }
 }
 
+export interface ClaudeUsageWindow {
+  label: string;
+  /** Percent (0-100) for quota windows, dollars for Extra spend. */
+  used: number;
+  /** 100 for quota windows, dollar cap (or spent) for Extra. */
+  limit: number;
+  resetsAt?: string;
+  windowStart?: string;
+  kind: 'percent' | 'spend';
+  windowSecs?: number;
+}
+
+function claudeNum(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v.trim());
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/** resets_at arrives as ISO (sometimes microsecond fractions), epoch seconds, or epoch ms. */
+function claudeResetsAt(v: unknown): string | undefined {
+  if (typeof v === 'string') {
+    const t = v.trim().replace(/(\.\d{3})\d+/, '$1');
+    const ms = toMs(t);
+    return ms != null ? new Date(ms).toISOString() : undefined;
+  }
+  if (typeof v === 'number') {
+    const ms = toMs(v);
+    return ms != null ? new Date(ms).toISOString() : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Parse `GET /api/oauth/usage` (the same payload powering Claude Code's
+ * `/usage`; schema mirrored from openusage's ClaudeUsageMapper):
+ * `five_hour` / `seven_day` / legacy `seven_day_sonnet` windows, per-model
+ * `limits[]` rows (`kind: "weekly_scoped"`, e.g. Fable), and `extra_usage`
+ * spend (cents → dollars).
+ */
+export function parseClaudeOauthUsage(usage: any): ClaudeUsageWindow[] {
+  if (!usage || typeof usage !== 'object') return [];
+  const out: ClaudeUsageWindow[] = [];
+  const pushWindow = (label: string, w: any, secs: number) => {
+    const u = w && typeof w === 'object' ? claudeNum(w.utilization) : null;
+    if (u == null) return;
+    const resetsAt = claudeResetsAt(w.resets_at);
+    const endMs = resetsAt ? Date.parse(resetsAt) : NaN;
+    out.push({
+      label,
+      used: Math.max(0, Math.min(100, u)),
+      limit: 100,
+      kind: 'percent',
+      windowSecs: secs,
+      resetsAt,
+      windowStart: Number.isFinite(endMs) ? new Date(endMs - secs * 1000).toISOString() : undefined,
+    });
+  };
+  pushWindow('5h', usage.five_hour ?? usage.fiveHour, 5 * 3600);
+  pushWindow('7d', usage.seven_day ?? usage.sevenDay, 7 * 86400);
+  pushWindow('Sonnet', usage.seven_day_sonnet ?? usage.sevenDaySonnet, 7 * 86400);
+  const limits = Array.isArray(usage.limits) ? usage.limits : [];
+  for (const e of limits) {
+    if (!e || typeof e !== 'object' || e.kind !== 'weekly_scoped') continue;
+    const name = e.scope?.model?.display_name;
+    const p = claudeNum(e.percent);
+    if (typeof name !== 'string' || !name.trim() || p == null) continue;
+    const resetsAt = claudeResetsAt(e.resets_at);
+    const endMs = resetsAt ? Date.parse(resetsAt) : NaN;
+    const secs = 7 * 86400;
+    out.push({
+      label: name.trim(),
+      used: Math.max(0, Math.min(100, p)),
+      limit: 100,
+      kind: 'percent',
+      windowSecs: secs,
+      resetsAt,
+      windowStart: Number.isFinite(endMs) ? new Date(endMs - secs * 1000).toISOString() : undefined,
+    });
+  }
+  const x = usage.extra_usage ?? usage.extraUsage;
+  if (x && typeof x === 'object' && x.is_enabled === true) {
+    const cents = claudeNum(x.used_credits);
+    if (cents != null && cents > 0) {
+      const used = Math.round(cents) / 100;
+      const cap = claudeNum(x.monthly_limit);
+      out.push({
+        label: 'Extra',
+        used,
+        limit: cap != null && cap > 0 ? Math.round(cap) / 100 : used,
+        kind: 'spend',
+      });
+    }
+  }
+  return out;
+}
+
 export const claudeCodeAdapter: ProviderAdapter = {
   name: PROVIDER,
-
-  async loadCurrent(accountName: string, label?: string) {
-    if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
-      await this.loadLongLivedToken?.(accountName, process.env.CLAUDE_CODE_OAUTH_TOKEN);
-      return;
-    }
-    const current = readCurrentCredentials();
-    if (!current) {
-      throw new Error('No active Claude Code credentials found. Run `asx login claude <name>` to log in through the vault.');
-    }
-    const identity = readCurrentIdentitySnapshot();
-    const email = (await verifyCredentialOwner(current, identity)) ?? (await extractClaudeEmail(current));
-    if (identity && email && identity.email && email.toLowerCase() !== identity.email.toLowerCase()) {
-      throw new Error(`Claude login mismatch: local account metadata says ${identity.email}, but credential token belongs to ${email}. Refusing to save credentials.`);
-    }
-    const scopedEmail = readScopedAccountEmail();
-    if (email && scopedEmail && email.toLowerCase() !== scopedEmail.toLowerCase()) {
-      throw new Error(`Claude scoped login mismatch: profile home says ${scopedEmail}, but credential token belongs to ${email}. Refusing to save stale credentials.`);
-    }
-    if (identity && credentialDriftedSince(current, identity.credential)) {
-      throw new Error('Claude credential rotated while it was being verified. Re-run `asx login claude` before another login or refresh completes.');
-    }
-    if (identity && identityDriftedSince(identity)) {
-      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx login claude` with no other login in flight.');
-    }
-
-    await setSecret(PROVIDER, accountName, current);
-
-    addAccount({
-      provider: PROVIDER,
-      name: accountName,
-      label: label || accountName,
-      email,
-    });
-  },
-
-  async getCurrentCredential() {
-    if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
-      return makeLongLivedTokenCredential(process.env.CLAUDE_CODE_OAUTH_TOKEN);
-    }
-    return readCurrentCredentials();
-  },
-
-  async getCurrentEmail() {
-    if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
-      return extractClaudeEmail(makeLongLivedTokenCredential(process.env.CLAUDE_CODE_OAUTH_TOKEN));
-    }
-    const current = readCurrentCredentials();
-    if (!current) return undefined;
-    return extractClaudeEmail(current);
-  },
-
-  async clearCurrent() {
-    const plat = getPlatform();
-    if (plat === 'darwin') {
-      const services = process.env.CLAUDE_CONFIG_DIR
-        ? [getClaudeKeychainService(getClaudeConfigDir())]
-        : [getClaudeKeychainService(), 'Claude Code - credentials', 'claude-code-credentials'];
-      for (const svc of services) {
-        deleteClaudeKeychainCredential(svc);
-      }
-      return;
-    }
-    const p = getClaudeCredentialsPath();
-    if (fs.existsSync(p)) {
-      try { fs.unlinkSync(p); } catch {}
-    }
-  },
 
   getLoginCommand() {
     return ['claude', 'auth', 'login'];
   },
 
   async isExpired(accountName?: string) {
-    const raw = await getSecret(PROVIDER, accountName || '');
+    const { raw } = await readVaultAccountCredential(PROVIDER, accountName);
     if (!raw) return false;
     if (isClaudeCodeLongLivedToken(raw)) return false;
     try {
@@ -405,7 +236,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
   },
 
   async refresh(accountName?: string) {
-    const raw = await getSecret(PROVIDER, accountName || '');
+    const { raw, vaultUser } = await readVaultAccountCredential(PROVIDER, accountName);
     if (!raw) return { ok: false, message: 'no stored credential' };
     if (isClaudeCodeLongLivedToken(raw)) return { ok: true, message: 'long-lived token does not need refresh' };
     let o: any;
@@ -427,65 +258,33 @@ export const claudeCodeAdapter: ProviderAdapter = {
     const j: any = await res.json();
     const updated = { claudeAiOauth: { ...o, accessToken: j.access_token, refreshToken: j.refresh_token || o.refreshToken, expiresAt: Date.now() + (j.expires_in || 0) * 1000 } };
     const newRaw = JSON.stringify(updated);
-    const nativeBeforeRefresh = readCurrentCredentials();
-    if (newerClaudeCredential(nativeBeforeRefresh, raw)) {
-      return {
-        ok: false,
-        message: 'native Claude credential is newer than the stored asx credential; refresh or load the newer native credential first',
-      };
-    }
-    await setSecret(PROVIDER, accountName || '', newRaw);
-
-    // If this account is the one currently live in the system, push the refreshed token to
-    // the native store too (keychain / ~/.claude) so the native `claude` binary and any
-    // non-isolated exec use the fresh token instead of the stale one.
-    let syncedNative = false;
+    if (!vaultUser) return { ok: false, message: 'no vault user for this account', needsRelogin: true };
+    // The container owns this login: the rotated credential lives there.
     try {
-      const live = readCurrentCredentials();
-      const sameGeneration = nativeBeforeRefresh === raw
-        || claudeCredentialFingerprint(nativeBeforeRefresh) === claudeCredentialFingerprint(raw);
-
-      if (sameGeneration) {
-        writeActiveCredentials(newRaw);
-        syncedNative = true;
-      } else if (newerClaudeCredential(nativeBeforeRefresh, newRaw) || newerClaudeCredential(live, newRaw)) {
-        return {
-          ok: false,
-          message: 'native Claude credential is newer than the refreshed asx credential; re-run refresh or load after the newer credential stabilizes',
-        };
-      }
+      await writeVaultCredential(vaultUser, PROVIDER, newRaw);
     } catch (e: any) {
-      return { ok: false, message: `refreshed asx credential but could not sync native store: ${e?.message || e}` };
+      return { ok: false, message: `refreshed but could not write vault credential: ${e?.message || e}` };
     }
-    return { ok: true, message: `refreshed (expires ${new Date(updated.claudeAiOauth.expiresAt).toISOString()})${syncedNative ? ' [native synced]' : ''}` };
+    return { ok: true, message: `refreshed (expires ${new Date(updated.claudeAiOauth.expiresAt).toISOString()}) [vault synced]` };
   },
 
   async getUsage(accountName?: string) {
     try {
-      const raw = await getSecret(PROVIDER, accountName || '');
+      const { raw } = await readVaultAccountCredential(PROVIDER, accountName);
       if (!raw) return 'No stored credential for this account.';
 
-      const data = JSON.parse(raw);
+      // Vault captures occasionally store non-JSON blobs; fall back to the raw
+      // value as a bearer token so the failure surfaces as an actionable
+      // auth message instead of "Unable to read usage info".
+      let data: any = null;
+      try { data = JSON.parse(raw); } catch { data = null; }
       const isLongLived = data?.type === LONG_LIVED_TOKEN_TYPE;
       const oauth = data?.claudeAiOauth || {};
-      const tier = oauth.rateLimitTier || 'unknown';
       const subType = oauth.subscriptionType || 'unknown';
 
       const token = getClaudeCodeOAuthToken(raw);
-      let baseInfo = isLongLived ? 'long-lived token' : `subscription=${subType} tier=${tier}`;
-
-      if (token) {
-        try {
-          const { status, data: prof } = await fetchAnthropicJson('/api/oauth/profile', token);
-          if (status >= 200 && status < 300 && prof) {
-            const org = prof.organization || {};
-            const acc = prof.account || {};
-            const orgType = org.organization_type || org.billing_type || '';
-            const hasMax = acc.has_claude_max || org.has_claude_max ? 'yes' : 'no';
-            baseInfo = `subscription=${subType} tier=${tier} org=${orgType} has_max=${hasMax}`;
-          }
-        } catch {}
-      }
+      // First line stays minimal: subscription only (tier/org/max add noise).
+      const baseInfo = isLongLived ? 'long-lived token' : `subscription=${subType}`;
       // Prefer the official OAuth usage endpoint that Claude Code itself uses
       // (this is what powers /usage and /status inside the CLI).
       // It uses the per-account accessToken, so it reports the correct quota
@@ -496,7 +295,13 @@ export const claudeCodeAdapter: ProviderAdapter = {
       // do NOT fall back to stale local history (it would report misleading usage).
       const { status, data: usage, retryAfter } = await fetchOAuthUsage(token);
       if (status === 401 || status === 403) {
-        return baseInfo + `\n  ⚠ Unable to fetch usage — token expired or invalid (HTTP ${status}). Re-login: asx login claude`;
+        // Setup-tokens (`claude setup-token`) are inference-only: they lack the
+        // user:profile scope, so usage reads 403 by design (openusage shows a
+        // re-login notice for the same case).
+        const hint = isLongLived
+          ? 'setup-token cannot read usage (no profile scope). Re-login: asx login claude'
+          : `token expired or invalid (HTTP ${status}). Re-login: asx login claude`;
+        return baseInfo + `\n  ⚠ Unable to fetch usage — ${hint}`;
       }
       if (status === 429) {
         return baseInfo + `\n  ⚠ Unable to fetch usage — rate limited (HTTP 429)${retryAfter ? `, retry after ${retryAfter}s` : ''}.`;
@@ -506,23 +311,20 @@ export const claudeCodeAdapter: ProviderAdapter = {
         return baseInfo + `\n  ⚠ Unable to fetch usage (${why}).`;
       }
 
-      let extra = '';
+      const windows = parseClaudeOauthUsage(usage);
+      if (!windows.length) return baseInfo + '\n  ⚠ Unable to fetch usage — no quota data returned.';
+
       const nowMs = Date.now();
-      const f = usage.five_hour || usage.fiveHour;
-      const s = usage.seven_day || usage.sevenDay;
-      if (f && typeof f.utilization === 'number') {
-        const used5 = Math.max(0, Math.min(100, f.utilization));
-        const r = f.resets_at ? formatReset(f.resets_at, nowMs) : '';
-        const elapsed = elapsedFromEndAndWindow(nowMs, f.resets_at, 5 * 3600);
-        extra += `\n  5h: ${renderUsageBar(used5, elapsed)} used ${used5.toFixed(1)}%${r ? ` - ${r}` : ''}`;
+      let extra = '';
+      for (const w of windows) {
+        if (w.kind === 'spend') {
+          extra += `\n  ${w.label}: used $${w.used.toFixed(2)}/$${w.limit.toFixed(2)}`;
+          continue;
+        }
+        const r = w.resetsAt ? formatReset(w.resetsAt, nowMs) : '';
+        const elapsed = elapsedFromEndAndWindow(nowMs, w.resetsAt, w.windowSecs);
+        extra += `\n  ${w.label}: ${renderUsageBar(w.used, elapsed)} used ${w.used.toFixed(1)}%${r ? ` - ${r}` : ''}`;
       }
-      if (s && typeof s.utilization === 'number') {
-        const used7 = Math.max(0, Math.min(100, s.utilization));
-        const r = s.resets_at ? formatReset(s.resets_at, nowMs) : '';
-        const elapsed = elapsedFromEndAndWindow(nowMs, s.resets_at, 7 * 86400);
-        extra += `\n  7d: ${renderUsageBar(used7, elapsed)} used ${used7.toFixed(1)}%${r ? ` - ${r}` : ''}`;
-      }
-      if (!extra) extra = '\n  ⚠ Unable to fetch usage — no quota data returned.';
 
       return baseInfo + extra;
     } catch (e) {
@@ -531,7 +333,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
   },
 
   async getQuotas(accountName: string) {
-    const raw = await getSecret(PROVIDER, accountName).catch(() => null);
+    const { raw } = await readVaultAccountCredential(PROVIDER, accountName);
     if (!raw) return [];
     const token = getClaudeCodeOAuthToken(raw);
     if (!token) return [];
@@ -543,28 +345,13 @@ export const claudeCodeAdapter: ProviderAdapter = {
       return [];
     }
     if (!usage) return [];
-    // Mirror text order: five-hour, then seven-day.
-    const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
-    const push = (label: string, w: any, secs: number) => {
-      if (!w || typeof w.utilization !== 'number') return;
-      const endMs = toMs(w.resets_at);
-      out.push({
-        label,
-        used: Math.max(0, Math.min(100, w.utilization)),
-        limit: 100,
-        resetsAt: endMs ? new Date(endMs).toISOString() : undefined,
-        windowStart: endMs ? new Date(endMs - secs * 1000).toISOString() : undefined,
-      });
-    };
-    push('5h', usage.five_hour || usage.fiveHour, 5 * 3600);
-    push('7d', usage.seven_day || usage.sevenDay, 7 * 86400);
-    return out;
-  },
-
-  async loadLongLivedToken(accountName: string, token: string) {
-    const raw = makeLongLivedTokenCredential(token);
-    const email = await extractClaudeEmail(raw);
-    await setSecret(PROVIDER, accountName, raw);
-    addAccount({ provider: PROVIDER, name: accountName, label: accountName, email });
+    // Same order as the text view: 5h, 7d, Sonnet, scoped models, Extra spend.
+    return parseClaudeOauthUsage(usage).map((w) => ({
+      label: w.label,
+      used: w.used,
+      limit: w.limit,
+      resetsAt: w.resetsAt,
+      windowStart: w.windowStart,
+    }));
   },
 };

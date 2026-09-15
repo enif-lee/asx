@@ -46,6 +46,10 @@ export async function injectProxyEndpoint(
     await injectPiProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'agy' || prov === 'gemini') {
     await injectAgyProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+  } else if (prov === 'cursor' || prov === 'cursor-agent') {
+    injectCursorProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+  } else if (prov === 'devin') {
+    injectDevinProxy(tmpDir, proxyBaseUrl, env);
   }
 }
 
@@ -415,5 +419,49 @@ ${fs.existsSync(realSecurity) ? `exec ${shQuote(realSecurity)} "$@"` : 'exit 44'
   } catch (e: any) {
     dlog('[asx proxy] failed to inject agy settings.json:', e?.message || e);
   }
+}
+
+/** Cursor Agent Local (`agent-local`) — OpenAI or Anthropic wire against the gateway. */
+function injectCursorProxy(
+  tmpDir: string | undefined,
+  proxyBaseUrl: string,
+  env: NodeJS.ProcessEnv,
+  models: string[],
+) {
+  const home = tmpDir ? path.join(tmpDir, 'cursor') : scratchAgentHome('cursor');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(home, 0o700); } catch {}
+  env.CURSOR_CONFIG_DIR = home;
+  try { fs.writeFileSync(path.join(home, 'cli-config.json'), '{}\n'); } catch {}
+
+  const base = proxyBaseUrl.replace(/\/+$/, '');
+  const v1 = `${base}/v1`;
+  env.CURSOR_LOCAL_AGENT_BASE_URL = v1;
+  env.ANTHROPIC_BASE_URL = v1;
+  env.CURSOR_LOCAL_AGENT_API_KEY = env.CURSOR_LOCAL_AGENT_API_KEY || 'asx-proxy-dummy';
+  env.ANTHROPIC_AUTH_TOKEN = env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-dummy';
+  env.CURSOR_ENABLE_AUTHLESS = '1';
+  env.CURSOR_LOCAL_AGENT_MAX_RETRIES = env.CURSOR_LOCAL_AGENT_MAX_RETRIES || '1';
+  if (models.length) env.AGENT_LOCAL_MODELS = models.join(',');
+  const profile = env.ASX_ACTIVE_PROFILE || env.X_ASX_PROFILE;
+  if (profile) env.CURSOR_LOCAL_AGENT_HEADERS = `X-ASX-Profile: ${profile}`;
+  dlog(`[asx-proxy] Injected cursor agent-local env base=${v1} models=${models.length}`);
+}
+
+/** Devin CLI — isolate XDG home and point api_server_url at the gateway Connect-RPC surface. */
+function injectDevinProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv) {
+  const xdg = tmpDir ? path.join(tmpDir, 'xdg') : scratchAgentHome('devin-xdg');
+  const dataDir = path.join(xdg, 'devin');
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  env.XDG_DATA_HOME = xdg;
+  const base = proxyBaseUrl.replace(/\/+$/, '');
+  env.WINDSURF_API_SERVER_URL = base;
+  const toml = [
+    'windsurf_api_key = "asx-proxy-dummy"',
+    `api_server_url = ${JSON.stringify(base)}`,
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(dataDir, 'credentials.toml'), toml, { mode: 0o600 });
+  dlog(`[asx-proxy] Injected devin credentials.toml api_server_url=${base}`);
 }
 

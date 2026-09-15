@@ -109,6 +109,29 @@ describe('fetchUpstreamWithRetry', () => {
     await expect(res.text()).resolves.toContain('1305');
   });
 
+  it('does not retry a 415 Unsupported Media Type', async () => {
+    let n = 0;
+    const fetchImpl = (async () => { n++; return new Response('', { status: 415 }); }) as any;
+    const { res, errText } = await fetchUpstreamWithRetry(up, undefined, { fetchImpl, sleep: noSleep });
+    expect(n).toBe(1);
+    expect(res.status).toBe(415);
+    expect(errText).toBe('');
+  });
+
+  it('honors Retry-After on 429 before the next attempt', async () => {
+    let n = 0;
+    const slept: number[] = [];
+    const fetchImpl = (async () => {
+      n++;
+      return new Response('slow down', { status: 429, headers: { 'retry-after': '2' } });
+    }) as any;
+    const sleep = async (ms: number) => { slept.push(ms); };
+    const { res } = await fetchUpstreamWithRetry(up, undefined, { retries: 1, fetchImpl, sleep });
+    expect(n).toBe(2);
+    expect(res.status).toBe(429);
+    expect(slept[0]).toBe(2000);
+  });
+
   it('does not retry a non-retryable 400', async () => {
     let n = 0;
     const fetchImpl = (async () => { n++; return new Response('bad request', { status: 400 }); }) as any;
