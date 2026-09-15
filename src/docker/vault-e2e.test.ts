@@ -41,7 +41,7 @@ describe.skipIf(!dockerAvailable)('Docker Vault Long-Running & Concurrency PoC V
     expect(breachAttempt.stderr.toLowerCase()).toContain('permission denied');
 
     // User ALPHA tries to read User BETA's secret -> Permission denied
-    const breachAttempt2 = await execInVault(['cat', `/home/${USER_BETA}/.claude.json`], { user: USER_ALPHA });
+    const breachAttempt2 = await execInVault(['cat', `/home/${USER_BETA}/.claude/.credentials.json`], { user: USER_ALPHA });
     expect(breachAttempt2.code).not.toBe(0);
     expect(breachAttempt2.stderr.toLowerCase()).toContain('permission denied');
   });

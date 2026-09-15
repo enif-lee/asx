@@ -55,7 +55,9 @@ async function ensureFresh(provider: string, name: string, verbose = false): Pro
     if (!(await adapter.isExpired(name))) return true;
     if (verbose) console.error(chalk.yellow(`[asx] ${provider}/${name} token expired — refreshing...`));
     const r = await adapter.refresh(name);
-    if (verbose) console.error((r.ok ? chalk.gray : chalk.red)(`[asx] refresh ${name}: ${r.message}`));
+    // Surface failures even when not verbose: otherwise a rate-limited or
+    // revoked refresh looks identical to "token expired" in usage output.
+    if (verbose || !r.ok) console.error((r.ok ? chalk.gray : chalk.red)(`[asx] refresh ${name}: ${r.message}`));
     return r.ok;
   } catch { return true; }
 }

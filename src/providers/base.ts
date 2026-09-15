@@ -25,7 +25,7 @@ export interface ProviderAdapter {
 
   // Refresh (rotate) the stored credential for the account. Returns status + message.
   // needsRelogin = the refresh token is revoked/absent; caller may fall back to login flow.
-  refresh?(accountName: string): Promise<{ ok: boolean; message: string; needsRelogin?: boolean }>;
+  refresh?(accountName: string): Promise<{ ok: boolean; message: string; needsRelogin?: boolean; retryAfter?: string | null }>;
 
   // Login flow for providers that only have an API key, not a native CLI session.
   // The key is written straight into the vault container (never the host store).

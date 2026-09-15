@@ -15,7 +15,10 @@ export function getProviderCredPath(username: string, provider: string): string 
   const home = path.join(vaultHomeRoot(), username);
   switch (norm) {
     case 'claude':
-      return path.join(home, '.claude.json');
+      // Canonical write target: Claude Code stores OAuth tokens here. Writes
+      // must land on the file readVaultCredential prefers (.claude.json is CLI
+      // state — writing creds there clobbers state and is never read back).
+      return path.join(home, '.claude', '.credentials.json');
     case 'codex':
       return path.join(home, '.codex', 'auth.json');
     case 'agy':

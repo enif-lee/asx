@@ -102,7 +102,7 @@ export async function deleteVaultUser(username: string, removeHome = false): Pro
 export async function inspectUserCredentials(username: string): Promise<VaultUser['credentials']> {
   const checkCmd = `
     echo -n "claude:"
-    ([ -f /home/${username}/.claude.json ] || [ -f /home/${username}/.claude/config.json ] || [ -f /home/${username}/.claude/credentials.json ]) && echo "1" || echo "0"
+    ([ -f /home/${username}/.claude/.credentials.json ] || [ -f /home/${username}/.claude.json ] || [ -f /home/${username}/.claude/credentials.json ]) && echo "1" || echo "0"
 
     echo -n "codex:"
     ([ -f /home/${username}/.codex/auth.json ] || [ -f /home/${username}/.codex/config.json ]) && echo "1" || echo "0"

@@ -59,6 +59,29 @@ describe('in-container vault credential files', () => {
     expect(await readVaultCredential('carol', 'claude')).toBe(oauth);
   });
 
+  it('writes refreshed Claude creds to .claude/.credentials.json (the file reads prefer)', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    // Existing login: OAuth in .credentials.json + separate CLI state file.
+    fs.mkdirSync(path.join(tmp, 'erin', '.claude'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'erin', '.claude', '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'old', refreshToken: 'rt-old' } }),
+    );
+    const cliState = JSON.stringify({ oauthAccount: {}, hasCompletedOnboarding: true });
+    fs.writeFileSync(path.join(tmp, 'erin', '.claude.json'), cliState);
+
+    const rotated = JSON.stringify({ claudeAiOauth: { accessToken: 'new', refreshToken: 'rt-new' } });
+    await writeVaultCredential('erin', 'claude', rotated);
+
+    // Read-back must return the rotated credential, and CLI state stays intact.
+    expect(await readVaultCredential('erin', 'claude')).toBe(rotated);
+    expect(fs.readFileSync(path.join(tmp, 'erin', '.claude.json'), 'utf8')).toBe(cliState);
+  });
+
   it('falls back to Claude CLI state when no OAuth file exists', async () => {
     snapshotEnv();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));

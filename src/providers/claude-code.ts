@@ -241,8 +241,12 @@ export const claudeCodeAdapter: ProviderAdapter = {
     } catch (e: any) { return { ok: false, message: `network error: ${e?.message || e}` }; }
     if (!res.ok) {
       const j: any = await res.json().catch(() => ({}));
-      if (j.error === 'invalid_grant') return { ok: false, message: 'refresh token invalid/revoked', needsRelogin: true };
-      return { ok: false, message: `refresh failed (HTTP ${res.status}: ${j.error || ''})` };
+      // Anthropic returns error as a string ("invalid_grant") or an object
+      // ({type:'rate_limit_error',...}); normalize both for checks + messages.
+      const errKind = typeof j?.error === 'string' ? j.error : (j?.error?.type || '');
+      const errMsg = typeof j?.error === 'string' ? j.error : (j?.error?.message || j?.error?.type || '');
+      if (errKind === 'invalid_grant') return { ok: false, message: 'refresh token invalid/revoked', needsRelogin: true };
+      return { ok: false, message: `refresh failed (HTTP ${res.status}: ${errMsg})`, retryAfter: res.headers.get('retry-after') };
     }
     const j: any = await res.json();
     const updated = { claudeAiOauth: { ...o, accessToken: j.access_token, refreshToken: j.refresh_token || o.refreshToken, expiresAt: Date.now() + (j.expires_in || 0) * 1000 } };
