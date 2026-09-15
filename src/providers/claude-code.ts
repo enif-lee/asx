@@ -7,7 +7,7 @@ import { addAccount } from '../storage/account-store.js';
 import { getClaudeConfigDir, getClaudeCredentialsPath, getPlatform, ensureDirFor } from '../utils/platform.js';
 import { deleteClaudeKeychainCredential, getClaudeKeychainService, readClaudeKeychainCredential, writeClaudeKeychainCredential } from '../utils/claude-keychain.js';
 import type { ProviderAdapter } from './base.js';
-import { renderBar, formatReset } from '../utils/bar.js';
+import { renderUsageBar, formatReset, elapsedFromEndAndWindow, toMs } from '../utils/bar.js';
 
 
 
@@ -329,7 +329,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
     }
     const current = readCurrentCredentials();
     if (!current) {
-      throw new Error('No active Claude Code credentials found. Login with `claude` (or `claude auth login`) first, then run `asx load claude <name>`.');
+      throw new Error('No active Claude Code credentials found. Run `asx login claude <name>` to log in through the vault.');
     }
     const identity = readCurrentIdentitySnapshot();
     const email = (await verifyCredentialOwner(current, identity)) ?? (await extractClaudeEmail(current));
@@ -341,10 +341,10 @@ export const claudeCodeAdapter: ProviderAdapter = {
       throw new Error(`Claude scoped login mismatch: profile home says ${scopedEmail}, but credential token belongs to ${email}. Refusing to save stale credentials.`);
     }
     if (identity && credentialDriftedSince(current, identity.credential)) {
-      throw new Error('Claude credential rotated while it was being verified. Re-run `asx load claude` before another login or refresh completes.');
+      throw new Error('Claude credential rotated while it was being verified. Re-run `asx login claude` before another login or refresh completes.');
     }
     if (identity && identityDriftedSince(identity)) {
-      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx load claude` with no other login in flight.');
+      throw new Error('Claude active account changed while credentials were being verified. Re-run `asx login claude` with no other login in flight.');
     }
 
     await setSecret(PROVIDER, accountName, current);
@@ -355,15 +355,6 @@ export const claudeCodeAdapter: ProviderAdapter = {
       label: label || accountName,
       email,
     });
-  },
-
-  async switchTo(accountName: string) {
-    const stored = await getSecret(PROVIDER, accountName);
-    if (!stored) throw new Error(`No credentials stored for ${PROVIDER}/${accountName}. Use 'asx load' first.`);
-    if (!isClaudeCodeLongLivedToken(stored)) writeActiveCredentials(stored);
-    // update lightweight active marker
-    const { setActive } = await import('../storage/account-store.js');
-    setActive(PROVIDER, accountName);
   },
 
   async getCurrentCredential() {
@@ -480,10 +471,8 @@ export const claudeCodeAdapter: ProviderAdapter = {
       const tier = oauth.rateLimitTier || 'unknown';
       const subType = oauth.subscriptionType || 'unknown';
 
-      const namePart = accountName ? ` (${accountName})` : '';
-
       const token = getClaudeCodeOAuthToken(raw);
-      let baseInfo = isLongLived ? `long-lived token${namePart}` : `subscription=${subType} tier=${tier}${namePart}`;
+      let baseInfo = isLongLived ? 'long-lived token' : `subscription=${subType} tier=${tier}`;
 
       if (token) {
         try {
@@ -493,7 +482,7 @@ export const claudeCodeAdapter: ProviderAdapter = {
             const acc = prof.account || {};
             const orgType = org.organization_type || org.billing_type || '';
             const hasMax = acc.has_claude_max || org.has_claude_max ? 'yes' : 'no';
-            baseInfo = `subscription=${subType} tier=${tier} org=${orgType} has_max=${hasMax}${namePart}`;
+            baseInfo = `subscription=${subType} tier=${tier} org=${orgType} has_max=${hasMax}`;
           }
         } catch {}
       }
@@ -518,19 +507,20 @@ export const claudeCodeAdapter: ProviderAdapter = {
       }
 
       let extra = '';
+      const nowMs = Date.now();
       const f = usage.five_hour || usage.fiveHour;
       const s = usage.seven_day || usage.sevenDay;
       if (f && typeof f.utilization === 'number') {
         const used5 = Math.max(0, Math.min(100, f.utilization));
-        const rem5 = Math.max(0, 100 - used5);
-        const r = f.resets_at ? formatReset(f.resets_at) : '';
-        extra += `\n  5h: ${renderBar(rem5)} ${rem5.toFixed(1)}% / ${used5.toFixed(1)}%${r ? ` — ${r}` : ''}`;
+        const r = f.resets_at ? formatReset(f.resets_at, nowMs) : '';
+        const elapsed = elapsedFromEndAndWindow(nowMs, f.resets_at, 5 * 3600);
+        extra += `\n  5h: ${renderUsageBar(used5, elapsed)} used ${used5.toFixed(1)}%${r ? ` - ${r}` : ''}`;
       }
       if (s && typeof s.utilization === 'number') {
         const used7 = Math.max(0, Math.min(100, s.utilization));
-        const rem7 = Math.max(0, 100 - used7);
-        const r = s.resets_at ? formatReset(s.resets_at) : '';
-        extra += `\n  7d: ${renderBar(rem7)} ${rem7.toFixed(1)}% / ${used7.toFixed(1)}%${r ? ` — ${r}` : ''}`;
+        const r = s.resets_at ? formatReset(s.resets_at, nowMs) : '';
+        const elapsed = elapsedFromEndAndWindow(nowMs, s.resets_at, 7 * 86400);
+        extra += `\n  7d: ${renderUsageBar(used7, elapsed)} used ${used7.toFixed(1)}%${r ? ` - ${r}` : ''}`;
       }
       if (!extra) extra = '\n  ⚠ Unable to fetch usage — no quota data returned.';
 
@@ -538,6 +528,37 @@ export const claudeCodeAdapter: ProviderAdapter = {
     } catch (e) {
       return 'Unable to read usage info from stored credential.';
     }
+  },
+
+  async getQuotas(accountName: string) {
+    const raw = await getSecret(PROVIDER, accountName).catch(() => null);
+    if (!raw) return [];
+    const token = getClaudeCodeOAuthToken(raw);
+    if (!token) return [];
+    let usage: any = null;
+    try {
+      const res = await fetchOAuthUsage(token);
+      usage = res.data;
+    } catch {
+      return [];
+    }
+    if (!usage) return [];
+    // Mirror text order: five-hour, then seven-day.
+    const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
+    const push = (label: string, w: any, secs: number) => {
+      if (!w || typeof w.utilization !== 'number') return;
+      const endMs = toMs(w.resets_at);
+      out.push({
+        label,
+        used: Math.max(0, Math.min(100, w.utilization)),
+        limit: 100,
+        resetsAt: endMs ? new Date(endMs).toISOString() : undefined,
+        windowStart: endMs ? new Date(endMs - secs * 1000).toISOString() : undefined,
+      });
+    };
+    push('5h', usage.five_hour || usage.fiveHour, 5 * 3600);
+    push('7d', usage.seven_day || usage.sevenDay, 7 * 86400);
+    return out;
   },
 
   async loadLongLivedToken(accountName: string, token: string) {

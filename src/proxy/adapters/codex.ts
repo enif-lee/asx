@@ -82,7 +82,7 @@ export const codexBackend: BackendAdapter = {
       tools,
       tool_choice: req.toolChoice || 'auto',
       parallel_tool_calls: req.parallelToolCalls ?? false,
-      reasoning: { effort: choice.effort || req.reasoningEffort || 'low' },
+      reasoning: { effort: req.reasoningEffort || choice.effort || 'low' },
       include: [],
     };
     return {

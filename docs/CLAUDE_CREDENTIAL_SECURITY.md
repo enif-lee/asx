@@ -32,7 +32,7 @@ The macOS wrapper always invokes `/usr/bin/security` with a five-second timeout.
 
 ## Credential capture and ownership
 
-During `asx load claude`, asx snapshots one identity and one credential, then verifies them:
+During vault login capture (`asx login claude`), asx snapshots one identity and one credential, then verifies them:
 
 - `.claude.json` supplies email, account UUID, and organization UUID.
 - The credential access token is resolved through Claude's OAuth profile endpoint.

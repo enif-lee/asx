@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { injectProxyEndpoint } from './inject.js';
+import { injectProxyEndpoint, pickClaudeSlotModels } from './inject.js';
 
 describe('injectProxyEndpoint', () => {
   it('sets Codex default model from backend choices', async () => {
@@ -12,34 +12,39 @@ describe('injectProxyEndpoint', () => {
       await injectProxyEndpoint('codex', env, 'http://127.0.0.1:1234', tmp, 'zai');
 
       const config = fs.readFileSync(path.join(tmp, 'codex', 'config.toml'), 'utf8');
-      expect(config).toContain('model = "glm-5.2"');
+      expect(config).toContain('model = "glm-5.3"');
       expect(config).toContain('model_provider = "asx-proxy"');
       expect(config).toContain('model_catalog_json = ');
       expect(config).toContain('env_key = "ASX_PROXY_API_KEY"');
       expect(config).toContain('requires_openai_auth = false');
       const catalog = JSON.parse(fs.readFileSync(path.join(tmp, 'codex', 'models.json'), 'utf8'));
-      expect(catalog.models[0]).toMatchObject({ slug: 'glm-5.2', display_name: 'glm-5.2', provider: 'asx-proxy', hidden: false });
+      expect(catalog.models[0]).toMatchObject({ slug: 'glm-5.3', display_name: 'glm-5.3', provider: 'asx-proxy', hidden: false });
       expect(env.ASX_PROXY_API_KEY).toBe('asx-proxy-dummy');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it('remaps Claude built-in model slots to backend models and disables gateway discovery', async () => {
+  it('does not place a missing tmpDir home under profiles/.agents', async () => {
+    const env: NodeJS.ProcessEnv = {};
+    await injectProxyEndpoint('codex', env, 'http://127.0.0.1:1234', undefined, 'zai');
+    expect(env.CODEX_HOME).toBeTruthy();
+    expect(env.CODEX_HOME).not.toMatch(/\.agents/);
+    expect(env.CODEX_HOME).not.toMatch(/-adhoc/);
+    const home = env.CODEX_HOME as string;
+    expect(fs.existsSync(path.join(home, 'config.toml'))).toBe(true);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('remaps Claude built-in model slots to unique base models and enables gateway discovery', async () => {
     const env: NodeJS.ProcessEnv = {};
     await injectProxyEndpoint('claude', env, 'http://127.0.0.1:9999', undefined, 'codex');
-    // gateway discovery must be OFF (we remap slots instead of appending a gateway section)
-    expect(env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBeUndefined();
-    // codex backend first-four choices map onto Claude's opus/sonnet/haiku/fable slots.
-    // Haiku is Sol-low (not Luna) so Task subagents with model:"haiku" stay on a model
-    // the account can call.
-    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('gpt-5.6-sol-high');
-    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBe('gpt-5.6-sol-high');
-    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('gpt-5.6-sol-medium');
-    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('gpt-5.6-sol-low');
-    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('gpt-5.6-sol-xhigh');
-    // default session model is the first backend model, not Claude's Opus
-    expect(env.ANTHROPIC_MODEL).toBe('gpt-5.6-sol-high');
+    expect(env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe('1');
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('gpt-5.6-sol');
+    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('gpt-5.6-terra');
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('gpt-5.6-luna');
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('gpt-5.5');
+    expect(env.ANTHROPIC_MODEL).toBe('gpt-5.6-sol');
     expect(env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:9999');
   });
 
@@ -50,14 +55,13 @@ describe('injectProxyEndpoint', () => {
       await injectProxyEndpoint('pi', env, 'http://127.0.0.1:4242', tmp, 'codex');
       const models = JSON.parse(fs.readFileSync(path.join(env.PI_CODING_AGENT_DIR!, 'models.json'), 'utf8'));
       const ids = models.providers['asx-proxy'].models.map((m: any) => m.id);
-      expect(ids).toContain('gpt-5.6-sol-high');
-      expect(ids).toContain('gpt-5.6-sol-low'); // haiku tier
-      expect(ids).toContain('gpt-5.6-terra-high');
-      expect(ids).toContain('gpt-5.6-luna-medium');
-      expect(ids).toContain('gpt-5.6-sol-ultra');
+      expect(ids).toContain('gpt-5.6-sol');
+      expect(ids).toContain('gpt-5.6-terra');
+      expect(ids).toContain('gpt-5.6-luna');
+      expect(ids.filter((id: string) => id.startsWith('gpt-5.6-sol')).length).toBe(1);
       expect(models.providers['asx-proxy'].baseUrl).toBe('http://127.0.0.1:4242/v1');
       const settings = JSON.parse(fs.readFileSync(path.join(env.PI_CODING_AGENT_DIR!, 'settings.json'), 'utf8'));
-      expect(settings.defaultModel).toBe('gpt-5.6-sol-high');
+      expect(settings.defaultModel).toBe('gpt-5.6-sol');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -69,14 +73,14 @@ describe('injectProxyEndpoint', () => {
     try {
       await injectProxyEndpoint('codex', env, 'http://127.0.0.1:4242', tmp, 'codex');
       const config = fs.readFileSync(path.join(tmp, 'codex', 'config.toml'), 'utf8');
-      expect(config).toContain('model = "gpt-5.6-sol-high"');
+      expect(config).toContain('model = "gpt-5.6-sol"');
       const catalog = JSON.parse(fs.readFileSync(path.join(tmp, 'codex', 'models.json'), 'utf8'));
       const slugs = catalog.models.map((m: any) => m.slug);
-      expect(slugs).toContain('gpt-5.6-sol-high');
-      expect(slugs).toContain('gpt-5.6-terra-high');
-      expect(slugs).toContain('gpt-5.6-luna-max');
-      // GPT-5.6 effort ladder includes max/ultra in ModelInfo
-      const sol = catalog.models.find((m: any) => m.slug === 'gpt-5.6-sol-high');
+      expect(slugs).toContain('gpt-5.6-sol');
+      expect(slugs).toContain('gpt-5.6-terra');
+      expect(slugs).toContain('gpt-5.6-luna');
+      expect(slugs.filter((s: string) => s.startsWith('gpt-5.6-sol')).length).toBe(1);
+      const sol = catalog.models.find((m: any) => m.slug === 'gpt-5.6-sol');
       expect(sol.supported_reasoning_levels.map((e: any) => e.effort)).toEqual(
         expect.arrayContaining(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
       );
@@ -104,14 +108,80 @@ describe('injectProxyEndpoint', () => {
       expect(provider.apiKey).toBe('asx-proxy-dummy');
       expect(Array.isArray(provider.models)).toBe(true);
       expect(provider.models.length).toBeGreaterThan(0);
-      expect(provider.models[0].id).toBe('glm-5.2'); // zai backend default first choice
+      expect(provider.models[0].id).toBe('glm-5.3'); // zai backend default first choice
 
       const settings = JSON.parse(fs.readFileSync(path.join(agentDir, 'settings.json'), 'utf8'));
       expect(settings.defaultProvider).toBe('asx-proxy');
-      expect(settings.defaultModel).toBe('glm-5.2');
+      expect(settings.defaultModel).toBe('glm-5.3');
 
       // auth.json present (stub) so pi home is complete
       expect(fs.existsSync(path.join(agentDir, 'auth.json'))).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('writes agy settings.json and environment pointing at ASX proxy', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-agy-'));
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    try {
+      await injectProxyEndpoint('agy', env, 'http://127.0.0.1:4242', tmp, 'zai');
+      expect(env.HOME).toBe(tmp);
+      expect(env.GOOGLE_GEMINI_BASE_URL).toBe('http://127.0.0.1:4242');
+      expect(env.GEMINI_API_KEY).toBe('asx-proxy-dummy');
+      expect(env.PATH?.startsWith(path.join(tmp, 'bin'))).toBe(true);
+      expect(env.ASX_AGY_WRAPPER).toBe(path.join(tmp, 'bin', 'agy'));
+
+      const settingsPath = path.join(tmp, '.gemini', 'antigravity-cli', 'settings.json');
+      expect(fs.existsSync(settingsPath)).toBe(true);
+      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      expect(settings.modelProvider).toBe('gemini');
+      expect(settings.model).toBe('glm-5.3');
+      expect(settings.customModels['glm-5.3'].modelName).toBe('gemini-api://127.0.0.1:4242/models/glm-5.3');
+      expect(fs.existsSync(path.join(tmp, 'bin', 'agy'))).toBe(true);
+      const { execFileSync } = await import('node:child_process');
+      const listed = execFileSync(env.ASX_AGY_WRAPPER as string, ['models'], {
+        encoding: 'utf8',
+        env,
+        timeout: 5_000,
+      });
+      expect(listed).toContain('glm-5.3');
+      expect(listed).not.toMatch(/Please sign in/i);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('puts grok and glm into Claude slots and Codex/Grok catalogs when those ids are injected', async () => {
+    const union = [
+      'personal.codex--gpt-5.6-sol',
+      'personal.codex--gpt-5.6-terra',
+      'personal.grok--grok-4.5',
+      'personal.zai--glm-5.2',
+    ];
+    expect(pickClaudeSlotModels(union)).toEqual([
+      'personal.grok--grok-4.5',
+      'personal.zai--glm-5.2',
+      'personal.codex--gpt-5.6-sol',
+      'personal.codex--gpt-5.6-terra',
+    ]);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-union-'));
+    const env: NodeJS.ProcessEnv = {};
+    try {
+      await injectProxyEndpoint('codex', env, 'http://127.0.0.1:4242', tmp, 'codex', undefined, union);
+      const catalog = JSON.parse(fs.readFileSync(path.join(tmp, 'codex', 'models.json'), 'utf8'));
+      const slugs = catalog.models.map((m: any) => m.slug);
+      expect(slugs).toContain('personal.grok--grok-4.5');
+      expect(slugs).toContain('personal.zai--glm-5.2');
+      expect(slugs.filter((s: string) => s.includes('gpt-5.6-sol')).length).toBe(1);
+
+      const grokEnv: NodeJS.ProcessEnv = {};
+      await injectProxyEndpoint('grok', grokEnv, 'http://127.0.0.1:4242', tmp, 'grok', undefined, union);
+      const grokCfg = fs.readFileSync(path.join(grokEnv.GROK_HOME as string, 'config.toml'), 'utf8');
+      expect(grokCfg).toContain('personal.grok--grok-4.5');
+      expect(grokCfg).toContain('personal.zai--glm-5.2');
+      expect(grokCfg).not.toMatch(/grok-4\.5-high/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

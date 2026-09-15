@@ -1,0 +1,68 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const dashSrc = path.join(root, 'dashboard/src');
+
+function read(rel: string): string {
+  return fs.readFileSync(path.join(dashSrc, rel), 'utf8');
+}
+
+describe('React dashboard surface', () => {
+  it('mounts a React root and is not the legacy HTML string UI', () => {
+    const index = fs.readFileSync(path.join(root, 'dashboard/index.html'), 'utf8');
+    expect(index).toContain('id="root"');
+    expect(index).toContain('ASX Gateway');
+    expect(index).toContain('/src/main.tsx');
+    expect(fs.existsSync(path.join(root, 'src/gateway/dashboard-html.ts'))).toBe(false);
+    expect(read('main.tsx')).toContain('createRoot');
+    expect(read('App.tsx')).toContain('from \'react\'');
+  });
+
+  it('keeps Accounts, usage bars, and gateway status', () => {
+    const app = read('App.tsx');
+    const api = read('lib/api.ts');
+    const bar = read('components/UsageBar.tsx');
+    expect(app).toContain('Accounts');
+    expect(api).toContain('/healthz');
+    expect(api).toContain('/api/usage');
+    expect(app).toContain('gw-status');
+    expect(app).toContain('Online');
+    expect(app).toContain('Offline');
+    expect(bar).toContain('usage-bar-track');
+    expect(bar).toContain('usage-bar-fill');
+    expect(bar).toContain('usage-bar-elapsed');
+    expect(bar).toContain('usage-bar-over');
+    expect(bar).toContain('windowBarLayout');
+    expect(bar).toContain('usedLabel');
+    expect(bar).not.toContain('% left');
+    expect(bar).not.toContain('verdict-');
+  });
+
+  it('keeps Virtual Models search, chips, and route-priority APIs', () => {
+    const app = read('App.tsx');
+    const api = read('lib/api.ts');
+    const card = read('components/ModelCard.tsx');
+    expect(app).toContain('Virtual Models');
+    expect(app).toContain('Search models, accounts, providers');
+    expect(api).toContain('/api/model-groups');
+    expect(api).toContain('/api/route-priority');
+    expect(app).toContain('prio-enabled');
+    expect(app).toContain('Families');
+    expect(card).toContain('model-card');
+    expect(card).toContain('model-chips');
+    expect(card).toContain('chip');
+  });
+
+  it('uses Tailwind and shadcn primitives', () => {
+    const css = read('index.css');
+    expect(css).toContain('@import "tailwindcss"');
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/card.tsx'))).toBe(true);
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/tabs.tsx'))).toBe(true);
+    expect(fs.existsSync(path.join(dashSrc, 'components/ui/badge.tsx'))).toBe(true);
+    expect(read('App.tsx')).toContain('@/components/ui/card');
+    expect(read('App.tsx')).toContain('@/components/ui/tabs');
+  });
+});

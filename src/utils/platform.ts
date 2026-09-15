@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import fs, { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 export type Platform = 'darwin' | 'win32' | 'linux' | 'other';
 
@@ -84,6 +85,69 @@ export function getPiAuthPath(): string {
   return path.join(getPiAgentDir(), 'auth.json');
 }
 
+/** Cursor desktop `state.vscdb` (holds cursorAuth/accessToken). Override with ASX_CURSOR_VSCDB. */
+export function getCursorStateVscdbPath(): string {
+  const override = (process.env.ASX_CURSOR_VSCDB || '').trim();
+  if (override) return expandHome(override);
+  return path.join(getConfigBaseDir(), 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+}
+
+/**
+ * cursor-agent CLI auth.json after `cursor-agent login`.
+ * Darwin: ~/.cursor/auth.json  Linux: ~/.config/cursor/auth.json
+ */
+export function getCursorCliAuthPath(): string {
+  const override = (process.env.ASX_CURSOR_AUTH_FILE || '').trim();
+  if (override) return expandHome(override);
+  const plat = getPlatform();
+  if (plat === 'darwin') return path.join(os.homedir(), '.cursor', 'auth.json');
+  if (plat === 'win32') {
+    const appdata = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    return path.join(appdata, 'Cursor', 'auth.json');
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(xdg, 'cursor', 'auth.json');
+}
+
+// === Devin CLI (https://devin.ai) ===
+// Auth lives in XDG data dir: $XDG_DATA_HOME/devin/credentials.toml
+// (default ~/.local/share/devin/credentials.toml), holding windsurf_api_key
+// plus server URLs. Settings live under XDG_CONFIG_HOME/devin/.
+export function getDevinDataDir(): string {
+  const xdg = (process.env.XDG_DATA_HOME || '').trim();
+  if (xdg) return path.join(expandHome(xdg), 'devin');
+  return path.join(os.homedir(), '.local', 'share', 'devin');
+}
+
+export function getDevinCredentialsPath(): string {
+  return path.join(getDevinDataDir(), 'credentials.toml');
+}
+
+export function getDevinConfigDir(): string {
+  // Devin honors XDG on all platforms (macOS included: ~/.config/devin).
+  const xdg = (process.env.XDG_CONFIG_HOME || '').trim();
+  if (xdg) return path.join(expandHome(xdg), 'devin');
+  return path.join(os.homedir(), '.config', 'devin');
+}
+
+// === Antigravity (agy) ===
+export function getAgyHome(): string {
+  return getHomeDotDir('gemini');
+}
+
+export function getAgyAuthPath(): string {
+  return path.join(getAgyHome(), 'oauth_creds.json');
+}
+
+export function getAgyAccountsPath(): string {
+  return path.join(getAgyHome(), 'google_accounts.json');
+}
+
+// Backward-compat aliases
+export const getGeminiHome = getAgyHome;
+export const getGeminiAuthPath = getAgyAuthPath;
+export const getGeminiAccountsPath = getAgyAccountsPath;
+
 
 // Generic helper to ensure parent dir
 export function ensureDirFor(filePath: string): void {
@@ -111,16 +175,40 @@ export function getAsxProfilesDir(): string {
 }
 
 // Read the installed grok CLI version from ~/.grok/version.json, with a fallback
-// to a recent pinned version if the file is missing or unreadable. Used so the
-// proxy/backend headers (x-grok-client-version, User-Agent) match the real binary.
+// to `grok --version` and then a recent pinned version if both are unavailable.
+// Used so the proxy/backend headers (x-grok-client-version, User-Agent) match
+// the real binary.
 export function getGrokVersion(): string {
   try {
     const vp = path.join(getGrokHome(), 'version.json');
     if (existsSync(vp)) {
       const d = JSON.parse(fs.readFileSync(vp, 'utf8'));
       const v = d.version || d.stable_version;
-      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'string' && v.trim() && /^\d+\./.test(v.trim())) return v.trim();
     }
   } catch {}
-  return '0.2.77'; // stale-but-recent fallback; bump if the proxy ever rejects it
+  try {
+    // `grok --version` prints e.g. "grok 0.2.99 (b1b49ccb71)" — take the first semver-ish token.
+    const out = execFileSync('grok', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).toString();
+    for (const tok of out.split(/\s+/)) {
+      const t = tok.trim().replace(/[,;]+$/, '');
+      if (/^\d+\.\d+/.test(t) && /^[\dA-Za-z.+-]+$/.test(t)) return t;
+    }
+  } catch {}
+  return '0.2.99'; // recent fallback; bump if the proxy ever rejects it
+}
+
+// Installed cursor-agent CLI version for the usage-summary User-Agent
+// (e.g. "cursor-agent/2026.07.07"). Falls back to a pinned recent version.
+export function getCursorAgentVersion(): string {
+  try {
+    const out = execFileSync('cursor-agent', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).toString();
+    for (const tok of out.split(/\s+/)) {
+      const t = tok.trim().replace(/[,;()]+$/, '').replace(/^v/, '');
+      if (/^\d{4}\.\d{2}\.\d{2}/.test(t) || /^\d+\.\d+\.\d+/.test(t)) return t;
+    }
+    const m = out.match(/(\d{4}\.\d{2}\.\d{2}[.\-\w]*)/);
+    if (m) return m[1];
+  } catch {}
+  return '2026.07.07';
 }

@@ -1,0 +1,3 @@
+# Image copies only the bundled gateway. Everything else stays on the host.
+*
+!dist/asx-gateway.mjs

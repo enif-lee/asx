@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { forEachUpstreamEvent, startProxy, fetchUpstreamWithRetry, estimateAnthropicInputTokens } from './server.js';
+import {
+  forEachUpstreamEvent,
+  startProxy,
+  fetchUpstreamWithRetry,
+  estimateAnthropicInputTokens,
+  createTtfbAbort,
+  resolveTtfbTimeoutMs,
+} from './server.js';
 import { zaiBackend } from './adapters/zai.js';
 import type { CommonEvent } from './types.js';
 
@@ -110,6 +117,84 @@ describe('fetchUpstreamWithRetry', () => {
     expect(res.status).toBe(400);
     expect(errText).toBe('bad request');
   });
+
+  it('clears TTFB abort after headers so a long SSE body is not wall-clock aborted', async () => {
+    // Regression: AbortSignal.timeout(120s) covered the whole fetch incl. body, so long
+    // GLM/thinking streams died with "The operation was aborted due to timeout".
+    let captured: AbortSignal | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      captured = init?.signal as AbortSignal;
+      return stream();
+    }) as any;
+    const { res } = await fetchUpstreamWithRetry(up, undefined, { fetchImpl, sleep: noSleep, ttfbTimeoutMs: 50 });
+    expect(res.ok).toBe(true);
+    expect(captured).toBeDefined();
+    // After headers: signal must stay live so body readers are not aborted by the TTFB timer.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(captured!.aborted).toBe(false);
+  });
+
+  it('aborts when headers never arrive within TTFB budget', async () => {
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const signal = init?.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        if (!signal) return;
+        if (signal.aborted) {
+          reject(signal.reason ?? new Error('aborted'));
+          return;
+        }
+        signal.addEventListener('abort', () => {
+          reject(signal.reason ?? new Error('The operation was aborted due to timeout'));
+        });
+      });
+    }) as any;
+    await expect(
+      fetchUpstreamWithRetry(up, undefined, { fetchImpl, sleep: noSleep, retries: 0, ttfbTimeoutMs: 30 }),
+    ).rejects.toThrow(/timeout|aborted/i);
+  });
+
+  it('uses backend.executeRequest instead of fetch when present (h2 transports)', async () => {
+    let fetchCalls = 0;
+    let execCalls = 0;
+    const fetchImpl = (async () => { fetchCalls++; return stream(); }) as any;
+    const backendWithTransport = {
+      executeRequest: async (req: { url: string }) => {
+        execCalls++;
+        expect(req.url).toBe(up.url);
+        return stream();
+      },
+    };
+    const { res, errText } = await fetchUpstreamWithRetry(up, backendWithTransport, { fetchImpl, sleep: noSleep });
+    expect(execCalls).toBe(1);
+    expect(fetchCalls).toBe(0);
+    expect(res.ok).toBe(true);
+    expect(errText).toBeUndefined();
+  });
+});
+
+describe('createTtfbAbort / resolveTtfbTimeoutMs', () => {
+  it('resolveTtfbTimeoutMs prefers explicit opt over env', () => {
+    const prev = process.env.ASX_PROXY_TTFB_TIMEOUT_MS;
+    process.env.ASX_PROXY_TTFB_TIMEOUT_MS = '9999';
+    try {
+      expect(resolveTtfbTimeoutMs({ ttfbTimeoutMs: 42 })).toBe(42);
+      expect(resolveTtfbTimeoutMs()).toBe(9999);
+    } finally {
+      if (prev === undefined) delete process.env.ASX_PROXY_TTFB_TIMEOUT_MS;
+      else process.env.ASX_PROXY_TTFB_TIMEOUT_MS = prev;
+    }
+  });
+
+  it('createTtfbAbort aborts after delay and clear() prevents abort', async () => {
+    const a = createTtfbAbort(30);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(a.signal.aborted).toBe(true);
+
+    const b = createTtfbAbort(30);
+    b.clear();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(b.signal.aborted).toBe(false);
+  });
 });
 
 describe('estimateAnthropicInputTokens', () => {
@@ -139,6 +224,7 @@ describe('proxy metadata endpoints', () => {
       sourceProvider: 'claude',
       targetProvider: 'codex',
       targetCredential: { raw: 'codex-token' },
+      refreshModels: false,
     });
     try {
       const res = await originalFetch(`${proxy.url}/v1/messages/count_tokens`, {

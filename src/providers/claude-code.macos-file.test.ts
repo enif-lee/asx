@@ -172,17 +172,6 @@ describe('claude credentials on macOS file-based store', () => {
 
     expect(state.saved).toBeNull();
   });
-
-  it('writes switched credentials to the default Keychain service', async () => {
-    state.files.set(CREDS_PATH, JSON.stringify({ claudeAiOauth: { accessToken: 'old' } }));
-    state.saved = { provider: 'claude', name: 'acct.claude', value: RAW };
-
-    await claudeCodeAdapter.switchTo('acct.claude');
-
-    expect(state.active).toEqual({ provider: 'claude', name: 'acct.claude' });
-    expect(state.keychain.get(getClaudeKeychainService())).toBe(RAW);
-    expect(state.files.get(CREDS_PATH)).not.toBe(RAW);
-  });
 });
 
 describe('Claude credential ownership, race, and generation safety', () => {

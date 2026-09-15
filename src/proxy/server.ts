@@ -18,7 +18,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
 
   // Prefetch live model list (Grok/ZAI) so GET /v1/models and resolveChoice are not stuck
   // on hardcoded defaults for this session.
-  if (cred) {
+  if (cred && options.refreshModels !== false) {
     try { await refreshBackendChoices(backendProvider, { credential: cred }); }
     catch (e: any) { dlog(`[asx-proxy] model refresh failed: ${e?.message || e}`); }
   }
@@ -40,8 +40,9 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       || /\/(v1\/)?messages\/?$/.test(urlPath)
       || /\/(v1\/)?chat\/completions\/?$/.test(urlPath)
       || /\/(v1\/)?completions\/?$/.test(urlPath)
+      || /\/(v1beta\/)?models\/[^/]+:(streamGenerateContent|generateContent)\/?$/.test(urlPath)
     );
-    const isModels = req.method === 'GET' && /\/(v1\/)?models\/?$/.test(urlPath);
+    const isModels = req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath);
     dlog(`[asx-proxy] ${req.method} ${urlPath} (agent=${agentProvider}->backend=${backendProvider}, id=${reqId}${isInference ? ', inference' : isCountTokens ? ', count_tokens' : ''})`);
 
     // Track whether the client (agent) has closed the response early so we can
@@ -241,12 +242,31 @@ export function estimateAnthropicInputTokens(rawBody: string): number {
 // stop reading early (e.g. when the downstream client disconnected).
 export async function forEachUpstreamEvent(
   body: ReadableStream<Uint8Array> | null,
-  backend: { parseStreamChunk(block: string): CommonEvent[] },
+  backend: {
+    parseStreamChunk(block: string): CommonEvent[];
+    createBinaryParser?(): { push(chunk: Uint8Array): CommonEvent[]; flush(): CommonEvent[] };
+  },
   emit: (ev: CommonEvent) => void,
   opts?: { isCancelled?: () => boolean },
 ): Promise<void> {
   if (!body) return;
   const reader = body.getReader();
+  // Binary-wire backends (Cursor): feed raw chunks to a per-stream parser.
+  const binary = backend.createBinaryParser?.();
+  if (binary) {
+    try {
+      while (true) {
+        if (opts?.isCancelled?.()) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const ev of binary.push(value)) emit(ev);
+      }
+      for (const ev of binary.flush()) emit(ev);
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return;
+  }
   const decoder = new TextDecoder();
   let buf = '';
   const drain = () => {
@@ -317,14 +337,67 @@ function isRetryableFetchError(e: any): boolean {
   return true;
 }
 
+export type FetchUpstreamOpts = {
+  retries?: number;
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  /**
+   * Max wait for *response headers* (time-to-first-byte), not the full stream body.
+   * Default 120s, overridable via ASX_PROXY_TTFB_TIMEOUT_MS.
+   * Long agent turns (thinking GLM / multi-minute SSE) must not share this budget —
+   * AbortSignal.timeout on the whole fetch previously killed mid-stream with
+   * "The operation was aborted due to timeout".
+   */
+  ttfbTimeoutMs?: number;
+};
+
+/** Resolve TTFB timeout: explicit opt > env > 120s. */
+export function resolveTtfbTimeoutMs(opts: { ttfbTimeoutMs?: number } = {}): number {
+  if (opts.ttfbTimeoutMs != null && Number.isFinite(opts.ttfbTimeoutMs) && opts.ttfbTimeoutMs > 0) {
+    return opts.ttfbTimeoutMs;
+  }
+  const env = process.env.ASX_PROXY_TTFB_TIMEOUT_MS;
+  if (env) {
+    const n = Number.parseInt(env, 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 120_000;
+}
+
+/**
+ * AbortController that fires only until cleared — used for TTFB, then cleared so the
+ * streaming body can continue for minutes without being aborted.
+ */
+export function createTtfbAbort(ttfbMs: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    // Match undici / AbortSignal.timeout message so existing logs stay recognizable.
+    const err = new Error('The operation was aborted due to timeout');
+    err.name = 'TimeoutError';
+    try { controller.abort(err); } catch { controller.abort(); }
+  }, ttfbMs);
+  // Avoid keeping the process alive solely for a hanging fetch timer in edge cases.
+  if (typeof timer === 'object' && timer && 'unref' in timer) {
+    try { (timer as NodeJS.Timeout).unref(); } catch { /* ignore */ }
+  }
+  return {
+    signal: controller.signal,
+    clear: () => clearTimeout(timer),
+  };
+}
+
 export async function fetchUpstreamWithRetry(
-  up: { url: string; headers: Record<string, string>; body: string },
-  backend?: { isRetryable?(status: number, body: string): boolean },
-  opts: { retries?: number; fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void> } = {},
+  up: { url: string; headers: Record<string, string>; body: string | Uint8Array },
+  backend?: {
+    isRetryable?(status: number, body: string): boolean;
+    executeRequest?(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }): Promise<Response>;
+  },
+  opts: FetchUpstreamOpts = {},
 ): Promise<{ res: Response; errText?: string }> {
   const retries = opts.retries ?? 4;
   const doFetch = opts.fetchImpl ?? fetch;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const ttfbMs = resolveTtfbTimeoutMs(opts);
   let lastRes: Response | undefined;
   let lastText = '';
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -334,17 +407,23 @@ export async function fetchUpstreamWithRetry(
       dlog(`[asx-proxy] retry ${attempt}/${retries} after ${backoff}ms (overload)`);
       await sleep(backoff);
     }
-    // Guard against an upstream that never responds/closes.
-    const timeout = AbortSignal.timeout ? AbortSignal.timeout(120_000) : undefined;
+    // TTFB-only: abort if headers never arrive; clear as soon as fetch resolves so a
+    // multi-minute SSE body is not cut off at the same wall clock.
+    const { signal, clear } = createTtfbAbort(ttfbMs);
     let res: Response;
     try {
-      res = await doFetch(up.url, { method: 'POST', headers: up.headers, body: up.body, signal: timeout });
+      // Wires fetch cannot speak (Cursor agent RPC is HTTP/2-only) plug in here.
+      res = backend?.executeRequest
+        ? await backend.executeRequest({ url: up.url, headers: up.headers, body: up.body })
+        : await doFetch(up.url, { method: 'POST', headers: up.headers, body: up.body as any, signal });
     } catch (e: any) {
+      clear();
       lastText = e?.message || 'network error';
       // Non-retryable network error — bail immediately instead of looping 4 times.
       if (!isRetryableFetchError(e)) break;
       continue; // transient network failure — retry
     }
+    clear();
     lastRes = res;
     const ct = res.headers.get('content-type') || '';
     // Happy path: a streaming body — hand it back untouched so the caller can pipe it.

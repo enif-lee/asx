@@ -1,20 +1,37 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { spawn, type SpawnOptions } from 'node:child_process';
+import Table from 'cli-table3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
-import { getClaudeCodeOAuthToken, isClaudeCodeLongLivedToken } from './providers/claude-code.js';
-import { deleteClaudeKeychainCredential, getClaudeKeychainService } from './utils/claude-keychain.js';
-import { listAccounts, getActive, getAccountByName, getAccount, setShare, setProfileType, type AccountRecord } from './storage/account-store.js';
+import { listAccounts, getActive, getAccountByName, setProfileType } from './storage/account-store.js';
 import { getSecret } from './storage/secure-store.js';
-import { getProfileHome } from './storage/profile-home.js';
-import { linkSharedState, describeShare, resolveShareSelection, SHARE_CATEGORIES, type ShareSelectionOpts } from './storage/shared-state.js';
-import { agentScratchHome, crossSessionAgentHome, removeCrossSessionAgentHome } from './storage/agent-home.js';
-import { parseExecArgs } from './exec-args.js';
-import { dlog } from './utils/log.js';
+import { HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
+import {
+  isDockerAvailable,
+  getVaultStatus,
+  ensureVaultRunning,
+  stopVault,
+  execInVault,
+  ensureVaultUser,
+  vaultUsernameForAccount,
+  listVaultUsers,
+  deleteVaultUser,
+  readVaultCredential,
+  writeVaultCredential,
+} from './docker/index.js';
+import { performVaultLogin, resolveVaultLoginPlan } from './docker/vault-login.js';
+import { reportHarnessEnsure } from './utils/progress.js';
+import { launchHarness } from './gateway/launch.js';
+import { isGatewayRunning } from './gateway/server.js';
+import { presentList } from './cli-list.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -24,6 +41,7 @@ function getProviderShortName(provider: string): string {
   if (p === 'cursor') return 'cursor';
   if (p === 'zai') return 'zai';
   if (p === 'pi') return 'pi';
+  if (p === 'devin') return 'devin';
   // fallback
   return p.replace(/-code$/, '').split('-')[0];
 }
@@ -34,70 +52,8 @@ function deriveAccountName(email: string | undefined, provider: string): string 
   return `${local}.${short}`;
 }
 
-// Per-agent facts: native binary, the env var + temp subdir + auth file used to isolate it,
-// full-access bypass flags, and the boot stub written when running under a *cross* profile
-// (so the binary skips its own login). stub=null → no file needed (config/env handles auth).
-interface AgentSpec { bin: string; homeEnv: string; file: string; bypass: string[]; stub: (() => string) | null; }
-const AGENT_SPEC: Record<string, AgentSpec> = {
-  codex: { bin: 'codex', homeEnv: 'CODEX_HOME', file: 'auth.json', bypass: ['--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust'], stub: null },
-  claude: { bin: 'claude', homeEnv: 'CLAUDE_CONFIG_DIR', file: '.credentials.json', bypass: ['--dangerously-skip-permissions'], stub: () => JSON.stringify({ claudeAiOauth: { accessToken: 'asx-proxy-dummy' } }) },
-  grok: { bin: 'grok', homeEnv: 'GROK_HOME', file: 'auth.json', bypass: ['--dangerously-skip-permissions'], stub: null },
-  // Pi (https://pi.dev): config under PI_CODING_AGENT_DIR (default ~/.pi/agent).
-  // Cross-provider auth is via models.json apiKey + empty auth.json stub (proxy holds real backend cred).
-  pi: { bin: 'pi', homeEnv: 'PI_CODING_AGENT_DIR', file: 'auth.json', bypass: [], stub: () => '{}' },
-};
-const agentSpec = (provider: string): AgentSpec | undefined => AGENT_SPEC[provider.includes('claude') ? 'claude' : provider];
-const isAgentProvider = (provider: string): boolean => !!agentSpec(provider);
-
-function spawnNative(cmd: string, args: string[], opts: SpawnOptions) {
-  return spawn(cmd, args, { ...opts, shell: process.platform === 'win32' });
-}
-
-function formatEnvLine(key: string, value: string | undefined): string {
-  const v = value ?? '';
-  return process.platform === 'win32'
-    ? `$env:${key}='${v.replace(/'/g, "''")}'`
-    : `export ${key}=${JSON.stringify(v)}`;
-}
-
-function seedAgentHome(provider: string, dir: string) {
-  if (!provider.includes('claude')) return;
-  const p = path.join(dir, '.claude.json');
-  let current: any = {};
-  try { if (fs.existsSync(p)) current = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
-  fs.writeFileSync(p, JSON.stringify({ ...current, hasCompletedOnboarding: true }), { mode: 0o600 });
-}
-
-function ensureHome700(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
-  try { fs.chmodSync(dir, 0o700); } catch {}
-}
-
-async function isCurrentSystemProfile(provider: string, name: string, adapter: any): Promise<boolean> {
-  try {
-    const live = await (adapter.getCurrentCredential?.() ?? Promise.resolve(null));
-    if (!live) return false;
-    const stored = await getSecret(provider, name);
-    return stored === live;
-  } catch {
-    return false;
-  }
-}
-
-function canShowSharing(account: AccountRecord): boolean {
-  return account.profileType !== 'system' && isAgentProvider(account.provider);
-}
-
-async function runCommand(cmd: string, args: string[], opts: SpawnOptions = {}): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    const child = spawnNative(cmd, args, { stdio: 'inherit', ...opts });
-    child.on('error', (err) => reject(err));
-    child.on('close', (code) => resolve(code ?? 1));
-  });
-}
-
 // Refresh the stored credential if the adapter reports it expired. Best-effort; used
-// automatically before exec and `ls -u`. Returns true if the credential is usable after.
+// automatically before `ls -u`. Returns true if the credential is usable after.
 async function ensureFresh(provider: string, name: string, verbose = false): Promise<boolean> {
   let adapter: any;
   try { adapter = getAdapter(provider); } catch { return true; }
@@ -130,37 +86,24 @@ function resolveProviderName(a?: string, b?: string): { provider?: string; name?
 function normalizeProviderSync(p: string): string | undefined { return provIndex.normalizeProvider(p); }
 function isKnownProviderSync(p: string): boolean { return provIndex.isKnownProvider(p); }
 
-// Attach shared/isolation flags to a command (login, load, sharing) uniformly.
-function withShareFlags(cmd: Command): Command {
-  return cmd
-    .option('--isolated', 'Fully isolate this profile (share nothing from the default provider home)')
-    .option('--shared', 'Share all provider-supported state (the default)')
-    .option('--share <categories>', `Share only these comma-separated categories (${SHARE_CATEGORIES.join(', ')})`)
-    .option('--isolate <categories>', 'Share everything except these comma-separated categories');
-}
-
-type ShareOpts = ShareSelectionOpts;
-// Resolve share flags into the value to persist. Returns { provided:false } when no
-// flag was passed (leave the profile's setting untouched). `value` follows the store
-// convention: undefined => share all, [] => isolated, [...] => that subset.
-function resolveShareFlags(o: ShareOpts, provider?: string): { provided: boolean; value?: string[] } {
-  return resolveShareSelection(o, provider);
-}
-
+export function createAsxProgram(): Command {
 const program = new Command();
 
 program
   .name('asx')
-  .description('Multi-account LLM provider switcher (claude, codex, zai, grok, cursor, pi). Credentials live in provider-native profile stores. (renamed from "as" to avoid conflict with LLVM as)')
-  .version('0.3.0');
+  .description('Multi-account switcher: asx [harness] talks to the Docker gateway. Credentials live in provider-native stores.')
+  // Keep `-v` free for `asx list -v` (vault columns). Version is `--version` only.
+  .version('0.3.0', '--version');
 
 program
   .command('list [provider]')
   .alias('ls')
-  .description('List accounts per provider (or all). Use -u/--usage to show live quota. Use -d/--debug to show stored credentials.')
+  .description('List accounts per provider (or all). -u usage, -d credentials, -v vault, -s active/system.')
   .option('-u, --usage', 'Show usage/quota bars for each listed account')
   .option('-d, --debug', 'Show stored credentials (debug mode)')
-  .action(async (provider?: string, opts: { usage?: boolean; debug?: boolean } = {}) => {
+  .option('-v, --vault', 'Show vault Linux user for each account')
+  .option('-s, --system', 'Show Active and System columns')
+  .action(async (provider?: string, opts: { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean } = {}) => {
     let provs: string[] = [];
     let singleName: string | undefined;
 
@@ -188,16 +131,17 @@ program
       provs = listKnownProviders();
     }
 
+    // Collect rows across providers; empty providers are skipped entirely.
+    type Row = { p: string; name: string; email: string; vaultUser?: string; vaultLabel?: string; active: boolean; live: boolean; usage: string };
+    const rows: Row[] = [];
+    const debugCreds: Array<{ p: string; name: string; cred: string }> = [];
+
     for (const p of provs) {
       const accts = singleName
         ? listAccounts(p).filter(a => a.name === singleName)
         : listAccounts(p);
+      if (accts.length === 0) continue; // skip providers with no accounts
       const active = getActive(p);
-      console.log(chalk.bold(`${p}:`));
-      if (accts.length === 0) {
-        if (provider && !singleName) console.log('  (none)');
-        continue;
-      }
       const adapter = getAdapter(p);
 
       // Detect which (if any) of our stored accounts matches the *actual* credential
@@ -216,298 +160,269 @@ program
       }
 
       for (const a of accts) {
-        const star = a.name === active ? chalk.green(' *') : '  ';
-        const emailPart = a.email ? chalk.gray(` <${a.email}>`) : '';
-        const labelPart = a.label && a.label !== a.name ? ` (${a.label})` : '';
-
-        let systemMark = '';
-        let currentInSystem = false;
+        let live = false;
         if (liveCredential && getSecretFn) {
           try {
             const stored = await getSecretFn(p, a.name);
-            if (stored === liveCredential) {
-              currentInSystem = true;
-              systemMark = chalk.cyan(' (current in system)');
-            }
+            if (stored === liveCredential) live = true;
           } catch {}
         }
-
-        const sharePart = canShowSharing(a) && !currentInSystem ? chalk.yellow(` [${describeShare(a.share, p)}]`) : '';
-
-        console.log(`${star} ${a.name}${emailPart}${labelPart}${systemMark}${sharePart}`);
 
         if (opts.debug) {
           try {
             const { getSecret } = await import('./storage/secure-store.js');
             const cred = await getSecret(p, a.name);
-            if (cred) {
-              console.log(`    credential: ${cred}`);
-            } else {
-              console.log(`    credential: (none)`);
-            }
+            debugCreds.push({ p, name: a.name, cred: cred || '(none)' });
           } catch (e: any) {
-            console.log(`    credential: error - ${e.message || e}`);
+            debugCreds.push({ p, name: a.name, cred: `error - ${e.message || e}` });
           }
         }
 
+        let usage = '';
         if (opts.usage) {
           try {
             await ensureFresh(p, a.name, false); // auto-refresh expired token before reading usage
-            const usage = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
-            const lines = String(usage).trim().split('\n');
-            for (const line of lines) {
-              if (line) console.log(`    ${line}`);
-            }
-          } catch {}
-        }
-      }
-    }
-  });
-
-withShareFlags(program
-  .command('load [provider] [name]')
-  .description('Load (snapshot) currently active credential(s) from provider into asx. If no provider given, auto-detects main providers.'))
-  .action(async (provider?: string, name?: string, opts: ShareOpts = {}) => {
-    const { getSecret } = await import('./storage/secure-store.js');
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
-    if (share.provided) {
-      console.error(chalk.red('System profiles created by `asx load` cannot use --shared/--isolated/--share/--isolate.'));
-      process.exit(1);
-    }
-    // No provider: scan every known agent configured on this machine (not a fixed list).
-    const targets: Array<{provider: string, explicitName?: string}> = provider
-      ? [{ provider, explicitName: name }]
-      : listKnownProviders().map(p => ({ provider: p }));
-
-    let any = false;
-    for (const { provider: p, explicitName } of targets) {
-      let adapter: any;
-      try {
-        adapter = getAdapter(p);
-      } catch {
-        continue;
-      }
-
-      try {
-        // Read the live (native) credential for this provider. In auto mode, skip
-        // providers with no configured agent quietly.
-        const localCred = adapter.getCurrentCredential ? await adapter.getCurrentCredential().catch(() => null) : null;
-        if (!provider && !localCred) continue;
-
-        // Resolve the email of the credential being loaded (for dedup + naming).
-        let email: string | undefined;
-        if (adapter.getCurrentEmail) {
-          email = await adapter.getCurrentEmail().catch(() => undefined);
-        }
-
-        // Email-based dedup: if a profile with this email already exists for the
-        // provider, update it in place instead of creating a differently-named
-        // duplicate (e.g. ed.claude vs e-ed.claude for the same e-ed@ account).
-        let finalName = explicitName;
-        let existingCred: string | null = null;
-        if (email) {
-          const existing = listAccounts(p).find(a => a.email && a.email.toLowerCase() === email!.toLowerCase());
-          if (existing && (!explicitName || explicitName === existing.name)) {
-            finalName = existing.name;
-            existingCred = await getSecret(p, existing.name).catch(() => null);
-          } else if (existing && explicitName && explicitName !== existing.name) {
-            console.log(chalk.yellow(`Note: ${email} is already stored as ${p}/${existing.name}; saving under ${explicitName} too.`));
+            const raw = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
+            // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
+            usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+          } catch {
+            usage = '';
           }
         }
-        if (!finalName) finalName = deriveAccountName(email, p);
-        if (!existingCred) existingCred = await getSecret(p, finalName).catch(() => null);
 
-        // Prefer the local credential: loadCurrent() snapshots the native cred, so a
-        // stored profile that differs is overwritten with the local one.
-        await adapter.loadCurrent(finalName);
-        setProfileType(p, finalName, 'system');
-        any = true;
-
-        const verb = existingCred === null ? 'Loaded'
-          : (localCred && existingCred !== localCred) ? 'Updated (local credential preferred)'
-          : 'Unchanged';
-        console.log(chalk.green(`${verb} ${p}/${finalName}${email ? ` (${email})` : ''}`));
-      } catch (e: any) {
-        const msg = e.message || String(e);
-        if (!provider && (msg.includes('No active') || msg.includes('No ') || msg.includes('not found') || msg.includes('found') || msg.includes('already used'))) {
-          continue;
-        }
-        console.error(chalk.red(`Failed for ${p}: ${msg}`));
-        if (provider) process.exit(1);
+        rows.push({
+          p,
+          name: a.name,
+          email: a.email || '',
+          vaultUser: a.vaultUser,
+          vaultLabel: a.label,
+          active: a.name === active,
+          live,
+          usage,
+        });
       }
     }
-    if (!provider && !any) console.log(chalk.gray('No configured agents found to load.'));
+
+    if (rows.length === 0) {
+      if (singleName) console.log(chalk.gray(`No account '${singleName}'.`));
+      else if (provider) console.log(chalk.gray(`No accounts for '${provider}'.`));
+      else console.log(chalk.gray('No accounts found.'));
+      return;
+    }
+
+    // Align every quota bar at the same x across the whole table: labels differ
+    // in width (`5h:` vs `total:` vs `7d/build:`), so pad each bar line's prefix
+    // to the widest one. Non-bar lines (plan=, on-demand=, …) untouched.
+    if (opts.usage) {
+      const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
+      const barColOf = (line: string): number | null => {
+        if (!line.includes('[') || (!line.includes('█') && !line.includes('░') && !line.includes('▒'))) return null;
+        return stripAnsi(line.slice(0, line.indexOf('['))).length;
+      };
+      let maxBarCol = 0;
+      for (const r of rows) {
+        for (const line of r.usage.split('\n')) {
+          const c = barColOf(line);
+          if (c != null && c > maxBarCol) maxBarCol = c;
+        }
+      }
+      if (maxBarCol > 0) {
+        for (const r of rows) {
+          r.usage = r.usage.split('\n').map((line) => {
+            const c = barColOf(line);
+            if (c == null || c >= maxBarCol) return line;
+            const idx = line.indexOf('[');
+            return line.slice(0, idx) + ' '.repeat(maxBarCol - c) + line.slice(idx);
+          }).join('\n');
+        }
+      }
+    }
+
+    const presented = presentList(rows.map((r) => ({
+      provider: r.p,
+      name: r.name,
+      email: r.email,
+      vaultUser: r.vaultUser,
+      vaultLabel: r.vaultLabel,
+      active: r.active,
+      live: r.live,
+      usage: r.usage,
+    })), { vault: opts.vault, system: opts.system, usage: opts.usage });
+    const table = new Table({
+      head: presented.headers.map(h => chalk.cyan(h)),
+      // compact:false draws a separator between every row (compact:true hides them).
+      style: { head: [], border: ['gray'], compact: false, 'padding-left': 1, 'padding-right': 1 },
+      wordWrap: true,
+    });
+    for (let i = 0; i < presented.cells.length; i++) {
+      const r = rows[i];
+      const cells = [...presented.cells[i]];
+      const col = (name: string) => presented.headers.indexOf(name);
+      const emailIdx = col('Email');
+      if (emailIdx >= 0 && !r.email) cells[emailIdx] = chalk.gray('—');
+      if (opts.system && r.active) {
+        const nameIdx = col('Account');
+        const activeIdx = col('Active');
+        if (nameIdx >= 0) cells[nameIdx] = chalk.green(r.name);
+        if (activeIdx >= 0) cells[activeIdx] = chalk.green('*');
+      }
+      if (opts.system && r.live) {
+        const sysIdx = col('System');
+        if (sysIdx >= 0) cells[sysIdx] = chalk.cyan('●');
+      }
+      const usageIdx = col('Usage');
+      if (usageIdx >= 0 && !r.usage) cells[usageIdx] = chalk.gray('—');
+      table.push(cells);
+    }
+    console.log(table.toString());
+
+    // Bar language legend, shown when a window-aware provider reports usage
+    // (only those shade elapsed window time brighter than the future).
+    const PACE_PROVIDERS = new Set(['codex', 'claude', 'cursor', 'grok', 'devin']);
+    if (opts.usage && rows.some((r) => r.usage && PACE_PROVIDERS.has(r.p))) {
+      console.log(chalk.gray('  ▒ = elapsed window time (usage past ▒ means over pace)'));
+    }
+
+    if (opts.debug) {
+      for (const d of debugCreds) {
+        console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.cred}`));
+      }
+    }
   });
 
-// Non-destructive re-login flow: save current session, clear local, run native login,
-// load the new session. Reused by `asx login` and by `asx refresh` when a token is revoked.
-// Returns the final account name on success, or null on failure.
-async function runLoginFlow(p: string, adapter: any, name?: string, opts: { longLived?: boolean; systemHome?: boolean } = {}): Promise<string | null> {
-  const isClaude = p === 'claude' || p === 'claude-code';
-  if (isClaude && opts.longLived && typeof adapter.loadLongLivedToken === 'function') {
-    const loginCmd = ['claude', 'setup-token'];
-    console.log(chalk.cyan(`Launching native token setup: ${loginCmd.join(' ')}`));
-    const exitCode = await runCommand(loginCmd[0], loginCmd.slice(1));
-    if (exitCode !== 0) {
-      console.log(chalk.yellow(`Native token setup exited with code ${exitCode}.`));
-      return null;
-    }
+// `asx login` always logs in through the Docker credential vault, so there is no
+// host-side login flow. Returns the final account name on success, or null on failure.
 
-    const targetName = name || deriveAccountName(undefined, p);
-    const token = process.env.ASX_CLAUDE_CODE_OAUTH_TOKEN || await (async () => {
-      const { password } = await import('@inquirer/prompts');
-      return password({ message: 'Paste Claude long-lived token:' });
-    })();
-    if (!token.trim()) {
-      console.error(chalk.red('No token provided.'));
-      return null;
-    }
-    await adapter.loadLongLivedToken(targetName, token);
-    console.log(chalk.green(`Loaded ${p}/${targetName} long-lived token.`));
-    return targetName;
-  }
-
-  if (p === 'zai' && typeof adapter.login === 'function') {
-    const targetName = name || deriveAccountName(undefined, p);
-    try {
-      await adapter.login(targetName);
-      console.log(chalk.green(`Loaded ${p}/${targetName} after login.`));
-      return targetName;
-    } catch (e: any) {
-      console.error(chalk.red(`Failed to login ${p}/${targetName}: ${e.message || e}`));
-      return null;
-    }
-  }
-
-  const loginCmd = typeof adapter.getLoginCommand === 'function' ? adapter.getLoginCommand() : null;
-  if (!loginCmd || loginCmd.length === 0) {
-    console.log(chalk.yellow(`Login flow is not supported for provider '${p}'.`));
-    console.log(chalk.gray(`For API-key providers without a login flow, use environment variables or run the native tool then 'asx load ${p} <name>'.`));
+async function runVaultLoginFlow(
+  provider: string,
+  name?: string,
+  opts: { vaultUser?: string; longLived?: boolean } = {}
+): Promise<string | null> {
+  const dockerOk = await isDockerAvailable();
+  if (!dockerOk) {
+    console.error(chalk.red('Docker daemon is not reachable. Start Docker first (asx start), then retry login.'));
     return null;
   }
 
-  if (isClaude && !opts.systemHome) {
-    const targetName = name || deriveAccountName(undefined, p);
-    const spec = agentSpec('claude')!;
-    // Log in directly into the profile home so Claude uses the profile-scoped
-    // credential store (macOS Keychain hash or .credentials.json fallback).
-    const dir = getProfileHome('claude', targetName);
-    ensureHome700(dir);
-    seedAgentHome('claude', dir);
-    // Claude reads the profile-hashed Keychain before a plaintext seed. Clear a
-    // stale item from an earlier profile generation; unavailable Keychains fail.
-    deleteClaudeKeychainCredential(getClaudeKeychainService(dir));
-    try { fs.unlinkSync(path.join(dir, spec.file)); } catch {}
+  await ensureVaultRunning();
 
-    const [cmd, ...args] = loginCmd;
-    console.log(chalk.cyan(`Launching native login: ${loginCmd.join(' ')} (CLAUDE_CONFIG_DIR=${dir})`));
-    console.log(chalk.gray('Complete the login in the opened browser/terminal...'));
-    const exitCode = await runCommand(cmd, args, { env: { ...process.env, CLAUDE_CONFIG_DIR: dir } });
-    if (exitCode !== 0) console.log(chalk.yellow(`Native login exited with code ${exitCode}.`));
+  const targetName = name || deriveAccountName(undefined, provider);
+  const vaultUser = opts.vaultUser && opts.vaultUser.length > 0
+    ? vaultUsernameForAccount(opts.vaultUser)
+    : vaultUsernameForAccount(targetName);
 
-    const prev = process.env.CLAUDE_CONFIG_DIR;
+  console.log(chalk.cyan(`[asx vault] Setting up isolated Linux user: ${vaultUser}`));
+  await ensureVaultUser(vaultUser);
+
+  // Claude long-lived tokens are pasted (or passed via env) and stored in the
+  // vault — no `claude setup-token` process is launched on the host.
+  const p = provider.toLowerCase();
+  if (opts.longLived && (p === 'claude' || p === 'claude-code')) {
     try {
-      process.env.CLAUDE_CONFIG_DIR = dir;
-      await adapter.loadCurrent(targetName);
-      console.log(chalk.green(`Loaded ${p}/${targetName} after login.`));
-      return targetName;
+      const adapter = getAdapter(provider);
+      if (typeof adapter.loadLongLivedToken !== 'function') {
+        console.error(chalk.red(`No long-lived token login for provider '${provider}'.`));
+        return null;
+      }
+      const token = process.env.ASX_CLAUDE_CODE_OAUTH_TOKEN || await (async () => {
+        const { password } = await import('@inquirer/prompts');
+        return password({ message: 'Paste Claude long-lived token:' });
+      })();
+      if (!token.trim()) {
+        console.error(chalk.red('No token provided.'));
+        return null;
+      }
+      await adapter.loadLongLivedToken(targetName, token);
+      const secret = await getSecret(provider, targetName);
+      if (secret) await writeVaultCredential(vaultUser, provider, secret);
     } catch (e: any) {
-      console.error(chalk.red(`Failed to load new session: ${e.message || e}`));
+      console.error(chalk.red(e.message || e));
       return null;
-    } finally {
-      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-      else process.env.CLAUDE_CONFIG_DIR = prev;
     }
-  }
+  } else {
+    const plan = resolveVaultLoginPlan(provider);
+    if (plan.kind === 'unsupported') {
+      // Providers without an in-vault login binary (e.g. pi, which only supports
+      // interactive /login in its TUI): set up the vault user and let the user
+      // finish login via `asx vault shell`, then pick up the credential below.
+      console.log(chalk.yellow(plan.message));
+      console.log(chalk.gray(`Complete login manually via: asx vault shell ${vaultUser}`));
+    } else if (plan.kind === 'api-token') {
+      console.log(chalk.cyan(`[asx vault] ${plan.provider} uses an API key (no in-container login binary).`));
+      try {
+        const adapter = getAdapter(plan.provider);
+        if (typeof adapter.login !== 'function') {
+          console.error(chalk.red(`No API-key login for provider '${plan.provider}'.`));
+          return null;
+        }
+        await adapter.login(targetName);
+        const secret = await getSecret(plan.provider, targetName);
+        if (secret) await writeVaultCredential(vaultUser, plan.provider, secret);
+      } catch (e: any) {
+        console.error(chalk.red(e.message || e));
+        return null;
+      }
+    } else {
+      console.log(chalk.cyan(`[asx vault] Launching login for ${vaultUser} in container...`));
+      console.log(chalk.gray(`Command: docker exec -it -u ${vaultUser} -e PATH=... asx-vault ${plan.argv.join(' ')}`));
 
-  const loginInHome = async (targetName: string, home: string | null) => {
-    const [cmd, ...args] = loginCmd;
-    const spec = agentSpec(p);
-    const env = home && spec ? { ...process.env, [spec.homeEnv]: home } : process.env;
-    console.log(chalk.cyan(`Launching native login: ${loginCmd.join(' ')}${home && spec ? ` (${spec.homeEnv}=${home})` : ''}`));
-    console.log(chalk.gray('Complete the login in the opened browser/terminal...'));
-    const exitCode = await runCommand(cmd, args, { env });
-    if (exitCode !== 0) console.log(chalk.yellow(`Native login exited with code ${exitCode}.`));
-
-    const prev = spec ? process.env[spec.homeEnv] : undefined;
-    try {
-      if (home && spec) process.env[spec.homeEnv] = home;
-      await adapter.loadCurrent(targetName);
-      console.log(chalk.green(`Loaded ${p}/${targetName} after login.`));
-      return targetName;
-    } catch (e: any) {
-      console.error(chalk.red(`Failed to load new session: ${e.message || e}`));
-      return null;
-    } finally {
-      if (spec) {
-        if (prev === undefined) delete process.env[spec.homeEnv];
-        else process.env[spec.homeEnv] = prev;
+      const res = await performVaultLogin(provider, {
+        name: targetName,
+        vaultUser,
+        onEnsure: reportHarnessEnsure,
+      });
+      if (res.error && /not installed|command not found/i.test(res.error)) {
+        console.error(chalk.red(res.error));
+        return null;
+      }
+      if (!res.ok && res.code !== 0) {
+        console.log(chalk.yellow(`[asx vault] Login process exited with code ${res.code}.`));
       }
     }
-  };
-
-  // Existing current-in-system profiles keep the provider's normal home path.
-  if (opts.systemHome) {
-    const targetName = name || deriveAccountName(undefined, p);
-    return loginInHome(targetName, null);
   }
 
-  // Native agent providers logged in through `asx login` get an isolated profile home.
-  const spec = agentSpec(p);
-  if (spec) {
-    const targetName = name || deriveAccountName(undefined, p);
-    const dir = getProfileHome(p, targetName);
-    ensureHome700(dir);
-    seedAgentHome(p, dir);
-    try { fs.unlinkSync(path.join(dir, spec.file)); } catch {}
-    return loginInHome(targetName, dir);
-  }
-
-  // 1. Save existing session (non-destructive)
-  try {
-    let prevEmail: string | undefined;
-    if (adapter.getCurrentEmail) prevEmail = await adapter.getCurrentEmail().catch(() => undefined);
-    const prevName = deriveAccountName(prevEmail, p);
-    await adapter.loadCurrent(prevName).catch((e: any) => {
-      const m = String(e?.message || e);
-      if (!/No active|No .*found|not found/i.test(m)) throw e;
-    });
-  } catch { /* non-fatal */ }
-
-  // 2. Clear only the local session
-  if (typeof adapter.clearCurrent === 'function') {
-    try { await adapter.clearCurrent(); } catch {}
-  }
-
-  // 3. Launch native login (interactive)
-  const [cmd, ...args] = loginCmd;
-  console.log(chalk.cyan(`Launching native login: ${loginCmd.join(' ')}`));
-  console.log(chalk.gray('Complete the login in the opened browser/terminal...'));
-  const exitCode = await runCommand(cmd, args);
-  if (exitCode !== 0) console.log(chalk.yellow(`Native login exited with code ${exitCode}.`));
-
-  // 4. Load the newly logged-in session
-  try {
-    let targetName = name;
-    let newEmail: string | undefined;
-    if (!targetName && adapter.getCurrentEmail) newEmail = await adapter.getCurrentEmail().catch(() => undefined);
-    if (!targetName) targetName = deriveAccountName(newEmail, p);
-    await adapter.loadCurrent(targetName);
-    console.log(chalk.green(`Loaded ${p}/${targetName} after login.`));
-    return targetName;
-  } catch (e: any) {
-    console.error(chalk.red(`Failed to load new session: ${e.message || e}`));
+  // Inspect generated credential (also finds API-key / long-lived tokens mirrored above)
+  const cred = await readVaultCredential(vaultUser, provider);
+  if (!cred) {
+    console.log(chalk.yellow(`[asx vault] No credential file detected yet for ${provider} under ${vaultUser}. You can complete login later via: asx vault shell ${vaultUser}`));
     return null;
   }
+
+  console.log(chalk.green(`[asx vault] Successfully captured ${provider} credential for ${vaultUser}!`));
+
+  if (provider.toLowerCase() === 'devin') {
+    try {
+      const { snapshotDevinModelCache } = await import('./providers/devin.js');
+      await snapshotDevinModelCache(vaultUser);
+    } catch (e: any) {
+      console.log(chalk.yellow(`[asx vault] Devin model cache capture skipped: ${e?.message || e}`));
+    }
+  }
+
+  const { setSecret } = await import('./storage/secure-store.js');
+  await setSecret(provider, targetName, cred);
+
+  const { addAccount } = await import('./storage/account-store.js');
+  addAccount({
+    provider,
+    name: targetName,
+    label: `vault:${vaultUser}`,
+    profileType: 'vault',
+    vaultUser,
+    addedAt: new Date().toISOString(),
+  });
+  setProfileType(provider, targetName, 'vault', vaultUser);
+
+  console.log(chalk.green(`Registered vault profile: ${provider}/${targetName} (Linux user: ${vaultUser})`));
+  return targetName;
 }
 
-withShareFlags(program
+program
   .command('login [provider] [name]')
-  .description('Login and store a new account. Claude defaults to native access/refresh tokens in an isolated CLAUDE_CONFIG_DIR; use --long-lived for setup-token.\nProvider is optional when a profile name identifies it: asx login jn.claude')
-  .option('--long-lived', 'For Claude only: run `claude setup-token` and store CLAUDE_CODE_OAUTH_TOKEN instead of native access/refresh tokens'))
-  .action(async (a?: string, b?: string, opts: { longLived?: boolean } & ShareOpts = {}) => {
+  .description('Login and store a new account inside the Docker credential vault (isolated Linux user per profile).\nProvider is optional when a profile name identifies it: asx login jn.claude')
+  .option('--long-lived', 'For Claude only: paste a long-lived token and store it in the vault instead of native OAuth tokens')
+  .option('--vault-user <username>', 'Custom Linux username inside the vault (default: derived from the profile name)')
+  .action(async (a?: string, b?: string, opts: { longLived?: boolean; vaultUser?: string } = {}) => {
     const { provider, name } = resolveProviderName(a, b);
     if (!provider) { console.error(chalk.red('Specify a provider or a profile name. e.g. asx login claude | asx login jn.claude')); process.exit(1); }
     let adapter: any;
@@ -518,36 +433,8 @@ withShareFlags(program
       return;
     }
     const storedProvider = adapter.name || provider;
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts, storedProvider); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
-    const systemHome = !!name && await isCurrentSystemProfile(storedProvider, name, adapter);
-    if (systemHome && share!.provided) {
-      console.error(chalk.red('Current system profiles cannot use --shared/--isolated/--share/--isolate.'));
-      process.exit(1);
-    }
-    const finalName = await runLoginFlow(storedProvider, adapter, name, { ...opts, systemHome });
-    if (finalName) {
-      setProfileType(storedProvider, finalName, systemHome ? 'system' : 'isolated');
-      if (!systemHome && share!.provided) setShare(storedProvider, finalName, share!.value);
-    }
-  });
 
-program
-  .command('switch <nameOrProvider> [name]')
-  .alias('s')
-  .description('Switch the active credential to the named account.\nProvider is optional when the profile name identifies it: asx switch ed.codex')
-  .action(async (a: string, b?: string) => {
-    const { provider, name } = resolveProviderName(a, b);
-    if (!provider || !name) { console.error(chalk.red('Specify a profile name. e.g. asx switch ed.codex | asx switch codex ed.codex')); process.exit(1); }
-    try {
-      const adapter = getAdapter(provider);
-      await adapter.switchTo(name);
-      console.log(chalk.green(`Switched ${provider} -> ${name}`));
-    } catch (e: any) {
-      console.error(chalk.red(e.message || e));
-      process.exit(1);
-    }
+    await runVaultLoginFlow(storedProvider, name, { vaultUser: opts.vaultUser, longLived: opts.longLived });
   });
 
 program
@@ -613,360 +500,162 @@ program
     }
   });
 
-withShareFlags(program
-  .command('sharing <name>')
-  .description(`Show or change what a profile shares from the provider's default home.\nCategories vary by provider. With no flags, prints the current setting.\nExamples:\n  asx sharing ed.claude --isolated\n  asx sharing ed.claude --share sessions,skills\n  asx sharing ed.claude --isolate settings`))
-  .action(async (name: string, opts: ShareOpts = {}) => {
-    const acc = getAccountByName(name);
-    if (!acc) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    if (!isAgentProvider(acc.provider)) {
-      console.error(chalk.red(`Sharing is only available for agent profiles (claude, codex, grok). ${acc.provider}/${acc.name} has no agent home to share.`));
-      process.exit(1);
+program
+  .command('start')
+  .description('Start the full ASX stack: Docker vault + gateway + menubar app (macOS)')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { startGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan(`Starting ASX gateway on port ${port}...`));
+    const ok = await startGatewayDaemon(port);
+    if (!ok) {
+      console.error(chalk.red('Failed to start gateway. Is Docker running?'));
+      process.exitCode = 1;
+      return;
     }
-    const adapter = getAdapter(acc.provider);
-    if (acc.profileType === 'system' || await isCurrentSystemProfile(acc.provider, acc.name, adapter)) {
-      console.error(chalk.red(`Sharing is not available for system profile ${acc.provider}/${acc.name}.`));
-      process.exit(1);
+    console.log(chalk.green(`✓ Gateway running at http://127.0.0.1:${port}`));
+    console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
+
+    const { launchMenubar } = await import('./gateway/menubar.js');
+    const res = await launchMenubar(port, __dirname);
+    if (res.status === 'launched') {
+      console.log(chalk.green(`✓ Menubar app launched (pid ${res.pid}). Click the [asx] icon in the top menu bar.`));
+    } else if (res.status === 'already-running') {
+      console.log(chalk.gray(`Menubar app already running (pid ${res.pid}).`));
+    } else if (res.status === 'missing-binary') {
+      console.log(chalk.yellow('Menubar app not built yet (npm run build:desktop). Dashboard stays available in the browser.'));
     }
-    let share: { provided: boolean; value?: string[] };
-    try { share = resolveShareFlags(opts, acc.provider); }
-    catch (e: any) { console.error(chalk.red(e.message || e)); process.exit(1); }
-    if (share!.provided) {
-      setShare(acc.provider, acc.name, share!.value);
-      console.log(chalk.green(`Updated sharing for ${acc.provider}/${acc.name}`));
-    }
-    const cur = getAccount(acc.provider, acc.name);
-    console.log(`${acc.provider}/${acc.name}: ${describeShare(cur?.share, acc.provider)}`);
+    // Non-macOS: no menubar app; the gateway + dashboard are the full stack.
   });
 
 program
-  .command('status [provider]')
-  .description('Show current active account(s)')
-  .action(async (provider?: string) => {
-    const provs = provider ? [provider] : listKnownProviders();
-    for (const p of provs) {
-      const act = getActive(p);
-      console.log(`${p}: ${act ? chalk.green(act) : chalk.gray('(none)')}`);
-    }
+  .command('stop')
+  .description('Stop the full ASX stack: menubar app + Docker vault + gateway')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const { stopMenubar } = await import('./gateway/menubar.js');
+    const mb = await stopMenubar();
+    if (mb.status === 'stopped') console.log(chalk.yellow('✓ Menubar app stopped.'));
+    const { stopGatewayDaemon } = await import('./gateway/daemon.js');
+    console.log(chalk.cyan('Stopping ASX gateway...'));
+    const stopped = await stopGatewayDaemon(port);
+    if (stopped) console.log(chalk.yellow('✓ Gateway stopped.'));
+    else console.log(chalk.gray('Gateway was not running.'));
   });
 
 program
-  .command('refresh <nameOrProvider> [name]')
-  .description('Refresh (rotate) a stored credential using its refresh token.\nProvider is optional when the profile name identifies it: asx refresh jn.claude\nIf the refresh token is revoked/expired, falls back to the interactive re-login flow (use --no-login to disable).\nExamples:\n  asx refresh jn.claude\n  asx refresh claude jn.claude\n  asx refresh codex ed.codex')
-  .option('--no-login', 'Do not fall back to the interactive login flow when the refresh token is dead')
-  .action(async (a: string, b: string | undefined, opts: { login?: boolean }) => {
-    const { provider: prov, name } = resolveProviderName(a, b);
-    if (!prov || !name) { console.error(chalk.red('Specify a profile name. e.g. asx refresh jn.claude | asx refresh claude jn.claude')); process.exit(1); }
-    let adapter: any;
-    try { adapter = getAdapter(prov); } catch { console.error(chalk.red(`Unknown provider: ${prov}`)); process.exit(1); }
-    if (!adapter.refresh) { console.error(chalk.red(`Refresh not supported for '${prov}'.`)); process.exit(1); }
-    if (!getAccountByName(name)) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    const r = await adapter.refresh(name);
-    if (r.ok) { console.log(chalk.green(`✓ ${name}: ${r.message}`)); process.exit(0); }
-
-    console.log(chalk.red(`✗ ${name}: ${r.message}`));
-    // Token dead → offer the interactive re-login flow (explicit command only).
-    if (r.needsRelogin && opts.login !== false) {
-      console.log(chalk.yellow(`\nRefresh token can't be used. Starting re-login for ${prov}/${name}...`));
-      const acc = getAccount(prov, name);
-      const systemHome = acc?.profileType === 'system' || await isCurrentSystemProfile(prov, name, adapter);
-      const ok = await runLoginFlow(prov, adapter, name, { systemHome });
-      process.exit(ok ? 0 : 1);
+  .command('status')
+  .description('Show whether the Docker vault gateway is running')
+  .action(async () => {
+    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+    const dockerOk = await isDockerAvailable();
+    const vault = await getVaultStatus();
+    const gw = await isGatewayRunning(port);
+    if (!dockerOk) {
+      console.log(chalk.red('Docker daemon is not reachable.'));
+      return;
     }
-    process.exit(1);
+    const up = gw && vault === 'running';
+    if (up) {
+      console.log(chalk.green(`ASX gateway RUNNING at http://127.0.0.1:${port}`));
+      console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
+    } else {
+      console.log(chalk.yellow(`ASX gateway STOPPED (vault=${vault}, healthz=${gw ? 'ok' : 'down'})`));
+      console.log(chalk.gray('Start with: asx start'));
+    }
+    const { isMenubarRunning } = await import('./gateway/menubar.js');
+    console.log(chalk.gray(`Menubar: ${isMenubarRunning() ? 'running' : 'stopped'}`));
   });
 
-program
-  .command('proxy <name> <frontend>')
-  .description('Start a standalone ASX proxy: <name> profile is the backend, <frontend> is the agent wire it speaks.\nPrints the endpoint URL and how to point the frontend agent at it. Runs until Ctrl+C.\nExample:\n  asx proxy ed.claude codex   # claude backend, codex-wire frontend')
-  .action(async (name: string, frontend: string) => {
-    const acct = getAccountByName(name);
-    if (!acct) { console.error(chalk.red(`No account found with name "${name}"`)); process.exit(1); }
-    const backendProvider = acct.provider;
-    const frontendProvider = (provIndex.normalizeProvider(frontend) || frontend.toLowerCase());
-    if (!['claude', 'codex', 'grok', 'pi'].includes(frontendProvider)) {
-      console.error(chalk.red(`Unsupported frontend '${frontend}'. Use claude, codex, grok, or pi.`)); process.exit(1);
-    }
+const vaultCmd = program
+  .command('vault')
+  .description('Manage Linux users inside the Docker credential vault');
 
-    // Refresh the backend credential if expired, then load it.
-    await ensureFresh(backendProvider, name, true);
-    const backendCred = await getSecret(backendProvider, name);
-    if (!backendCred) { console.error(chalk.red(`No stored credential for ${backendProvider}/${name}`)); process.exit(1); }
-
-    const proxyMod = await import('./proxy/index.js');
-    const { injectProxyEndpoint } = await import('./proxy/inject.js');
-    const proxyHandle = await proxyMod.startProxyForExec({
-      sourceProvider: frontendProvider,      // the wire the proxy accepts
-      targetProvider: backendProvider,       // the real backend (profile)
-      targetCredential: { apiKey: backendCred, raw: backendCred, type: backendProvider === 'claude' ? 'anthropic' : 'openai' } as any,
-    });
-    const url = proxyHandle.url!;
-
-    // Reuse the exec injection to produce the exact config/env the frontend needs, into a
-    // persistent per-frontend scratch home under the asx config dir, then tell the user
-    // which env vars to export to use it. The config is regenerated each run.
-    const dir = agentScratchHome(frontendProvider, name);
-    const injected: NodeJS.ProcessEnv = {};
-    await injectProxyEndpoint(frontendProvider, injected, url, dir, backendProvider, backendCred);
-
-    console.log(chalk.green(`\nASX proxy running: ${chalk.bold(url)}`));
-    console.log(chalk.gray(`  backend  = ${backendProvider}/${name}`));
-    console.log(chalk.gray(`  frontend = ${frontendProvider} (wire this endpoint speaks)`));
-    console.log(`\n${chalk.bold('Point your ' + frontendProvider + ' agent at it:')}`);
-    for (const [k, v] of Object.entries(injected)) {
-      console.log(`  ${formatEnvLine(k, v)}`);
-    }
-    if (frontendProvider === 'codex') console.log(chalk.gray(`  then run: codex   (uses the injected CODEX_HOME config)`));
-    else if (frontendProvider === 'grok') console.log(chalk.gray(`  then run: grok    (uses the injected GROK_HOME config)`));
-    else if (frontendProvider === 'claude') console.log(chalk.gray(`  then run: claude  (uses ANTHROPIC_BASE_URL)`));
-    else if (frontendProvider === 'pi') console.log(chalk.gray(`  then run: pi      (uses the injected PI_CODING_AGENT_DIR models.json)`));
-    console.log(chalk.gray(`\n  or call directly, e.g.:  curl ${url}/v1/... `));
-    console.log(chalk.yellow(`\nPress Ctrl+C to stop.`));
-
-    const shutdown = () => {
-      try { proxyHandle.stop(); } catch {}
-      process.exit(0);
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  });
-
-function getBypassFlags(provider: string): string[] {
-  return agentSpec(provider)?.bypass ?? [];
-}
-
-program
-  .command('exec <name>')
-  .alias('e')
-  .description('Run the native CLI (claude/codex/grok/...) under a profile.\nOptional <target> after name routes via ASX Proxy when providers differ (e.g. asx e ed.codex claude).\nCross-provider context flags: -s/--shared, -i/--isolated, --share <categories>, --isolate <categories>, --keep-context. Use -- before raw agent flags.\nUse -b/--bypass to auto-inject full permission flags per provider.\nExamples:\n  asx e ed.codex\n  asx e personal.zai codex --share sessions,skills "hello"\n  asx e personal.zai codex -- -s raw-agent-flag\n  asx e ed.codex -b "do something dangerous"')
-  .option('-b, --bypass', 'Automatically inject full-access permission bypass flags for the target provider')
-  .option('-d, --debug', 'Show ASX proxy/exec debug logs (to stderr). Off by default.')
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .action(async (name: string, options: { bypass?: boolean; debug?: boolean }) => {
-    const { getAccountByName } = await import('./storage/account-store.js');
-    const acct = getAccountByName(name);
-    if (!acct) {
-      console.error(chalk.red(`No account found with name "${name}"`));
-      process.exit(1);
-    }
-
-    const profileProvider = acct.provider;
-    const accountName = acct.name;
-
-    // --- Determine agent vs backend according to spec ---
-    // When both profile and provider specified:
-    //   - agent (binary to launch) follows the specified provider
-    //   - backend follows the profile
-    // When provider omitted: both follow the profile's provider.
-    const { normalizeProvider, isKnownProvider } = await import('./providers/index.js');
-    const argv = process.argv;
-    const subIdx = argv.findIndex((v) => v === 'exec' || v === 'e');
-    const nameIdx = subIdx >= 0 ? argv.indexOf(name, subIdx + 1) : -1;
-    const forwardStart = nameIdx >= 0 ? nameIdx + 1 : argv.length;
-    let rawAfter = argv.slice(forwardStart).filter((a): a is string => typeof a === 'string');
-
-    let specifiedProvider: string | undefined;
-    const possible = rawAfter[0];
-    if (possible && !possible.startsWith('-') && isKnownProvider(possible)) {
-      specifiedProvider = normalizeProvider(possible);
-      rawAfter = rawAfter.slice(1);
-    }
-
-    const agentProvider = specifiedProvider || profileProvider;
-    const isCross = !!specifiedProvider && normalizeProvider(specifiedProvider) !== normalizeProvider(profileProvider);
-
-    const spec = agentSpec(agentProvider);
-    if (!spec) {
-      console.error(chalk.red(`Exec is not supported for provider '${agentProvider}'.`));
-      process.exit(1);
-    }
-    const nativeBin = spec.bin;
-
-    let env = { ...process.env };
-    let proxyHandle: { url?: string; stop: () => void } | null = null;
-    let crossContextHome: string | null = null;
-    let keepContext = false;
-    let profileSecret: string | null | undefined;
-    const readProfileSecret = async () => {
-      if (profileSecret === undefined) profileSecret = await getSecret(profileProvider, accountName);
-      return profileSecret;
-    };
-
-    // Same-provider exec uses the profile home as the store. Cross-provider exec
-    // creates a short-lived context home and a proxy; cleanup handles both.
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (proxyHandle) {
-        try { proxyHandle.stop(); } catch {}
-      }
-      if (crossContextHome && !keepContext) {
-        try { removeCrossSessionAgentHome(crossContextHome); }
-        catch (e: any) { dlog('[asx exec] failed to remove cross context:', e?.message || e); }
-      }
-    };
-
+vaultCmd
+  .command('shell [username]')
+  .description('Open an interactive bash shell in the vault container under a specific user')
+  .action(async (username?: string) => {
     try {
-      const execArgs = parseExecArgs(rawAfter, { isCross, agentProvider });
-      keepContext = execArgs.keepContext || process.env.ASX_KEEP_CONTEXT === '1';
-
-      // Auto-refresh the profile credential if expired, before any cred is read/seeded.
-      const wantDebug = options?.debug || execArgs.debug;
-      const fresh = await ensureFresh(profileProvider, accountName, wantDebug);
-      if (!fresh) {
-        console.error(chalk.red(`[asx] ${profileProvider}/${accountName} credential is expired and could not be refreshed. Re-login: asx login ${profileProvider}`));
-        process.exit(1);
-      }
-      let claudeLongLivedToken: string | null = null;
-      if (normalizeProvider(profileProvider) === 'claude') {
-        const raw = await readProfileSecret();
-        if (raw && isClaudeCodeLongLivedToken(raw)) claudeLongLivedToken = getClaudeCodeOAuthToken(raw);
-      }
-      if (!isCross && normalizeProvider(agentProvider) === 'claude' && claudeLongLivedToken) {
-        env.CLAUDE_CODE_OAUTH_TOKEN = claudeLongLivedToken;
-      }
-      const profileAdapter = getAdapter(profileProvider);
-      const systemProfile = acct.profileType === 'system' || await isCurrentSystemProfile(profileProvider, accountName, profileAdapter);
-      if (!isCross) {
-        if (systemProfile) {
-          // System profiles intentionally use the provider's normal user-level
-          // home (~/.codex, ~/.claude, ~/.grok). No env override, no symlink setup.
-          const live = await (profileAdapter.getCurrentCredential?.() ?? Promise.resolve(null));
-          const stored = await readProfileSecret();
-          if (stored && live && stored !== live) {
-            console.error(chalk.red(`${profileProvider}/${accountName} is a system profile but is not current in system. Run: asx switch ${accountName}`));
-            process.exit(1);
-          }
-        } else {
-        // Same provider: the profile home already holds the credential at the
-        // native filename (SSOT). Point the binary at it directly — no copy.
-        const home = getProfileHome(profileProvider, accountName);
-        ensureHome700(home);
-        env[spec.homeEnv] = home;
-        seedAgentHome(agentProvider, home);
-        // Share the categories this profile opted into (default: all) from the
-        // provider's default home so the isolated profile isn't a blank slate.
-        linkSharedState(profileProvider, home, { isCross: false, categories: acct.share });
-
-        // A long-lived token is injected via env instead of a credential file.
-        if (!(normalizeProvider(agentProvider) === 'claude' && claudeLongLivedToken)) {
-          const cred = await readProfileSecret();
-          if (!cred) {
-            console.error(chalk.red(`No stored credential for ${profileProvider}/${accountName}`));
-            process.exit(1);
-          }
-          // cred already lives at getProfileCredentialPath(profileProvider, accountName),
-          // which equals <home>/<native file>. Nothing to materialize.
-        }
-        }
-      } else {
-        // Cross: the agent binary runs under a fresh context home with a dummy
-        // stub so it skips its own login; the real backend auth is the proxy's.
-        const home = crossSessionAgentHome(agentProvider, accountName);
-        crossContextHome = home;
-        env[spec.homeEnv] = home;
-        seedAgentHome(agentProvider, home);
-        // Share the agent's own session history/settings (but not config.toml —
-        // the proxy injection rewrites that below), honoring this run's choice.
-        linkSharedState(agentProvider, home, { isCross: true, categories: execArgs.share.provided ? execArgs.share.value : undefined });
-        if (spec.stub) {
-          // grok has stub=null — its injected config.toml handles auth instead.
-          try { fs.writeFileSync(path.join(home, spec.file), spec.stub(), { mode: 0o600 }); } catch {}
-        }
-        if (keepContext) console.error(chalk.gray(`[asx] keeping cross context: ${home}`));
-      }
-
-      // forwardArgs already prepared above (target consumed if present)
-      let forwardArgs = execArgs.forwardArgs;
-
-      // Handle --debug / -d (ASX-level): enable proxy/exec logs, strip from forwarded args.
-      const debug = options?.debug || execArgs.debug;
-      if (debug) {
-        process.env.ASX_DEBUG = '1';
-      }
-
-      // Handle --bypass / -b from either options or raw args
-      const bypass = options?.bypass || execArgs.bypass;
-
-      if (bypass) {
-        const bypassFlags = getBypassFlags(agentProvider);
-        forwardArgs = [...bypassFlags, ...forwardArgs];
-      }
-
-      // --- ASX Proxy cross-provider handling ---
-      // agent (binary) = specified provider
-      // backend (actual calls + cred) = profile
-      if (isCross) {
-        dlog(chalk.blue(`[asx exec] cross profile=${profileProvider} agent=${agentProvider} (using proxy) (profile=${accountName})`));
-        const proxyMod = await import('./proxy/index.js');
-        const { injectProxyEndpoint } = await import('./proxy/inject.js');
-
-        // Profile provides the backend credential
-        const backendCred = await readProfileSecret();
-        if (!backendCred) {
-          console.error(chalk.red(`No stored credential for profile ${profileProvider}/${accountName}`));
-          process.exit(1);
-        }
-
-        proxyHandle = await proxyMod.startProxyForExec({
-          // What the launched agent will speak (incoming to proxy)
-          sourceProvider: agentProvider,
-          // What the backend actually is (profile's provider)
-          targetProvider: profileProvider,
-          targetCredential: { apiKey: backendCred, raw: backendCred, type: profileProvider === 'claude' ? 'anthropic' : 'openai' } as any,
-        });
-
-        if (proxyHandle?.url) {
-          // The agent's home (already set as env[spec.homeEnv]) is where codex/grok
-          // proxy config.toml is written; injectClaudeProxy uses env vars only.
-          // Pass backendCred so inject can refresh the live model list (Grok /v1/models)
-          // into the agent picker instead of the hardcoded grok-build default.
-          await injectProxyEndpoint(agentProvider, env, proxyHandle.url, env[spec.homeEnv], profileProvider, backendCred);
-        }
-      }
-
-      dlog(chalk.blue(`[asx exec] agent=${agentProvider} profile=${profileProvider}/${accountName} isolated=${!!env[spec.homeEnv]}${bypass ? ' +bypass' : ''}${isCross ? ' +proxy' : ''}`));
-      const child = spawnNative(nativeBin, forwardArgs, { env, stdio: 'inherit' });
-      const handleSignal = (signal: NodeJS.Signals) => {
-        cleanup();
-        try { child.kill(signal); } catch {}
-        process.exit(signal === 'SIGINT' ? 130 : 143);
-      };
-      process.once('SIGINT', handleSignal);
-      process.once('SIGTERM', handleSignal);
-      const removeSignalHandlers = () => {
-        process.off('SIGINT', handleSignal);
-        process.off('SIGTERM', handleSignal);
-      };
-
-      child.on('exit', (code) => {
-        removeSignalHandlers();
-        cleanup();
-        process.exit(code ?? 0);
-      });
-
-      child.on('error', (err) => {
-        removeSignalHandlers();
-        cleanup();
-        console.error(chalk.red(err.message || err));
-        process.exit(1);
-      });
-
+      await ensureVaultRunning();
+      const user = username || 'root';
+      console.log(chalk.cyan(`Entering asx-vault shell as ${user}...`));
+      await execInVault(['bash'], { user, interactive: true });
     } catch (e: any) {
-      cleanup();
       console.error(chalk.red(e.message || e));
-      process.exit(1);
     }
   });
 
-// Default command: `asx <account> [provider] [args]` -> `asx e <account> ...`
-// when the first token is a stored account name rather than a subcommand.
-const KNOWN_CMDS = new Set(['list', 'ls', 'load', 'login', 'switch', 'rename', 'remove', 'status', 'exec', 'e', 'sharing', 'help']);
-const first = process.argv[2];
-if (first && !first.startsWith('-') && !KNOWN_CMDS.has(first) && getAccountByName(first)) {
-  process.argv.splice(2, 0, 'e');
+const vaultUserCmd = vaultCmd
+  .command('user')
+  .description('Manage Linux users inside the vault container');
+
+vaultUserCmd
+  .command('list')
+  .description('List all vault Linux users')
+  .action(async () => {
+    await ensureVaultRunning();
+    const users = await listVaultUsers();
+    for (const u of users) {
+      console.log(`${u.username} (UID ${u.uid ?? '?'}, ${u.homeDir})`);
+    }
+  });
+
+vaultUserCmd
+  .command('add <username>')
+  .description('Create a new isolated Linux user in the vault container')
+  .action(async (username: string) => {
+    await ensureVaultRunning();
+    const user = await ensureVaultUser(username);
+    console.log(chalk.green(`Created vault user: ${user.username} (UID ${user.uid})`));
+  });
+
+vaultUserCmd
+  .command('rm <username>')
+  .description('Delete a Linux user and their home directory from the vault')
+  .action(async (username: string) => {
+    await ensureVaultRunning();
+    const ok = await deleteVaultUser(username, true);
+    if (ok) console.log(chalk.green(`Removed vault user: ${username}`));
+    else console.error(chalk.red(`Failed to remove vault user: ${username}`));
+  });
+
+const harnessNames = [...HARNESS_IDS, 'gemini'] as const;
+for (const name of harnessNames) {
+  const harness = resolveHarnessId(name)!;
+  program
+    .command(name)
+    .description(`Launch host ${harness} with LLM endpoints pointed at the ASX gateway`)
+    .allowUnknownOption(true)
+    .allowExcessArguments(true)
+    .helpOption(false)
+    .option('-b, --bypass', 'Inject full-access bypass flags for this harness')
+    .action(async (opts: { bypass?: boolean }) => {
+      const idx = process.argv.findIndex((a) => a === name || resolveHarnessId(a) === harness);
+      const rest = process.argv.slice(idx >= 0 ? idx + 1 : process.argv.length)
+        .filter((a) => a !== '-b' && a !== '--bypass');
+      try {
+        const code = await launchHarness(harness, rest, { bypass: opts.bypass });
+        process.exit(code);
+      } catch (e: any) {
+        console.error(chalk.red(e?.message || e));
+        process.exit(1);
+      }
+    });
 }
 
-program.parse(process.argv);
+return program;
+}
+
+function isCliEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return path.normalize(fs.realpathSync(entry)) === path.normalize(fileURLToPath(import.meta.url));
+  } catch {
+    return /cli\.(js|ts)$/.test(entry);
+  }
+}
+
+if (isCliEntry()) {
+  createAsxProgram().parse(process.argv);
+}
