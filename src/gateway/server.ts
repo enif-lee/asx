@@ -446,19 +446,34 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         });
         if (up) {
           dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
-          const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
           dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
-          let usage = newUsageAcc();
-          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
-            family: targetFamily ?? undefined,
-            onUsage: (u) => { usage = mergeUsage(usage, u); },
-          });
-          finishRequest(usage, clientClosed ? 'client_cancelled' : upstreamRes.ok ? 'ok' : 'upstream_error', {
-            httpStatus: upstreamRes.status, stream: body?.stream !== false,
-          });
-          return;
+          const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
+          if (upstreamRes.ok && errText == null) {
+            let usage = newUsageAcc();
+            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
+              family: targetFamily ?? undefined,
+              onUsage: (u) => { usage = mergeUsage(usage, u); },
+            });
+            finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
+              httpStatus: upstreamRes.status, stream: body?.stream !== false,
+            });
+            return;
+          }
+          try { await upstreamRes.body?.cancel(); } catch {}
+          if (transient) {
+            dlog(`[gateway:${reqId}] passthrough ${upstreamRes.status} — COMMON fallback`);
+          } else {
+            finishRequest(newUsageAcc(), 'upstream_error', {
+              httpStatus: upstreamRes.status, stream: body?.stream !== false, error: (errText || '').slice(0, 300),
+            });
+            res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+            res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+            return;
+          }
+        } else {
+          dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
         }
-        dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
       }
 
       const agent = pickAgent(sourceProvider);
@@ -549,6 +564,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'text') text += ev.text;
+            else if (ev.type === 'error') text += ev.message;
             else if (ev.type === 'tool_call_delta') tools.push(ev);
             else if (ev.type === 'done') finishReason = ev.finishReason;
           }, { isCancelled: () => clientClosed });

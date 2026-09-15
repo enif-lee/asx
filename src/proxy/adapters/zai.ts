@@ -43,9 +43,11 @@ export const zaiBackend: BackendAdapter = {
     // reasoning_effort). Cross-family agents cannot store GLM thinking blocks, so default off.
     const effort = req.reasoningEffort || choice.effort;
     const crossFamily = req.sourceFamily != null && req.sourceFamily !== 'chat-completions';
-    if (req.thinking === 'disabled' || (crossFamily && req.thinking !== 'enabled')) body.thinking = { type: 'disabled' };
-    else if (req.thinking === 'enabled') body.thinking = { type: 'enabled' };
-    else if (effort) body.thinking = { type: effort === 'none' || effort === 'off' ? 'disabled' : 'enabled' };
+    // Default off: GLM-5.x otherwise streams reasoning_content and may never emit `content`.
+    if (req.thinking === 'enabled') body.thinking = { type: 'enabled' };
+    else if (req.thinking === 'disabled' || crossFamily) body.thinking = { type: 'disabled' };
+    else if (effort && effort !== 'none' && effort !== 'off') body.thinking = { type: 'enabled' };
+    else body.thinking = { type: 'disabled' };
     const tools = chatToolsFromCommon(req.tools);
     if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = req.toolChoice; }
     return {

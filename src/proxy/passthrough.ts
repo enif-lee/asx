@@ -12,7 +12,7 @@ import type { CommonUsage } from './types.js';
 import { anthropicUsage, chatUsage, geminiUsage, responsesUsage } from './usage-events.js';
 import { wireFamilyForProvider } from './wire-family.js';
 import { canonicalModelProvider } from './models.js';
-import { CLAUDE_API_BASE, claudeTokenFromCred } from './adapters/claude.js';
+import { CLAUDE_API_BASE, CLAUDE_CODE_ID, claudeTokenFromCred } from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
 import { grokUpstream } from './adapters/grok.js';
@@ -73,9 +73,26 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
       'anthropic-version': String(agentHeaders?.['anthropic-version'] || '2023-06-01'),
       'anthropic-beta': beta,
       'anthropic-dangerous-direct-browser-access': 'true',
+      'User-Agent': String(agentHeaders?.['user-agent'] || 'claude-code/2.1.69'),
     },
-    body: JSON.stringify({ ...body, model }),
+    body: JSON.stringify({ ...withClaudeCodeIdentity(body), model }),
   };
+}
+
+/** Claude Code OAuth rate-limits / 429s requests that omit the identity system block. */
+function withClaudeCodeIdentity(body: any): any {
+  const block = { type: 'text', text: CLAUDE_CODE_ID };
+  const sys = body?.system;
+  if (typeof sys === 'string') {
+    if (sys.includes('Claude Code')) return body;
+    return { ...body, system: [block, { type: 'text', text: sys }] };
+  }
+  if (Array.isArray(sys)) {
+    const texts = sys.map((b: any) => (typeof b === 'string' ? b : b?.text || ''));
+    if (texts.some((t: string) => String(t).includes('Claude Code'))) return body;
+    return { ...body, system: [block, ...sys] };
+  }
+  return { ...body, system: [block] };
 }
 
 // --- ChatGPT Responses --------------------------------------------------------
@@ -118,6 +135,10 @@ function rewriteAgy({ path, body, cred, model }: RewriteInput): PassthroughReque
 // --- Chat Completions (grok / zai) --------------------------------------------
 function rewriteChat(provider: string, { body, cred, model }: RewriteInput): PassthroughRequest {
   if (provider === 'zai') {
+    // GLM-5.x streams reasoning_content first and may never emit `content` unless
+    // thinking is off. Same-family grok/cursor agents expect visible tokens.
+    const next = { ...body, model };
+    if (next.thinking == null) next.thinking = { type: 'disabled' };
     return {
       url: ZAI_URL,
       headers: {
@@ -125,7 +146,7 @@ function rewriteChat(provider: string, { body, cred, model }: RewriteInput): Pas
         'Content-Type': 'application/json',
         'Accept-Language': 'en-US,en',
       },
-      body: JSON.stringify({ ...body, model }),
+      body: JSON.stringify(next),
     };
   }
   // grok — the backend's upstream resolver picks OIDC (cli-chat-proxy) vs api.x.ai.

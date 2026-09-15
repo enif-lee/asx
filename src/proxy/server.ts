@@ -126,10 +126,21 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         });
         if (up) {
           dlog(`[asx-proxy] passthrough ${sourceFamily} -> ${up.url} model=${requestedModel}`);
-          const { res: upstreamRes } = await fetchUpstreamWithRetry(up, backend);
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
           dlog(`[asx-proxy] upstream ${up.url} -> ${upstreamRes.status}`);
-          await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
-          return;
+          const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
+          if (upstreamRes.ok && errText == null) {
+            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+            return;
+          }
+          try { await upstreamRes.body?.cancel(); } catch {}
+          if (transient) {
+            dlog(`[asx-proxy] passthrough ${upstreamRes.status} — COMMON fallback`);
+          } else {
+            res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+            res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+            return;
+          }
         }
         dlog('[asx-proxy] passthrough unavailable — COMMON fallback');
       }
@@ -372,7 +383,16 @@ const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 
 // HTTP statuses that are never worth retrying — the request itself is invalid or auth is wrong.
 // Retrying these only wastes time and makes "connection keeps failing" worse.
-const FATAL_STATUS = new Set([400, 401, 403, 404, 405, 410, 422]);
+const FATAL_STATUS = new Set([400, 401, 403, 404, 405, 410, 415, 422]);
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const sec = Number(header);
+  if (Number.isFinite(sec) && sec >= 0) return Math.min(sec * 1000, 30_000);
+  const when = Date.parse(header);
+  if (!Number.isNaN(when)) return Math.min(Math.max(0, when - Date.now()), 30_000);
+  return undefined;
+}
 
 // Distinguish a thrown fetch error that may be transient (network timeout, DNS hiccup,
 // connection reset) from one that is permanent (e.g. invalid URL). We err on the side of
@@ -446,10 +466,12 @@ export async function fetchUpstreamWithRetry(
   const ttfbMs = resolveTtfbTimeoutMs(opts);
   let lastRes: Response | undefined;
   let lastText = '';
+  let nextDelay: number | undefined;
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
-      // Exponential backoff with jitter; cap grows with attempts to tolerate longer outages.
-      const backoff = Math.min(30000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 500);
+      // Exponential backoff with jitter; honor Retry-After when the upstream sent one.
+      const backoff = nextDelay ?? (Math.min(30000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 500));
+      nextDelay = undefined;
       dlog(`[asx-proxy] retry ${attempt}/${retries} after ${backoff}ms (overload)`);
       await sleep(backoff);
     }
@@ -482,7 +504,11 @@ export async function fetchUpstreamWithRetry(
     // Fatal HTTP status — no point retrying (auth failure, bad request, etc.).
     if (FATAL_STATUS.has(res.status)) return { res, errText: text };
     const retryable = RETRYABLE_STATUS.has(res.status) || !!backend?.isRetryable?.(res.status, text);
-    if (attempt < retries && retryable) continue;
+    if (attempt < retries && retryable) {
+      const ra = parseRetryAfterMs(res.headers.get('retry-after'));
+      if (ra != null) nextDelay = Math.max(ra, 200);
+      continue;
+    }
     return { res, errText: text };
   }
   if (!lastRes) throw new Error(lastText || 'upstream fetch failed'); // only network errors, no Response

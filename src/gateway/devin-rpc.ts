@@ -351,10 +351,15 @@ export async function handleDevinRpc(args: {
     isCancelled: args.isCancelled,
     onEvent: (ev) => acc.push(ev),
   });
-  const text = acc.filter((e) => e.type === 'text').map((e) => (e as { text: string }).text).join('');
+  const text = acc.map((e) => {
+    if (e.type === 'text') return e.text;
+    if (e.type === 'error') return e.message;
+    return '';
+  }).filter(Boolean).join('');
+  const failed = acc.some((e) => e.type === 'error');
   const finish = acc.find((e) => e.type === 'done');
   writeUnary(args.res, false, devinAgent.formatResponse({
     text,
-    finishReason: finish && finish.type === 'done' ? finish.finishReason : 'stop',
+    finishReason: failed ? 'error' : (finish && finish.type === 'done' ? finish.finishReason : 'stop'),
   }, common));
 }

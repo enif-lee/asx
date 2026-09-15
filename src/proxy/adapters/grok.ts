@@ -56,8 +56,13 @@ export const grokAgent: AgentAdapter = {
       if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
       return chunk(delta, null);
     }
-    if (ev.type === 'done' || ev.type === 'error') {
-      const reason = ev.type === 'error' ? 'stop' : (ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop'));
+    if (ev.type === 'error') {
+      const delta: any = { content: `[asx-proxy] ${ev.message}` };
+      if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
+      return chunk(delta, null) + chunk({}, 'stop') + 'data: [DONE]\n\n';
+    }
+    if (ev.type === 'done') {
+      const reason = ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop');
       return chunk({}, reason) + 'data: [DONE]\n\n';
     }
     // Unknown events (image, raw deltas) — dropped, never treated as stream end.

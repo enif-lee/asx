@@ -196,7 +196,7 @@ describe('zai backend (OpenAI chat completions)', () => {
     const air = JSON.parse(zaiBackend.buildRequest(
       { model: 'glm-4.5-air', messages: [{ role: 'user', content: 'hi' }], stream: true } as any, 'k',
     ).body);
-    expect(air.thinking).toBeUndefined();
+    expect(air.thinking).toEqual({ type: 'disabled' });
 
     const cross = JSON.parse(zaiBackend.buildRequest(
       { model: 'glm-5.2', messages: [{ role: 'user', content: 'hi' }], stream: true, sourceFamily: 'messages', reasoningEffort: 'high' } as any, 'k',

@@ -102,6 +102,10 @@ describe('same-schema passthrough (Phase 1)', () => {
       // Upstream body is the agent's body verbatim except the resolved model.
       expect(captured!.url).toBe('https://api.anthropic.com/v1/messages?beta=true');
       expect(captured!.body.model).toBe('claude-opus-4-8');
+      expect(captured!.body.system[0]).toEqual({
+        type: 'text',
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+      });
       expect(captured!.body.thinking).toEqual({ type: 'enabled', budget_tokens: 2000 });
       expect(captured!.body.messages[0].content[1]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUJD' } });
       expect(captured!.body.messages[1].content[0]).toEqual({ type: 'thinking', thinking: 'prior', signature: 'SIG_OLD' });
@@ -200,6 +204,24 @@ describe('same-schema passthrough (Phase 1)', () => {
       proxy.stop();
       restore();
     }
+  });
+
+  it('grok -> zai disables GLM thinking unless the agent already set it', () => {
+    const rewritten = rewritePassthrough('zai', {
+      path: '/v1/chat/completions',
+      body: { model: 'glm-5.3-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      cred: 'zai-key',
+      model: 'glm-5.3-flash',
+    });
+    expect(rewritten).toBeDefined();
+    expect(JSON.parse(rewritten!.body).thinking).toEqual({ type: 'disabled' });
+    const kept = rewritePassthrough('zai', {
+      path: '/v1/chat/completions',
+      body: { model: 'glm-5.3-flash', thinking: { type: 'enabled' }, messages: [{ role: 'user', content: 'hi' }] },
+      cred: 'zai-key',
+      model: 'glm-5.3-flash',
+    });
+    expect(JSON.parse(kept!.body).thinking).toEqual({ type: 'enabled' });
   });
 
   it('drops Codex passthrough when the agent asked for a non-stream response', () => {

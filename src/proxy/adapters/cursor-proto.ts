@@ -42,10 +42,20 @@ export function concat(...parts: Uint8Array<ArrayBufferLike>[]): Uint8Array {
   return out;
 }
 
-/** Encode one protobuf field. wire: 0 = varint/bool/enum, 2 = length-delimited. */
-export function encodeField(num: number, wire: 0 | 2, value: number | string | Uint8Array): Uint8Array {
+/** Encode one protobuf field. wire: 0 = varint/bool/enum, 1 = fixed64/double, 2 = length-delimited, 5 = fixed32. */
+export function encodeField(num: number, wire: 0 | 1 | 2 | 5, value: number | string | Uint8Array): Uint8Array {
   const tag = encodeVarint((num << 3) | wire);
   if (wire === 0) return concat(tag, encodeVarint(value as number));
+  if (wire === 1) {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setFloat64(0, value as number, true);
+    return concat(tag, b);
+  }
+  if (wire === 5) {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setFloat32(0, value as number, true);
+    return concat(tag, b);
+  }
   const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : (value as Uint8Array);
   return concat(tag, encodeVarint(bytes.length), bytes);
 }
@@ -205,11 +215,15 @@ export function splitFrames(buf: Uint8Array): { frames: ConnectFrame[]; errors: 
     let payload = buf.slice(o + 5, o + 5 + len);
     o += 5 + len;
     if (flag === 0x02) {
+      // Connect end trailer. A successful unary ends with `{}`; only `{error:...}` is a failure.
       try {
         const parsed = JSON.parse(new TextDecoder().decode(payload));
-        errors.push({ code: String(parsed?.error?.code || 'unknown'), message: String(parsed?.error?.message || '') });
+        if (parsed?.error) {
+          errors.push({ code: String(parsed.error.code || 'unknown'), message: String(parsed.error.message || '') });
+        }
       } catch {
-        errors.push({ code: 'unknown', message: new TextDecoder().decode(payload.slice(0, 300)) });
+        const raw = new TextDecoder().decode(payload.slice(0, 300)).trim();
+        if (raw) errors.push({ code: 'unknown', message: raw });
       }
       continue;
     }

@@ -239,7 +239,7 @@ export const claudeAgent: AgentAdapter = {
 };
 
 // Claude Code OAuth requires the first system block to be exactly this identity line.
-const CLAUDE_CODE_ID = "You are Claude Code, Anthropic's official CLI for Claude.";
+export const CLAUDE_CODE_ID = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 // COMMON parts -> Anthropic content blocks. thinking parts are dropped on this
 // cross-wire path: a replayed thinking block needs its provider signature, which
@@ -382,6 +382,7 @@ export const claudeBackend: BackendAdapter = {
         'anthropic-version': '2023-06-01',
         'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
         'anthropic-dangerous-direct-browser-access': 'true',
+        'User-Agent': 'claude-code/2.1.69',
       },
       body: JSON.stringify(body),
     };
