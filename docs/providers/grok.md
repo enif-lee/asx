@@ -38,7 +38,7 @@ Frontend + backend. 한 제공자에 **OIDC 구독**과 **API key** 두 업스�
 **Agent (`asx grok`)**
 
 - 감지: `POST /v1/chat/completions` (UA에 `codex` 없으면 grok)
-- Injection: `GROK_HOME/config.toml`에 모델별 `[model."<id>"]` (`base_url=<gw>/v1`, dummy key) + `permission_mode="always-approve"`
+- Injection: scratch `GROK_HOME` (inherited `GROK_HOME` is ignored so asx never overwrites the user profile). `sessions`/`hooks`/`skills` 등은 호스트 `~/.grok`에 심링크. `config.toml`은 복제 후 `[models].default`·`allowed_models`·`session_summary`/`web_search`/`image_description`/`prompt_suggestion`·`[model."<id>"]`·`permission_mode`·`fork_secondary_model`·`prompt_suggestions=false`만 덮어씀. 턴마다 도는 ghost suggestion이 thinking-only로 끝나면 Grok이 `Empty response`를 띄운다. dummy `api_key` + `allowed_models`로 grok 1.0 퍼스트파티 `grok-4.6`/`grok-4.5`의 cli-chat-proxy 세션 경로를 막음 — 제목/recap/fork가 그 경로로 빠지면 첫 턴 이후 세션이 끊긴다. `auth.json`은 공유하지 않음.
 - 패밀리 `chat-completions` — Pi·ZAI와 같음
 
 **Backend OIDC**

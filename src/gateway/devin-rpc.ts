@@ -5,9 +5,10 @@
 // (ponytail: replace with live-capture numbers when a dump is available).
 
 import type http from 'node:http';
-import { concat, decodeFields, encodeField, fieldString, frameMessage } from '../proxy/adapters/cursor-proto.js';
+import { concat, decodeFields, encodeField, fieldString, fieldVarint, frameMessage, splitFrames } from '../proxy/adapters/cursor-proto.js';
 import { parseDevinChatRequest, formatDevinChatEvent, devinAgent } from '../proxy/adapters/devin-agent.js';
 import type { CommonEvent, CommonRequest, StreamCtx } from '../proxy/types.js';
+import { slugPresentedModelId } from '../proxy/model-id.js';
 import { dlog } from '../utils/log.js';
 import { runCommonInference } from './dispatch.js';
 
@@ -44,8 +45,8 @@ export function frameConnectEnd(error?: { code: string; message: string }): Uint
   return concat(header, payload);
 }
 
-function tryUtf8(bytes: Uint8Array): string | undefined {
-  if (!bytes.length || bytes.length > 8_000) return undefined;
+function tryUtf8(bytes: Uint8Array, max = 8_000): string | undefined {
+  if (!bytes.length || bytes.length > max) return undefined;
   try {
     const s = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     if (!s || /[\x00-\x08]/.test(s)) return undefined;
@@ -55,38 +56,113 @@ function tryUtf8(bytes: Uint8Array): string | undefined {
   }
 }
 
+const META_MODEL_NOISE = /^(chisel|devin-cli|devin|en|darwin|linux|macos|win32|asx-proxy(?:-dummy)?)$/i;
+const ROLE_ENUM = ['user', 'user', 'assistant', 'system', 'tool'] as const;
+
+function unwrapConnectPayload(raw: Uint8Array): Uint8Array {
+  if (raw.length >= 5 && raw[0] <= 1) {
+    const framed = splitFrames(raw);
+    if (framed.frames[0]?.payload?.length) return framed.frames[0].payload;
+  }
+  return raw;
+}
+
+function modelCandidateScore(s: string): number {
+  if (!s || /[\x00-\x08]/.test(s) || s.length > 200) return -1;
+  if (META_MODEL_NOISE.test(s)) return -1;
+  if (/^\d+\.\d+/.test(s) && s.length < 24) return -1;
+  if (/\s/.test(s) || s.includes('--')) return 3;
+  if (/^[a-z0-9][\w.-]*\.[a-z0-9][\w.-]*-[a-z0-9][\w.-]+$/i.test(s)) return 3;
+  if (/^[a-z0-9][a-z0-9._:-]{1,80}$/i.test(s)) return 1;
+  return 0;
+}
+
+function parseDevinProtoTool(bytes: Uint8Array): { name: string; description?: string; parameters?: unknown } | undefined {
+  const name = fieldString(bytes, 1);
+  if (!name || !/^[A-Za-z][\w./:-]{0,80}$/.test(name)) return undefined;
+  const description = fieldString(bytes, 2);
+  const rawParams = fieldString(bytes, 3);
+  let parameters: unknown;
+  if (rawParams) {
+    try { parameters = JSON.parse(rawParams); } catch { return undefined; }
+  }
+  return { name, description, parameters };
+}
+
+function pushDevinProtoMessage(
+  messages: Array<{ role: string; content: string }>,
+  bytes: Uint8Array,
+): boolean {
+  const roleStr = fieldString(bytes, 1);
+  const contentStr = fieldString(bytes, 2);
+  if (roleStr && /^(system|user|assistant|tool)$/i.test(roleStr)) {
+    messages.push({ role: roleStr.toLowerCase(), content: contentStr || fieldString(bytes, 3) || '' });
+    return true;
+  }
+  const roleVar = fieldVarint(bytes, 2);
+  const text = fieldString(bytes, 3) || contentStr;
+  if (text && roleVar != null) {
+    messages.push({ role: ROLE_ENUM[roleVar] || 'user', content: text });
+    return true;
+  }
+  return false;
+}
+
 /** Lenient proto → JSON-shaped chat body (role/content + model strings). */
 export function protoChatToJson(buf: Uint8Array): any {
+  const payload = unwrapConnectPayload(buf);
   const messages: Array<{ role: string; content: string }> = [];
+  const tools: Array<{ name: string; description?: string; parameters?: unknown }> = [];
+  let system: string | undefined;
   let model: string | undefined;
+  let modelScore = 0;
   const considerModel = (s: string) => {
-    if (model || !s) return;
-    if (/[\x00-\x08]/.test(s) || s.length > 200) return;
-    if (/[a-z0-9].{0,80}(--| )/.test(s) || /^[a-z0-9][a-z0-9._:-]{1,80}$/i.test(s)) model = s;
+    const score = modelCandidateScore(s);
+    if (score < 1 || score < modelScore) return;
+    model = s;
+    modelScore = score;
   };
-  const walk = (msg: Uint8Array) => {
-    for (const f of decodeFields(msg)) {
-      if (f.wire !== 2) continue;
-      const bytes = f.value as Uint8Array;
+
+  for (const f of decodeFields(payload)) {
+    if (f.field === 1) continue; // request metadata
+    if (f.field === 21 && f.wire === 2) {
+      considerModel(tryUtf8(f.value as Uint8Array) || '');
+      continue;
+    }
+    if (f.wire !== 2) continue;
+    const bytes = f.value as Uint8Array;
+    // Live backend ChatMessageRequest: f10* tool {1 name, 2 description, 3 params-JSON}.
+    if (f.field === 10) {
+      const tool = parseDevinProtoTool(bytes);
+      if (tool) tools.push(tool);
+      continue;
+    }
+    if (pushDevinProtoMessage(messages, bytes)) continue;
+    // Live CLI: f2 is the system prompt string (not a message proto).
+    if (f.field === 2) {
+      const sys = tryUtf8(bytes, 200_000);
+      if (sys && sys.length > 1) system = [system, sys].filter(Boolean).join('\n');
+      continue;
+    }
+    if (f.field === 3 || f.field === 4) {
       const inner = decodeFields(bytes);
-      const role = fieldString(bytes, 1);
-      const content = fieldString(bytes, 2);
-      if (role && /^(system|user|assistant|tool)$/i.test(role)) {
-        messages.push({ role: role.toLowerCase(), content: content || fieldString(bytes, 3) || '' });
-        continue;
-      }
       if (inner.length) {
         for (const child of inner) {
           if (child.wire === 2) considerModel(tryUtf8(child.value as Uint8Array) || '');
         }
-        walk(bytes);
-        continue;
+      } else {
+        considerModel(tryUtf8(bytes) || '');
       }
-      considerModel(tryUtf8(bytes) || '');
     }
+  }
+
+  return {
+    messages,
+    modelOrAlias: model ? { model } : undefined,
+    model,
+    ...(system ? { system } : {}),
+    ...(tools.length ? { tools } : {}),
   };
-  walk(buf);
-  return { messages, modelOrAlias: model ? { model } : undefined, model };
 }
 
 export function parseDevinRequestBody(raw: Buffer, contentType: string): any {
@@ -94,7 +170,8 @@ export function parseDevinRequestBody(raw: Buffer, contentType: string): any {
   if (!isProtoContentType(contentType)) {
     try { return JSON.parse(raw.toString('utf8') || '{}'); } catch { return {}; }
   }
-  const fields = decodeFields(raw);
+  const payload = unwrapConnectPayload(raw);
+  const fields = decodeFields(payload);
   if (fields.length === 1 && fields[0].wire === 2) {
     const inner = fields[0].value as Uint8Array;
     const asJson = tryUtf8(inner);
@@ -102,7 +179,7 @@ export function parseDevinRequestBody(raw: Buffer, contentType: string): any {
       try { return JSON.parse(asJson); } catch {}
     }
   }
-  return protoChatToJson(raw);
+  return protoChatToJson(payload);
 }
 
 export function syntheticUserStatus(): Record<string, unknown> {
@@ -145,72 +222,92 @@ export function syntheticAssignModel(modelUid: string): Record<string, unknown> 
   };
 }
 
+// Live JSON GetUserStatus (2026-09-15) lists UserStatus keys as
+// pro, name, ignoreChatTelemetrySetting, teamId, teamStatus, email, …
+// CLI 3000.10.21 rejects a string at team_status (wants a varint enum).
+const USER_TEAM_STATUS_APPROVED = 1;
+
 export function encodeUserStatusProto(): Uint8Array {
   // GetUserStatusResponse { 1: user_status }
-  // UserStatus field order from CLI strings (email=5, plan_status=9, user_id=18).
-  const planInfo = concat(encStr(1, 'ASX Gateway'), encBool(11, true));
+  const planInfo = concat(encStr(2, 'ASX Gateway'), encBool(14, true));
   const planStatus = concat(
     encMsg(1, planInfo),
-    encVar(12, 100),
-    encVar(13, 100),
+    encVar(5, 100),
+    encVar(6, 100),
   );
   const user = concat(
     encBool(1, true),
+    encVar(4, USER_TEAM_STATUS_APPROVED),
     encStr(5, 'asx@local'),
-    encStr(6, 'ASX'),
     encMsg(9, planStatus),
     encStr(18, 'asx-local'),
-    encBool(19, true),
   );
   return concat(encMsg(1, user));
 }
 
 export function encodeTeamSettingsProto(modelIds: string[]): Uint8Array {
-  // GetCliTeamSettingsResponse: allowed_model_uids + default_model_uid (name-order guess).
+  // GetCliTeamSettingsResponse: 1 allow_mcp_servers, 5 allowed_model_uids,
+  // 19 default_model_uid. Do not emit acp_registry_config (message) as a bool.
+  const uids = modelIds.map((id) => slugPresentedModelId(id));
   const parts = [
     encBool(1, true),
-    ...modelIds.map((id) => encStr(5, id)),
-    encStr(14, modelIds[0] || 'asx-proxy'),
+    ...uids.map((id) => encStr(5, id)),
   ];
   return concat(...parts);
 }
 
 export function encodeModelConfigsProto(modelIds: string[]): Uint8Array {
-  // GetCliModelConfigsResponse { 1: client_model_configs[] }
-  // ClientModelConfig: 1 model_uid (guess from name-order: model_uid appears mid-message;
-  // also write model_or_alias.model as nested strings so a lenient CLI still sees ids).
-  const configs = modelIds.map((id, i) => {
-    const info = concat(encStr(3, id), encStr(5, id), encVar(7, 8192));
-    const features = concat(encBool(10, true));
-    return encMsg(1, concat(
-      encStr(1, id),
-      encStr(2, id),
-      encMsg(3, concat(encStr(1, id))),
-      encBool(8, i === 0),
-      encMsg(16, info),
-      encMsg(17, features),
-    ));
-  });
-  return concat(...configs);
+  // GetCliModelConfigsResponse { 1: client_model_configs[] }.
+  // CLI 3000.10.21 + live decode: label=1, model_or_alias=2 (message),
+  // credit_multiplier=3 (fixed32), model_uid=22 (string after fast_status=21).
+  // Label-only leaves ACP Available empty. Do not emit field 2/3/8/19 —
+  // wrong wire types empty the catalog.
+  return concat(...modelIds.map((id) => {
+    const slug = slugPresentedModelId(id);
+    return encMsg(1, concat(encStr(1, id), encStr(22, slug)));
+  }));
+}
+
+/** Devin CLI `read`/`edit`/`write` want `file_path`; some backends emit `path`. */
+export function adaptDevinCliToolArgs(name: string, args: string): string {
+  try {
+    const o = JSON.parse(args || '{}');
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return args || '{}';
+    const rec = o as Record<string, unknown>;
+    if ((name === 'read' || name === 'edit' || name === 'write' || name === 'notebook_read' || name === 'notebook_edit')
+      && typeof rec.path === 'string' && rec.file_path == null) {
+      rec.file_path = rec.path;
+      delete rec.path;
+      return JSON.stringify(rec);
+    }
+  } catch {}
+  return args || '{}';
 }
 
 export function encodeChatEventProto(obj: Record<string, unknown>): Uint8Array {
-  // GetChatMessageResponse name order: 1 message_id, 2 delta_text, 3 delta_tokens, 4 stop_reason.
+  // Live CLI 3000.10.21 capture (same proto the backend adapter decodes):
+  // f3 = answer text, f9 = thinking, f6 = ChatToolCall {1 id, 2 name, 3 args-JSON}.
+  // Field 2 is timestamp (message) — a string there is `invalid wire type 6`.
   const parts: Uint8Array[] = [];
-  if (typeof obj.deltaText === 'string' && obj.deltaText) parts.push(encStr(2, obj.deltaText));
-  if (typeof obj.deltaTokens === 'string' && obj.deltaTokens) parts.push(encStr(3, obj.deltaTokens));
-  if (typeof obj.deltaThinking === 'string' && obj.deltaThinking) parts.push(encStr(7, obj.deltaThinking));
-  if (typeof obj.stopReason === 'string') parts.push(encStr(4, obj.stopReason));
-  if (typeof obj.finishReason === 'string') parts.push(encStr(4, String(obj.finishReason)));
-  const calls = obj.deltaToolCalls as Array<{ id: string; argumentsJson: string; isCustomToolCall?: boolean }> | undefined;
-  if (calls?.length) {
-    for (const c of calls) {
-      parts.push(encMsg(27, concat(
-        encStr(1, c.id),
-        encStr(2, c.argumentsJson || '{}'),
-        encBool(3, c.isCustomToolCall !== false),
-      )));
-    }
+  const text = (typeof obj.deltaText === 'string' && obj.deltaText)
+    || (typeof obj.deltaTokens === 'string' && obj.deltaTokens)
+    || '';
+  if (text) parts.push(encStr(3, text));
+  if (typeof obj.deltaThinking === 'string' && obj.deltaThinking) parts.push(encStr(9, obj.deltaThinking));
+  const calls = Array.isArray(obj.deltaToolCalls) ? obj.deltaToolCalls : [];
+  for (const raw of calls) {
+    const c = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const id = typeof c.id === 'string' ? c.id : '';
+    const name = typeof c.name === 'string' ? c.name : '';
+    const rawArgs = typeof c.argumentsJson === 'string' ? c.argumentsJson
+      : typeof c.arguments === 'string' ? c.arguments
+        : '{}';
+    if (!id && !name) continue;
+    parts.push(encMsg(6, concat(
+      encStr(1, id || name),
+      encStr(2, name || id),
+      encStr(3, adaptDevinCliToolArgs(name || id, rawArgs || '{}')),
+    )));
   }
   return concat(...parts);
 }
@@ -252,6 +349,7 @@ export async function handleDevinRpc(args: {
   urlPath: string;
   reqId: string;
   isCancelled: () => boolean;
+  onError?: (httpStatus?: number) => void;
   resolveTarget: DevinRpcResolve;
   listVirtualIds: () => Promise<string[]>;
 }): Promise<void> {
@@ -323,15 +421,28 @@ export async function handleDevinRpc(args: {
         reqId: args.reqId,
         sourceLabel: 'devin',
         isCancelled: args.isCancelled,
+        onError: args.onError,
         onEvent: (ev: CommonEvent) => {
           if (args.isCancelled()) return;
           const obj = formatDevinChatEvent(ev, ctx);
           if (!obj) return;
-          if (proto) args.res.write(Buffer.from(frameMessage(encodeChatEventProto(obj))));
-          else args.res.write(Buffer.from(frameMessage(new TextEncoder().encode(JSON.stringify(obj)))));
+          const data = proto
+            ? Buffer.from(frameMessage(encodeChatEventProto(obj)))
+            : Buffer.from(frameMessage(new TextEncoder().encode(JSON.stringify(obj))));
+          // Backpressure: when the client socket is full, pause upstream reads
+          // until it drains rather than buffering the whole stream in memory.
+          // Resolve on close/error too — a dead client must not wedge the loop.
+          if (!args.res.write(data)) {
+            const res = args.res;
+            return new Promise<void>((resolve) => {
+              const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
+              res.once('drain', done); res.once('close', done); res.once('error', done);
+            });
+          }
         },
       });
     } catch (e: any) {
+      args.onError?.();
       dlog(`[gateway:${args.reqId}] devin chat error: ${e?.message || e}`);
     }
     if (!args.isCancelled()) {
@@ -349,7 +460,8 @@ export async function handleDevinRpc(args: {
     reqId: args.reqId,
     sourceLabel: 'devin',
     isCancelled: args.isCancelled,
-    onEvent: (ev) => acc.push(ev),
+    onError: args.onError,
+    onEvent: (ev) => { acc.push(ev); },
   });
   const text = acc.map((e) => {
     if (e.type === 'text') return e.text;
@@ -358,8 +470,12 @@ export async function handleDevinRpc(args: {
   }).filter(Boolean).join('');
   const failed = acc.some((e) => e.type === 'error');
   const finish = acc.find((e) => e.type === 'done');
-  writeUnary(args.res, false, devinAgent.formatResponse({
+  const json = devinAgent.formatResponse({
     text,
     finishReason: failed ? 'error' : (finish && finish.type === 'done' ? finish.finishReason : 'stop'),
-  }, common));
+  }, common);
+  writeUnary(args.res, proto, json, encodeChatEventProto({
+    deltaText: text,
+    deltaTokens: text,
+  }));
 }

@@ -119,6 +119,7 @@ describe('Central Gateway Server', () => {
       expect(row).toHaveProperty('provider');
       expect(row).toHaveProperty('na');
       expect(row).toHaveProperty('windows');
+      expect(row).toHaveProperty('totalTokens');
     }
   }, 20_000);
 });

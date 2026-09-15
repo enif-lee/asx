@@ -77,7 +77,6 @@ describe('claude long-lived token credentials', () => {
     expect(claudeCodeAdapter.loadCurrent).toBeUndefined();
     expect(claudeCodeAdapter.loadLongLivedToken).toBeUndefined();
     expect(claudeCodeAdapter.getCurrentCredential).toBeUndefined();
-    expect(claudeCodeAdapter.getCurrentEmail).toBeUndefined();
     expect(claudeCodeAdapter.clearCurrent).toBeUndefined();
   });
 

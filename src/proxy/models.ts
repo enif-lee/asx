@@ -18,16 +18,18 @@ import path from 'node:path';
 import { getAsxConfigDir, getGrokVersion } from '../utils/platform.js';
 import { devinApiKeyFromCred, devinServerUrlFromCred, fetchDevinModels as fetchDevinModelsPublic } from '../providers/devin.js';
 import { splitCursorVariant } from './adapters/cursor-proto.js';
+import { providerFetch } from './http-transport.js';
 import { dlog } from '../utils/log.js';
-import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting } from './model-id.js';
+import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants } from './model-id.js';
 
-export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting };
+export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants };
 
 export interface BackendChoice {
   id: string;        // shown to the agent / picker — unique base model, not an effort variant
   model: string;     // real upstream model id
   effort?: string;   // default effort when the request does not send one
   name?: string;     // optional human label from the provider catalog
+  efforts?: readonly string[]; // effort levels the model actually accepts (picker gating)
 }
 
 function isEffortAlias(c: BackendChoice): boolean {
@@ -45,13 +47,24 @@ export function uniquePickerChoices(list: BackendChoice[]): BackendChoice[] {
     if (seen.has(base)) continue;
     seen.add(base);
     if (isEffortAlias(c) || base !== raw) {
-      out.push({ id: base, model: base, ...(c.name ? { name: c.name } : {}) });
+      // Keep a more-specific upstream id (Devin `grok-4-6-high`). Effort-alias
+      // rows already store the base in `model` — do not promote `id` there.
+      const candidates = isEffortAlias(c) ? [c.model] : [c.model, raw, c.id];
+      const upstream = candidates.find((x) => x && x !== base && stripEffortRouting(x) === base)
+        || c.model || base;
+      out.push({
+        id: base,
+        model: upstream,
+        ...(c.name ? { name: c.name } : {}),
+        ...(c.efforts ? { efforts: c.efforts } : {}),
+      });
     } else {
       out.push({
         id: c.id,
         model: c.model,
         ...(c.effort ? { effort: c.effort } : {}),
         ...(c.name ? { name: c.name } : {}),
+        ...(c.efforts ? { efforts: c.efforts } : {}),
       });
     }
   }
@@ -147,11 +160,10 @@ function defaults(provider: string): BackendChoice[] {
   if (p === 'devin') {
     // Devin's account model catalog is fetched from its Connect-RPC endpoint.
     return [
-      { id: 'adaptive', model: 'adaptive' },
-      { id: 'swe-2-high', model: 'swe-2-high' },
-      { id: 'swe-1.7-lightning', model: 'swe-1.7-lightning' },
-      { id: 'claude-sonnet-5-medium', model: 'claude-sonnet-5-medium' },
-      { id: 'gpt-5-6-sol-medium', model: 'gpt-5-6-sol-medium' },
+      { id: 'swe-2-high', model: 'swe-2-high', efforts: devinEffortVariants('swe-2') },
+      { id: 'swe-1.7-lightning', model: 'swe-1.7-lightning', efforts: devinEffortVariants('swe-1-7-lightning') },
+      { id: 'claude-sonnet-5-medium', model: 'claude-sonnet-5-medium', efforts: devinEffortVariants('claude-sonnet-5') },
+      { id: 'gpt-5-6-sol-medium', model: 'gpt-5-6-sol-medium', efforts: devinEffortVariants('gpt-5-6-sol') },
     ];
   }
   if (p === 'cursor') {
@@ -292,28 +304,28 @@ export function resolveChoice(provider: string, id?: string): BackendChoice {
   if (id) {
     const stripped = id.startsWith('claude-asx-') ? id.slice('claude-asx-'.length) : id;
     // Bracket overrides (`base[effort=high]`, cursor syntax) match their base
-    // choice; the backend parses the parameters. Only `k=v` brackets strip —
-    // bare tags like zai's `glm-5.2[1m]` are literal model ids. Ids without
-    // brackets are unaffected.
-    const bracketBase = /\[.*=.*\]$/.test(stripped) ? stripped.replace(/\[.*\]$/, '') : stripped;
+    // choice and copy `effort`. Only `k=v` brackets peel — bare tags like
+    // zai's `glm-5.2[1m]` stay literal model ids.
+    const peeled = peelModelEffort(stripped);
+    const lookup = peeled.base;
     const exact = list.find((c) => c.id === stripped || c.model === stripped)
-      || (bracketBase !== stripped ? list.find((c) => c.id === bracketBase || c.model === bracketBase) : undefined);
-    if (exact) return { ...exact };
+      || (lookup !== stripped ? list.find((c) => c.id === lookup || c.model === lookup) : undefined);
+    if (exact) return { ...exact, ...(peeled.effort ? { effort: peeled.effort } : {}) };
 
-    const split = splitEffortSuffix(stripped);
+    const split = splitEffortSuffix(lookup);
     if (split.effort) {
       const base = list.find((c) => c.id === split.model || c.model === split.model);
       if (base) return { ...base, effort: split.effort };
       return { id: split.model, model: split.model, effort: split.effort };
     }
 
-    const tier = detectAgentTier(id) || detectAgentTier(stripped);
+    const tier = detectAgentTier(id) || detectAgentTier(stripped) || detectAgentTier(lookup);
     if (tier) {
       const picked = pickTierChoice(list, tier);
       dlog(`[asx-models] ${provider}: alias '${id}' → tier=${tier} → ${picked.id} (${picked.model}${picked.effort ? '/' + picked.effort : ''})`);
-      return picked;
+      return peeled.effort ? { ...picked, effort: peeled.effort } : picked;
     }
-    return { id: stripped, model: stripped };
+    return { id: lookup, model: lookup, ...(peeled.effort ? { effort: peeled.effort } : {}) };
   }
   return { ...list[0] };
 }
@@ -445,7 +457,7 @@ async function fetchGrokModels(opts: RefreshModelsOpts): Promise<BackendChoice[]
     dlog('[asx-models] grok: no credential, skip remote models');
     return undefined;
   }
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   const oidc = grokIsOidcToken(token);
   const url = oidc
     ? 'https://cli-chat-proxy.grok.com/v1/models'
@@ -485,11 +497,15 @@ async function fetchDevinModels(opts: RefreshModelsOpts): Promise<BackendChoice[
       opts.fetchImpl || fetch,
       opts.readTeamSettings ?? (opts.fetchImpl ? () => null : undefined),
     );
-    const choices = models.map((m) => (
-      m.label && m.label !== m.id
-        ? { id: m.id, model: m.id, name: m.label }
-        : { id: m.id, model: m.id }
-    ));
+    const choices = models.map((m) => {
+      const efforts = devinEffortVariants(m.id);
+      return {
+        id: m.id,
+        model: m.id,
+        ...(m.label && m.label !== m.id ? { name: m.label } : {}),
+        ...(efforts ? { efforts } : {}),
+      };
+    });
     return choices.length ? choices : undefined;
   } catch (e: any) {
     dlog(`[asx-models] devin: remote fetch failed: ${e?.message || e}`);
@@ -538,7 +554,7 @@ export function sortZaiChoices(choices: BackendChoice[]): BackendChoice[] {
 async function fetchZaiModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
   const key = opts.credential?.trim();
   if (!key) return undefined;
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   const res = await fetchImpl('https://api.z.ai/api/coding/paas/v4/models', withFetchTimeout({
     headers: { Authorization: `Bearer ${key}` },
   }));
@@ -603,7 +619,7 @@ async function fetchClaudeModels(opts: RefreshModelsOpts): Promise<BackendChoice
     dlog('[asx-models] claude: no credential, skip remote models');
     return undefined;
   }
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   const res = await fetchImpl('https://api.anthropic.com/v1/models', withFetchTimeout({
     headers: {
       Authorization: `Bearer ${token}`,
@@ -679,7 +695,7 @@ async function fetchCodexModels(opts: RefreshModelsOpts): Promise<BackendChoice[
     'User-Agent': 'codex-cli',
   };
   if (auth.account) headers['ChatGPT-Account-Id'] = auth.account;
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   const res = await fetchImpl('https://chatgpt.com/backend-api/codex/models', withFetchTimeout({ headers }));
   if (!res.ok) {
     dlog(`[asx-models] codex: /codex/models -> ${res.status}`);
@@ -713,7 +729,7 @@ async function fetchAgyModels(opts: RefreshModelsOpts): Promise<BackendChoice[] 
     url += `?key=${encodeURIComponent(cred)}`;
   }
 
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   const res = await fetchImpl(url, withFetchTimeout({ headers }));
   if (!res.ok) {
     dlog(`[asx-models] gemini: /models -> ${res.status}`);
@@ -798,7 +814,7 @@ async function fetchCursorModels(opts: RefreshModelsOpts): Promise<BackendChoice
     dlog('[asx-models] cursor: no credential, skip remote models');
     return undefined;
   }
-  const fetchImpl = opts.fetchImpl || fetch;
+  const fetchImpl = opts.fetchImpl || providerFetch;
   // Exact proto path first (same request the CLI sends).
   try {
     const { buildAvailableModelsRequest, parseAvailableModels } = await import('./adapters/cursor-proto.js');

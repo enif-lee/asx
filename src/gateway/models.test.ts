@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   parseModelRoute,
+  splitModelDecoration,
   buildVirtualModelsFrom,
   refreshAndBuildVirtualModels,
   humanModelName,
@@ -41,6 +42,18 @@ describe('Virtual Models Routing & Parsing', () => {
     const r = parseModelRoute('alice:gemini-2.5-pro');
     expect(r.accountName).toBe('alice');
     expect(r.realModel).toBe('gemini-2.5-pro');
+  });
+
+  it('splits trailing effort and cursor brackets off presented ids', () => {
+    expect(splitModelDecoration('p.devin Grok 4.6-high')).toEqual({
+      base: 'p.devin Grok 4.6', decoration: '-high',
+    });
+    expect(splitModelDecoration('p.cursor Composer 2.5[effort=low]')).toEqual({
+      base: 'p.cursor Composer 2.5', decoration: '[effort=low]',
+    });
+    expect(splitModelDecoration('p.devin SWE 1.6 Fast')).toEqual({
+      base: 'p.devin SWE 1.6 Fast', decoration: '',
+    });
   });
 
   it('unwraps claude-asx- before splitting account--model', () => {
@@ -107,6 +120,26 @@ describe('presented model labels', () => {
     expect(parseModelRoute('yano2413.zai--glm-5.3', undefined, models)).toEqual({
       accountName: 'yano2413.zai',
       realModel: 'glm-5.3',
+    });
+    expect(parseModelRoute('ed.codex GPT 5.6 Sol-high', undefined, models)).toEqual({
+      accountName: 'ed.codex',
+      realModel: 'gpt-5.6-sol-high',
+    });
+    expect(parseModelRoute('yano2413.cursor Muse 1.3[effort=low]', undefined, models)).toEqual({
+      accountName: 'yano2413.cursor',
+      realModel: 'muse-1.3[effort=low]',
+    });
+    expect(parseModelRoute('yano2413.zai-glm5.3', undefined, models)).toEqual({
+      accountName: 'yano2413.zai',
+      realModel: 'glm-5.3',
+    });
+    expect(parseModelRoute('ed.codex-gpt-5.6-sol', undefined, models)).toEqual({
+      accountName: 'ed.codex',
+      realModel: 'gpt-5.6-sol',
+    });
+    expect(parseModelRoute('gpt-5.6-sol', undefined, models)).toEqual({
+      accountName: 'ed.codex',
+      realModel: 'gpt-5.6-sol',
     });
   });
 

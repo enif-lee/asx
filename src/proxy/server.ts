@@ -6,6 +6,7 @@ import { normalizeToolArguments } from './adapters/util.js';
 import { backendChoices, refreshBackendChoices, resolveChoice } from './models.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
+import { upstreamDispatcher } from './http-transport.js';
 import { dlog } from '../utils/log.js';
 
 // Short-lived in-process proxy for one exec session.
@@ -178,15 +179,33 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       if (common.stream) {
         res.writeHead(200, agent.streamHeaders());
         let sawDone = false;
+        let terminated = false;
         const tools = toolAccumulator();
+        // Write to the client honoring socket backpressure so a slow downstream
+        // pauses upstream reads instead of buffering the whole stream.
+        // Also resolve on close/error — a dead client must not wedge the loop.
+        const writeChunk = (data: string | Buffer) => {
+          if (res.write(data)) return;
+          return new Promise<void>((resolve) => {
+            const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
+            res.once('drain', done); res.once('close', done); res.once('error', done);
+          });
+        };
         // Tool calls arrive as fragments and complete only at stream end, so hold them
         // until 'done', then emit each as a single complete tool_call the agent can frame.
-        const flush = () => { for (const t of tools.list()) res.write(agent.formatStreamChunk(t, ctx)); tools.clear(); };
+        const flush = async () => { for (const t of tools.list()) await writeChunk(agent.formatStreamChunk(t, ctx)); tools.clear(); };
         try {
-          await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+          await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
-            res.write(agent.formatStreamChunk(ev, ctx));
+            if (ev.type === 'done' || ev.type === 'error') {
+              // A terminal frame ends the agent stream exactly once — upstreams
+              // that emit error followed by done must not double the finish/[DONE].
+              if (terminated) return;
+              terminated = true;
+              await flush();
+              sawDone = true;
+            }
+            await writeChunk(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
           flush(); // stream may end without an explicit 'done'
           if (!sawDone) {
@@ -293,32 +312,76 @@ export function estimateAnthropicInputTokens(rawBody: string): number {
   }
 }
 
+/** Max silence between upstream bytes before a stream is declared dead. Distinct
+ * from the TTFB budget: a stream that stalls mid-body (or a binary RPC whose
+ * server never closes the socket) previously hung the agent turn forever. */
+export function resolveUpstreamIdleMs(): number {
+  const env = Number(process.env.ASX_PROXY_IDLE_TIMEOUT_MS);
+  return Number.isFinite(env) && env > 0 ? env : 300_000;
+}
+
+class UpstreamIdleError extends Error {}
+
+function readWithIdleTimeout(read: Promise<ReadableStreamReadResult<Uint8Array>>, idleMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new UpstreamIdleError(`upstream stream idle for ${Math.round(idleMs / 1000)}s`)),
+      idleMs,
+    );
+    (timer as any).unref?.();
+  });
+  return Promise.race([read, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
 // Read an upstream SSE body, frame it on blank-line boundaries, and emit each COMMON
 // event. Normalizes CRLF, flushes the decoder at end (no truncated multi-byte UTF-8),
 // and always releases the reader. The optional `isCancelled` callback lets the caller
-// stop reading early (e.g. when the downstream client disconnected).
+// stop reading early (e.g. when the downstream client disconnected). A `read` that
+// sees no bytes for the idle budget emits an error event and stops rather than
+// hanging forever. `emit` may return a promise (e.g. downstream socket drain) —
+// awaited so a slow client applies backpressure instead of unbounded buffering.
 export async function forEachUpstreamEvent(
   body: ReadableStream<Uint8Array> | null,
   backend: {
     parseStreamChunk(block: string): CommonEvent[];
     createBinaryParser?(): { push(chunk: Uint8Array): CommonEvent[]; flush(): CommonEvent[] };
   },
-  emit: (ev: CommonEvent) => void,
-  opts?: { isCancelled?: () => boolean },
+  emit: (ev: CommonEvent) => void | Promise<void>,
+  opts?: { isCancelled?: () => boolean; idleTimeoutMs?: number },
 ): Promise<void> {
   if (!body) return;
   const reader = body.getReader();
+  const idleMs = opts?.idleTimeoutMs ?? resolveUpstreamIdleMs();
+  const readNext = () => readWithIdleTimeout(reader.read(), idleMs);
+  const emitAll = async (evs: CommonEvent[]) => {
+    for (const ev of evs) await emit(ev);
+  };
+  const onIdleTimeout = async (e: unknown) => {
+    if (e instanceof UpstreamIdleError) {
+      try { await reader.cancel(); } catch {}
+      await emit({ type: 'error', message: `[asx] ${e.message}` });
+      return true;
+    }
+    return false;
+  };
   // Binary-wire backends (Cursor): feed raw chunks to a per-stream parser.
   const binary = backend.createBinaryParser?.();
   if (binary) {
     try {
       while (true) {
         if (opts?.isCancelled?.()) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-        for (const ev of binary.push(value)) emit(ev);
+        let chunk: ReadableStreamReadResult<Uint8Array>;
+        try {
+          chunk = await readNext();
+        } catch (e) {
+          if (await onIdleTimeout(e)) break;
+          throw e;
+        }
+        if (chunk.done) break;
+        await emitAll(binary.push(chunk.value));
       }
-      for (const ev of binary.flush()) emit(ev);
+      await emitAll(binary.flush());
     } finally {
       try { reader.releaseLock(); } catch {}
     }
@@ -326,26 +389,32 @@ export async function forEachUpstreamEvent(
   }
   const decoder = new TextDecoder();
   let buf = '';
-  const drain = () => {
+  const drain = async () => {
     let idx;
     while ((idx = buf.indexOf('\n\n')) >= 0) {
       const block = buf.slice(0, idx);
       buf = buf.slice(idx + 2);
-      for (const ev of backend.parseStreamChunk(block)) emit(ev);
+      await emitAll(backend.parseStreamChunk(block));
     }
   };
   try {
     while (true) {
       // Stop reading if the downstream consumer (agent) has gone away.
       if (opts?.isCancelled?.()) break;
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-      drain();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await readNext();
+      } catch (e) {
+        if (await onIdleTimeout(e)) break;
+        throw e;
+      }
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, '\n');
+      await drain();
     }
     buf += decoder.decode(); // flush any trailing multi-byte sequence
-    drain();
-    if (buf.trim()) for (const ev of backend.parseStreamChunk(buf)) emit(ev);
+    await drain();
+    if (buf.trim()) await emitAll(backend.parseStreamChunk(buf));
   } finally {
     try { reader.releaseLock(); } catch {}
   }
@@ -467,6 +536,7 @@ export async function fetchUpstreamWithRetry(
   let lastRes: Response | undefined;
   let lastText = '';
   let nextDelay: number | undefined;
+  let ttfbTimeouts = 0;
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
       // Exponential backoff with jitter; honor Retry-After when the upstream sent one.
@@ -476,17 +546,34 @@ export async function fetchUpstreamWithRetry(
       await sleep(backoff);
     }
     // TTFB-only: abort if headers never arrive; clear as soon as fetch resolves so a
-    // multi-minute SSE body is not cut off at the same wall clock.
-    const { signal, clear } = createTtfbAbort(ttfbMs);
+    // multi-minute SSE body is not cut off at the same wall clock. A retry after a
+    // TTFB timeout gets a doubled budget — the upstream may just need longer for a
+    // large request body or a cold model prefill.
+    const { signal, clear } = createTtfbAbort(ttfbTimeouts > 0 ? ttfbMs * 2 : ttfbMs);
     let res: Response;
     try {
       // Wires fetch cannot speak (Cursor agent RPC is HTTP/2-only) plug in here.
       res = backend?.executeRequest
         ? await backend.executeRequest({ url: up.url, headers: up.headers, body: up.body })
-        : await doFetch(up.url, { method: 'POST', headers: up.headers, body: up.body as any, signal });
+        : await doFetch(up.url, {
+            method: 'POST',
+            headers: up.headers,
+            body: up.body as any,
+            signal,
+            // Shared keep-alive/h2 dispatcher — reuses provider sockets across turns.
+            dispatcher: upstreamDispatcher(),
+          } as RequestInit);
     } catch (e: any) {
       clear();
       lastText = e?.message || 'network error';
+      if (e?.name === 'TimeoutError') {
+        // Our own TTFB budget fired — not a generic transient network error. One
+        // retry with a wider budget covers a dead socket; more retries just spam
+        // duplicate POSTs while the agent sits silent for many minutes.
+        ttfbTimeouts++;
+        if (attempt < retries && ttfbTimeouts <= 1) continue;
+        break;
+      }
       // Non-retryable network error — bail immediately instead of looping 4 times.
       if (!isRetryableFetchError(e)) break;
       continue; // transient network failure — retry

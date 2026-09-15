@@ -20,6 +20,7 @@ describe('buildUsageRows', () => {
     expect(rows[0].na).toBe(true);
     expect(rows[0].windows).toEqual([]);
     expect(rows[0].requestCount).toBe(12);
+    expect(rows[0].totalTokens).toBe(150);
   });
 
   it('projects one view per quota window with pace and reset labels', () => {

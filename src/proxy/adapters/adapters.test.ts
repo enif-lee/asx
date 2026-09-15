@@ -24,6 +24,24 @@ describe('grok agent (chat completions wire)', () => {
     expect(r.messages).toEqual([{ role: 'user', content: 'hi' }]);
     expect(r.stream).toBe(true);
   });
+  it('keeps prior user/assistant turns so a follow-up is not a new session', () => {
+    const r = grokAgent.parseRequest('/v1/chat/completions', {
+      model: 'p.grok Grok 4.6',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'Remember token KIWI-1' },
+        { role: 'assistant', content: 'ACK' },
+        { role: 'user', content: 'What was the token?' },
+      ],
+    });
+    expect(r.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(r.messages.map((m) => m.content)).toEqual(['Remember token KIWI-1', 'ACK', 'What was the token?']);
+    const { body } = grokBackend.buildRequest({ ...r, stream: true }, '{}');
+    const msgs = JSON.parse(body).messages;
+    expect(msgs.filter((m: any) => m.role !== 'system').map((m: any) => m.content)).toEqual([
+      'Remember token KIWI-1', 'ACK', 'What was the token?',
+    ]);
+  });
   it('array content is flattened to text', () => {
     const r = grokAgent.parseRequest('/x', { messages: [{ role: 'user', content: [{ text: 'a' }, { text: 'b' }] }] });
     expect(r.messages[0].content).toBe('ab');
@@ -49,6 +67,30 @@ describe('grok agent (chat completions wire)', () => {
   it('done-only (no text) still terminates with [DONE]', () => {
     const out = stream(grokAgent, [{ type: 'done' }]);
     expect(out).toContain('data: [DONE]');
+    expect(out).toContain(`"content":"${'\u200b'}"`);
+  });
+
+  it('thinking-only streams still emit visible content so Grok does not warn Empty response', () => {
+    const out = stream(grokAgent, [{ type: 'thinking_delta', text: 'hmm' }, { type: 'done' }]);
+    expect(out).toContain('"reasoning_content":"hmm"');
+    expect(out).toContain(`"content":"${'\u200b'}"`);
+    expect(out).toContain('data: [DONE]');
+  });
+
+  it('does not pad a stream that already had text', () => {
+    const out = stream(grokAgent, [{ type: 'text', text: 'hi' }, { type: 'done' }]);
+    expect(out).toContain('"content":"hi"');
+    expect(out).not.toContain('\u200b');
+  });
+
+  it('non-stream empty completions get a visible placeholder, tool calls stay content-null', () => {
+    const empty = grokAgent.formatResponse({ text: '', finishReason: 'stop' }, { model: 'm', messages: [], stream: false });
+    expect(empty.choices[0].message.content).toBe('\u200b');
+    const tools = grokAgent.formatResponse(
+      { text: '', toolCalls: [{ id: 'c1', name: 't', arguments: '{}' }], finishReason: 'tool_calls' },
+      { model: 'm', messages: [], stream: false },
+    );
+    expect(tools.choices[0].message.content).toBeNull();
   });
 });
 

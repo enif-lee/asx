@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
 import { responsesUsage } from '../usage-events.js';
-import { resolveChoice } from '../models.js';
+import { resolveChoice, normalizeDevinEffort } from '../models.js';
 import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
 
 export const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
@@ -353,7 +353,7 @@ export const codexAgent: AgentAdapter = {
   // required fields (slug/display_name/truncation_policy/...). Anything less makes codex fall back
   // to degraded metadata and leaves the `/model` picker empty.
   formatModels(choices) {
-    return { models: choices.map((c, i) => codexModelInfo(c.id, i, { effort: c.effort })) };
+    return { models: choices.map((c, i) => codexModelInfo(c.id, i, { effort: c.effort, efforts: c.efforts })) };
   },
 };
 
@@ -368,15 +368,33 @@ const REASONING_LEVELS = [
   { effort: 'ultra', description: 'Ultra reasoning (Sol/Terra)' },
 ];
 
-export function codexModelInfo(slug: string, priority = 0, opts: { effort?: string; provider?: string; hidden?: boolean } = {}) {
+// Codex picker level → the Devin wire variant it normalizes to. `ultra` rides
+// `max` upstream, so a model that accepts `max` offers Ultra too.
+function codexLevelsForEfforts(efforts?: readonly string[]) {
+  if (!efforts?.length) return REASONING_LEVELS;
+  const allowed = new Set(efforts.map((e) => normalizeDevinEffort(e) || e));
+  const seen = new Set<string>();
+  return REASONING_LEVELS.filter((l) => {
+    const norm = normalizeDevinEffort(l.effort) || l.effort;
+    if (!allowed.has(norm) || seen.has(norm)) return false;
+    seen.add(norm);
+    return true;
+  });
+}
+
+export function codexModelInfo(slug: string, priority = 0, opts: { effort?: string; efforts?: readonly string[]; provider?: string; hidden?: boolean; visibility?: 'list' | 'hide' } = {}) {
+  const levels = codexLevelsForEfforts(opts.efforts);
+  const defaultLevel = opts.effort && levels.some((l) => (normalizeDevinEffort(l.effort) || l.effort) === (normalizeDevinEffort(opts.effort) || opts.effort))
+    ? opts.effort
+    : levels[0]?.effort || 'medium';
   return {
     slug,
     display_name: slug,
     description: null,
-    default_reasoning_level: opts.effort || 'medium',
-    supported_reasoning_levels: REASONING_LEVELS,
+    default_reasoning_level: defaultLevel,
+    supported_reasoning_levels: levels,
     shell_type: 'shell_command',
-    visibility: 'list',
+    visibility: opts.visibility || 'list',
     supported_in_api: true,
     priority,
     availability_nux: null,

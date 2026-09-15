@@ -81,7 +81,7 @@ RequestedModel { 1 model_id, 3 parameters[] {1 id, 2 value}, 8 is_variant }
 `agent-local --authless` + `CURSOR_LOCAL_AGENT_BASE_URL=<gw>/v1`.  
 OpenAI-compatible 또는 Anthropic Messages. 게이트웨이 기존 경로 재사용. Cursor `AgentService`를 frontend로 구현하지 않음.
 
-Injection: 격리 `CURSOR_CONFIG_DIR`, `CURSOR_ENABLE_AUTHLESS=1`, dummy API key, `AGENT_LOCAL_MODELS`, `CURSOR_LOCAL_AGENT_HEADERS: X-ASX-Profile`. 사용자가 `--model`을 안 주면 launch가 가상 모델 id를 넣는다.
+Injection: scratch `CURSOR_CONFIG_DIR`. chats/projects/skills는 `~/.cursor` 심링크. `cli-config.json`은 복제 후 가상 model id 덮어씀. `CURSOR_ENABLE_AUTHLESS=1`, dummy API key, `AGENT_LOCAL_MODELS`. `--model`이 없으면 launch가 첫 가상 id를 넣는다.
 
 ## 파일
 

@@ -379,6 +379,36 @@ describe('pipeUpstreamResponse', () => {
 });
 
 describe('rewritePassthrough unit checks', () => {
+  it('peels effort decorations off grok/zai model ids', () => {
+    const grokSuffix = rewritePassthrough('grok', {
+      path: '/v1/chat/completions',
+      body: { model: 'p.grok Grok 4.5', stream: true, messages: [] },
+      cred: 'xai-key',
+      model: 'grok-4.5-low',
+    });
+    expect(JSON.parse(grokSuffix!.body)).toMatchObject({
+      model: 'grok-4.5', reasoning_effort: 'low',
+    });
+    const grokBracket = rewritePassthrough('grok', {
+      path: '/v1/chat/completions',
+      body: { model: 'p.grok Grok 4.5', stream: true, messages: [], reasoning_effort: 'high' },
+      cred: 'xai-key',
+      model: 'grok-4.5[effort=low]',
+    });
+    expect(JSON.parse(grokBracket!.body)).toMatchObject({
+      model: 'grok-4.5', reasoning_effort: 'high',
+    });
+    const zai = rewritePassthrough('zai', {
+      path: '/v1/chat/completions',
+      body: { model: 'p.zai GLM5.3', stream: true, messages: [] },
+      cred: 'zai-key',
+      model: 'glm-5.3-high',
+    });
+    expect(JSON.parse(zai!.body)).toMatchObject({
+      model: 'glm-5.3', reasoning_effort: 'high', thinking: { type: 'disabled' },
+    });
+  });
+
   it('returns undefined for binary backends and never throws', () => {
     expect(rewritePassthrough('cursor', { path: '/v1/messages', body: {}, cred: 'x', model: 'm' })).toBeUndefined();
     expect(rewritePassthrough('devin', { path: '/v1/messages', body: {}, cred: 'x', model: 'm' })).toBeUndefined();

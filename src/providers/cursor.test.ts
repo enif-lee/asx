@@ -61,7 +61,6 @@ describe('cursor credentials (vault-only)', () => {
     expect(cursorAdapter.loadCurrent).toBeUndefined();
     expect(cursorAdapter.loadLongLivedToken).toBeUndefined();
     expect(cursorAdapter.getCurrentCredential).toBeUndefined();
-    expect(cursorAdapter.getCurrentEmail).toBeUndefined();
     expect(cursorAdapter.clearCurrent).toBeUndefined();
   });
 });
@@ -258,7 +257,7 @@ describe('cursor refresh', () => {
       expect((init.headers as any).Authorization).toBe('Bearer ck-test');
       expect(state.vaultWritten).toHaveLength(1);
       expect(state.vaultWritten[0].user).toBe('personal.cursor');
-      expect(JSON.parse(state.vaultWritten[0].content)).toMatchObject({ accessToken: fresh, refreshToken: 'r-new', email: 'me@x.co', apiKey: 'ck-test' });
+      expect(JSON.parse(state.vaultWritten[0].content)).toMatchObject({ accessToken: fresh, refreshToken: 'r-new', apiKey: 'ck-test' });
     } finally {
       fetchSpy.mockRestore();
     }

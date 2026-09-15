@@ -10,6 +10,7 @@ import {
 } from '../proxy/server.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
+import { prewarmProviderOrigins } from '../proxy/http-transport.js';
 import type { CommonUsage, StreamCtx } from '../proxy/types.js';
 import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
@@ -19,7 +20,7 @@ import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
 import { defaultUsageQuotaCache } from './quota-cache.js';
-import { getAdapter } from '../providers/index.js';
+import { getAdapter, normalizeProvider } from '../providers/index.js';
 import { groupModelsByRealId } from './dashboard-models.js';
 import { tryServeDashboard } from './dashboard-static.js';
 import {
@@ -28,7 +29,7 @@ import {
   preferProvider,
   saveRoutePriority,
 } from './route-priority.js';
-import { handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
+import { devinRpcMethod, handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
 export { tryServeDashboard } from './dashboard-static.js';
 
 export interface GatewayCredential {
@@ -108,6 +109,38 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
   const stats = opts.stats ?? defaultStatsManager;
+  const activeProviders = new Map<http.ServerResponse, string>();
+  const activity = {
+    activeRequests: 0,
+    lastResult: null as { at: number; status: 'ok' | 'error' | 'cancelled'; httpStatus: number; provider: string | null } | null,
+  };
+  const trackInference = (res: http.ServerResponse) => {
+    activity.activeRequests++;
+    let finished = false;
+    let failureStatus = 0;
+    let provider: string | null = null;
+    const finish = (cancelled = false) => {
+      if (finished) return;
+      finished = true;
+      activity.activeRequests--;
+      activeProviders.delete(res);
+      const httpStatus = failureStatus || res.statusCode;
+      activity.lastResult = {
+        at: Date.now(), httpStatus, provider,
+        status: cancelled ? 'cancelled' : httpStatus >= 400 ? 'error' : 'ok',
+      };
+    };
+    res.once('close', () => { if (!res.writableFinished) finish(true); });
+    return {
+      finish,
+      fail: (status = 500) => { failureStatus = status >= 400 ? status : 500; },
+      setProvider: (value: string) => {
+        if (finished) return;
+        provider = normalizeProvider(value) ?? value.toLowerCase();
+        activeProviders.set(res, provider);
+      },
+    };
+  };
 
   const server = http.createServer(async (req, res) => {
     const reqId = randomUUID().slice(0, 8);
@@ -127,7 +160,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // 1. Healthcheck
     if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', service: 'asx-gateway', port }));
+      res.end(JSON.stringify({
+        status: 'ok', service: 'asx-gateway', port,
+        activity: { ...activity, providers: [...new Set(activeProviders.values())].sort() },
+      }));
       return;
     }
 
@@ -317,11 +353,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     if (req.method === 'POST' && isDevinRpcPath(urlPath)) {
+      let requestActivity: ReturnType<typeof trackInference> | undefined;
       let clientClosed = false;
       res.on('close', () => {
         if (!res.writableEnded) clientClosed = true;
       });
       try {
+        if (devinRpcMethod(urlPath) === 'GetChatMessage') requestActivity = trackInference(res);
         const raw = await readRawBody(req);
         await handleDevinRpc({
           req,
@@ -330,10 +368,16 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           urlPath,
           reqId,
           isCancelled: () => clientClosed,
-          resolveTarget: (model, header) => resolveTarget(opts, model, header),
+          onError: requestActivity?.fail,
+          resolveTarget: async (model, header) => {
+            const target = await resolveTarget(opts, model, header);
+            if (target.cred) requestActivity?.setProvider(target.cred.provider);
+            return target;
+          },
           listVirtualIds: async () => sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())).map((m) => m.id),
         });
       } catch (err: any) {
+        requestActivity?.fail();
         dlog(`[gateway:${reqId}] devin-rpc error: ${err?.message || err}`);
         if (!res.headersSent) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -341,6 +385,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         } else {
           try { res.end(); } catch {}
         }
+      } finally {
+        requestActivity?.finish(clientClosed);
       }
       return;
     }
@@ -392,6 +438,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    const requestActivity = trackInference(res);
     let clientClosed = false;
     res.on('close', () => {
       if (!res.writableEnded) clientClosed = true;
@@ -420,6 +467,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       const sourceProvider = detectSourceProvider(urlPath, req);
       const targetProvider = cred.provider.toLowerCase();
+      requestActivity.setProvider(targetProvider);
 
       // Same wire family on both ends → rewrite auth/model and pipe bytes through;
       // COMMON transcode runs only when the families differ.
@@ -431,6 +479,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error',
         extra?: { httpStatus?: number; stream?: boolean; error?: string },
       ) => {
+        if (status === 'error' || status === 'upstream_error') requestActivity.fail(extra?.httpStatus);
         stats.recordRequest({
           account: targetAccount, provider: targetProvider, model: route.realModel,
           source: sourceProvider, stream: extra?.stream, status,
@@ -454,6 +503,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
               family: targetFamily ?? undefined,
               onUsage: (u) => { usage = mergeUsage(usage, u); },
+              onError: () => requestActivity.fail(),
             });
             finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
               httpStatus: upstreamRes.status, stream: body?.stream !== false,
@@ -525,43 +575,69 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       if (common.stream) {
         res.writeHead(200, agent.streamHeaders());
         let sawDone = false;
+        let sawError = false;
+        let lastError = '';
+        let terminated = false;
         let usage = newUsageAcc();
         const tools = toolAccumulator();
-        const flush = () => { for (const t of tools.list()) res.write(agent.formatStreamChunk(t, ctx)); tools.clear(); };
+        // Honor downstream socket backpressure so a slow/stalled client pauses
+        // upstream reads instead of the gateway buffering the whole stream.
+        // Also resolve on close/error — a dead client must not wedge the loop.
+        const writeChunk = (data: string | Buffer) => {
+          if (res.write(data)) return;
+          return new Promise<void>((resolve) => {
+            const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
+            res.once('drain', done); res.once('close', done); res.once('error', done);
+          });
+        };
+        const flush = async () => { for (const t of tools.list()) await writeChunk(agent.formatStreamChunk(t, ctx)); tools.clear(); };
         try {
-          await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+          await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
+            if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
             if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done' || ev.type === 'error') { flush(); sawDone = true; }
-            res.write(agent.formatStreamChunk(ev, ctx));
+            if (ev.type === 'done' || ev.type === 'error') {
+              // One terminal frame ends the agent stream — upstreams that emit an
+              // error followed by done must not double the finish/[DONE] frames.
+              if (terminated) return;
+              terminated = true;
+              await flush();
+              sawDone = true;
+            }
+            await writeChunk(agent.formatStreamChunk(ev, ctx));
           }, { isCancelled: () => clientClosed });
-          flush();
+          await flush();
           if (!sawDone && !clientClosed) {
-            res.write(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
-            res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+            await writeChunk(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
+            await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
           }
         } catch (streamErr: any) {
+          requestActivity.fail();
+          sawError = true;
           if (!clientClosed) {
             try {
-              flush();
-              res.write(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
-              res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+              await flush();
+              await writeChunk(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
+              await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
             } catch {}
           }
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
           try { res.end(); } catch {}
-          finishRequest(usage, clientClosed ? 'client_cancelled' : sawDone ? 'ok' : 'error', {
-            httpStatus: upstreamRes.status, stream: true,
+          finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : sawDone ? 'ok' : 'error', {
+            httpStatus: upstreamRes.status, stream: true, error: lastError || undefined,
           });
         }
       } else {
         let text = '';
         let finishReason: string | undefined;
+        let sawError = false;
+        let lastError = '';
         let usage = newUsageAcc();
         const tools = toolAccumulator();
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
             if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
             if (ev.type === 'text') text += ev.text;
             else if (ev.type === 'error') text += ev.message;
@@ -569,11 +645,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             else if (ev.type === 'done') finishReason = ev.finishReason;
           }, { isCancelled: () => clientClosed });
         } catch (streamErr: any) {
+          requestActivity.fail();
+          sawError = true;
           if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
-          finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
-            httpStatus: upstreamRes.status, stream: false,
+          finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : 'ok', {
+            httpStatus: upstreamRes.status, stream: false, error: lastError || undefined,
           });
         }
         const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
@@ -581,6 +659,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
       }
     } catch (err: any) {
+      requestActivity.fail();
       dlog(`[gateway:${reqId}] internal error: ${err?.message || err}`);
       if (clientClosed) return;
       if (!res.headersSent) {
@@ -589,8 +668,27 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       } else {
         try { res.end(); } catch {}
       }
+    } finally {
+      requestActivity.finish(clientClosed);
     }
   });
+
+  // Keep harness sockets alive between turns — Node's 5s default closes them,
+  // so a harness reconnects on every new request. headersTimeout must stay
+  // above keepAliveTimeout.
+  server.keepAliveTimeout = 75_000;
+  server.headersTimeout = 80_000;
+
+  // Warm provider connections (TCP+TLS+h2) before the first request arrives.
+  try {
+    const providers = listAccounts().map((a) => a.provider);
+    prewarmProviderOrigins(providers);
+    // Cursor's agent RPC uses its own pooled http2 session, not the dispatcher.
+    if (providers.some((p) => p.toLowerCase() === 'cursor')) {
+      const { acquireH2Session, cursorAgentBaseUrl } = await import('../proxy/adapters/cursor-proto.js');
+      try { acquireH2Session(new URL(cursorAgentBaseUrl()).origin); } catch {}
+    }
+  } catch { /* prewarm is best-effort */ }
 
   return new Promise((resolve, reject) => {
     server.on('error', reject);
@@ -622,5 +720,3 @@ export async function isGatewayRunning(port = Number(process.env.ASX_GATEWAY_POR
     return false;
   }
 }
-
-

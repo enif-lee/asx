@@ -29,7 +29,7 @@ vi.mock('../docker/credentials.js', () => ({
   }),
 }));
 
-import { createKeyAdapter, formatGrokBilling, grokNumVal, mapZaiRemainingToUsed, parseGrokBilling, zaiQuotaFromMonitorPayload } from './key-adapter.js';
+import { createKeyAdapter, formatGrokBilling, grokNumVal, parseGrokBilling, zaiErrorResetAt, zaiQuotasFromMonitorPayload } from './key-adapter.js';
 
 function resetState() {
   state.account = null;
@@ -52,7 +52,6 @@ describe('grok adapter (vault-only)', () => {
     const grok = createKeyAdapter('grok');
     expect(grok.loadCurrent).toBeUndefined();
     expect(grok.getCurrentCredential).toBeUndefined();
-    expect(grok.getCurrentEmail).toBeUndefined();
     expect(grok.clearCurrent).toBeUndefined();
     const zai = createKeyAdapter('zai');
     expect(zai.loadCurrent).toBeUndefined();
@@ -60,7 +59,7 @@ describe('grok adapter (vault-only)', () => {
   });
 
   it('reads Grok usage from the vault container credential', async () => {
-    state.vaultRead = JSON.stringify({ issuer: { key: 'jwt-token', email: 'g@example.com' } });
+    state.vaultRead = JSON.stringify({ issuer: { key: 'jwt-token' } });
     // Bare non-JWT key: metadata path only, no host env needed.
     const usage = await createKeyAdapter('grok').getUsage?.('acct');
     expect(typeof usage).toBe('string');
@@ -117,40 +116,69 @@ describe('grok adapter (vault-only)', () => {
 
   it('reads ZAI usage from the monitor quota endpoint', async () => {
     state.vaultRead = 'zai-key';
-    const remainingPayload = {
-      data: { limits: [{ type: 'TOKENS_LIMIT', percentage: 25, nextResetTime: '2026-09-20T17:00:00Z' }] },
+    // Shape captured from the live endpoint (level:max account, 2026-09):
+    // epoch-ms nextResetTime, CREDIT_LIMIT/TOKENS_LIMIT/TIME_LIMIT rows.
+    const livePayload = {
+      code: 200,
+      success: true,
+      data: {
+        level: 'max',
+        limits: [
+          { type: 'TIME_LIMIT', unit: 5, number: 1, usage: 4000, currentValue: 10, remaining: 3990, percentage: 1, nextResetTime: 1790072506971 },
+          { type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage: 1, nextResetTime: 1789457530460 },
+          { type: 'CREDIT_LIMIT', unit: 6, number: 1, usage: 10000, currentValue: 4562, remaining: 5437, percentage: 45, nextResetTime: 1787607163997 },
+        ],
+      },
     };
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response(JSON.stringify(remainingPayload), { status: 200 }),
+      new Response(JSON.stringify(livePayload), { status: 200 }),
     );
 
     try {
-      const mapped = zaiQuotaFromMonitorPayload(remainingPayload);
-      expect(mapped).toEqual({ remainingPct: 25, usedPct: 75, resetsAt: '2026-09-20T17:00:00Z' });
-      expect(mapZaiRemainingToUsed({ percentage: 25 })?.usedPct).toBe(75);
-      expect(mapZaiRemainingToUsed({ percentage: 0 })?.usedPct).toBe(100);
-      expect(mapZaiRemainingToUsed({ percentage: 100 })?.usedPct).toBe(0);
+      const windows = zaiQuotasFromMonitorPayload(livePayload);
+      expect(windows).toEqual([
+        { label: '5h', usedPct: 1, remainingPct: 99, resetsAt: new Date(1789457530460).toISOString(), windowSecs: 5 * 3600 },
+        { label: '7d', usedPct: 45.62, remainingPct: 54.38, resetsAt: new Date(1787607163997).toISOString(), windowSecs: 7 * 86400 },
+        { label: 'web/mo', usedPct: 0.25, remainingPct: 99.75, resetsAt: new Date(1790072506971).toISOString(), windowSecs: 30 * 86400 },
+      ]);
+
+      // percentage is percent used — never inverted, never fraction-scaled.
+      expect(zaiQuotasFromMonitorPayload({ data: { limits: [{ type: 'TOKENS_LIMIT', unit: 3, percentage: 82, usage: 2000, currentValue: 1653, remaining: 346 }] } })[0].usedPct).toBeCloseTo(82.65);
+      expect(zaiQuotasFromMonitorPayload({ data: { limits: [{ type: 'TOKENS_LIMIT', unit: 3, percentage: 82 }] } })[0].usedPct).toBe(82);
+      expect(zaiQuotasFromMonitorPayload({ data: { limits: [{ type: 'TOKENS_LIMIT', unit: 3, percentage: 1 }] } })[0].usedPct).toBe(1);
+      expect(zaiQuotasFromMonitorPayload({ data: { limits: [] } })).toEqual([]);
 
       const usage = await createKeyAdapter('zai').getUsage?.('acct');
 
       expect(fetchSpy).toHaveBeenCalledWith('https://api.z.ai/api/monitor/usage/quota/limit', expect.any(Object));
       const init = fetchSpy.mock.calls[0][1] as RequestInit;
       expect((init.headers as any).Authorization).toBe('zai-key');
+      expect(usage).toContain('plan: max');
       expect(usage).toContain('5h:');
-      expect(usage).toContain('used 75.0%');
-      expect(usage).not.toContain('used 25.0%');
+      expect(usage).toContain('used 1.0%');
+      expect(usage).toContain('7d:');
+      expect(usage).toContain('used 45.6%');
+      expect(usage).toContain('web/mo:');
       expect(usage).toMatch(/ left$/);
 
       const quotas = await createKeyAdapter('zai').getQuotas?.('acct');
-      expect(quotas).toEqual([{
-        label: '5h',
-        used: 75,
-        limit: 100,
-        resetsAt: '2026-09-20T17:00:00Z',
-      }]);
+      expect(quotas).toEqual([
+        { label: '5h', used: 1, limit: 100, resetsAt: new Date(1789457530460).toISOString(), windowStart: new Date(1789457530460 - 5 * 3600 * 1000).toISOString() },
+        { label: '7d', used: 45.62, limit: 100, resetsAt: new Date(1787607163997).toISOString(), windowStart: new Date(1787607163997 - 7 * 86400 * 1000).toISOString() },
+        { label: 'web/mo', used: 0.25, limit: 100, resetsAt: new Date(1790072506971).toISOString(), windowStart: new Date(1790072506971 - 30 * 86400 * 1000).toISOString() },
+      ]);
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('extracts the reset timestamp from ZAI quota-exhausted errors', () => {
+    expect(zaiErrorResetAt('{"error":{"code":"1316","message":"5-hour usage limit reached, resets at 2026-09-16T05:32:10Z"}}'))
+      .toBe('2026-09-16T05:32:10.000Z');
+    expect(zaiErrorResetAt('{"error":{"code":"1317","message":"weekly limit reached, next_flush_time 1789457530460"}}'))
+      .toBe(new Date(1789457530460).toISOString());
+    expect(zaiErrorResetAt('{"error":{"code":"1305","message":"temporarily overloaded"}}')).toBeUndefined();
+    expect(zaiErrorResetAt('')).toBeUndefined();
   });
 
   it('reports no quota data when the vault is empty', async () => {
@@ -320,7 +348,7 @@ describe('grok billing', () => {
       const quotas = await createKeyAdapter('grok').getQuotas?.('acct');
       expect(quotas).toEqual([
         { label: '7d', used: 25, limit: 100, resetsAt: '2026-07-14T00:00:00Z', windowStart: '2026-07-07T00:00:00Z' },
-        { label: 'monthly', used: 10, limit: 100, resetsAt: expect.stringMatching(/^2026-10-04T/), windowStart: '2026-07-01T00:00:00Z' },
+        { label: 'monthly', used: 10, limit: 100, resetsAt: expect.stringMatching(new RegExp(`^${new Date(Date.now() + 20 * 86400_000).toISOString().slice(0, 10)}T`)), windowStart: '2026-07-01T00:00:00Z' },
       ]);
       // API keys have no window quota → []. ZAI maps remaining% → used via getQuotas.
       state.vaultRead = 'xai-test-key';

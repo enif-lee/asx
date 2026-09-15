@@ -45,12 +45,6 @@ function getProviderShortName(provider: string): string {
   return p.replace(/-code$/, '').split('-')[0];
 }
 
-function deriveAccountName(email: string | undefined, provider: string): string {
-  const local = email ? email.split('@')[0] : 'personal';
-  const short = getProviderShortName(provider);
-  return `${local}.${short}`;
-}
-
 // Refresh the stored credential if the adapter reports it expired. Best-effort; used
 // automatically before `ls -u`. Returns true if the credential is usable after.
 async function ensureFresh(provider: string, name: string, verbose = false): Promise<boolean> {
@@ -131,7 +125,7 @@ program
     }
 
     // Collect rows across providers; empty providers are skipped entirely.
-    type Row = { p: string; name: string; email: string; vaultUser?: string; vaultLabel?: string; active: boolean; usage: string };
+    type Row = { p: string; name: string; vaultUser?: string; vaultLabel?: string; active: boolean; usage: string };
     const rows: Row[] = [];
     const debugVault: Array<{ p: string; name: string; status: string }> = [];
 
@@ -169,7 +163,6 @@ program
         rows.push({
           p,
           name: a.name,
-          email: a.email || '',
           vaultUser: a.vaultUser,
           vaultLabel: a.label,
           active: a.name === active,
@@ -216,7 +209,6 @@ program
     const presented = presentList(rows.map((r) => ({
       provider: r.p,
       name: r.name,
-      email: r.email,
       vaultUser: r.vaultUser,
       vaultLabel: r.vaultLabel,
       active: r.active,
@@ -232,8 +224,6 @@ program
       const r = rows[i];
       const cells = [...presented.cells[i]];
       const col = (name: string) => presented.headers.indexOf(name);
-      const emailIdx = col('Email');
-      if (emailIdx >= 0 && !r.email) cells[emailIdx] = chalk.gray('—');
       if (opts.system && r.active) {
         const nameIdx = col('Account');
         const activeIdx = col('Active');
@@ -276,7 +266,7 @@ async function runVaultLoginFlow(
 
   await ensureVaultRunning();
 
-  const targetName = name || deriveAccountName(undefined, provider);
+  const targetName = name || `personal.${getProviderShortName(provider)}`;
   const vaultUser = opts.vaultUser && opts.vaultUser.length > 0
     ? vaultUsernameForAccount(opts.vaultUser)
     : vaultUsernameForAccount(targetName);

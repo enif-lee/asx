@@ -25,6 +25,8 @@ export interface UsageRow {
   hasToken?: boolean;
   label?: string;
   requestCount: number;
+  /** All-time input+output tokens from the request log (not a quota). */
+  totalTokens: number;
   windows: UsageWindowView[];
   na: boolean;
 }
@@ -65,6 +67,7 @@ export function buildUsageRows(
       hasToken: a.hasToken,
       label: a.label,
       requestCount: s?.requestCount ?? 0,
+      totalTokens: s?.totalTokens ?? 0,
       windows,
       na: windows.length === 0,
     };

@@ -45,17 +45,6 @@ export function isClaudeCodeLongLivedToken(raw: string): boolean {
   }
 }
 
-/** Resolve the account email for a pasted long-lived token (login-time only). */
-export async function claudeEmailForToken(token: string): Promise<string | undefined> {
-  try {
-    const { status, data } = await fetchAnthropicJson('/api/oauth/profile', token);
-    if (status < 200 || status >= 300 || !data) return undefined;
-    return data?.email_address || data?.email || data?.account?.email_address || data?.account?.email || data?.email;
-  } catch {
-    return undefined;
-  }
-}
-
 function parseClaudeOAuth(raw: string): any | null {
   try {
     const parsed = JSON.parse(raw);

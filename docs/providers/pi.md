@@ -14,7 +14,7 @@ Frontend only. Pi는 자체 LLM 구독이 아니라 **여러 제공자 키를 �
 | | |
 |---|---|
 | 소스 | **vault-only**: `PI_AUTH_JSON`으로 컨테이너에 주입한 멀티-프로바이더 맵 (host `~/.pi`는 읽지 않음) |
-| 형태 | 멀티 프로바이더 맵. email 필드가 있으면 user info |
+| 형태 | 멀티 프로바이더 맵 |
 | 로그인 | 없음 (vault shell TUI 또는 `PI_AUTH_JSON`) |
 | Usage | 미구현 |
 
@@ -30,7 +30,7 @@ Frontend only. Pi는 자체 LLM 구독이 아니라 **여러 제공자 키를 �
 
 **Agent (`asx pi`)**
 
-- Injection: `PI_CODING_AGENT_DIR`에 `models.json` (asx-proxy provider + 가상 모델), `settings.json` (`defaultProvider`/`defaultModel`, `defaultProjectTrust: "always"`), 빈 `auth.json`
+- Injection: scratch `PI_CODING_AGENT_DIR`. skills 등은 `~/.pi/agent` 심링크. `models.json`은 ASX 카탈로그로 덮어씀. `settings.json`은 복제 후 defaultProvider/defaultModel 덮어씀. `auth.json` 미공유.
 - 요청: `POST /v1/chat/completions` → grokAgent
 - 패밀리 `chat-completions` — 백엔드가 grok/zai면 passthrough
 

@@ -1,4 +1,3 @@
-import { addAccount } from '../storage/account-store.js';
 import { readVaultCredential } from '../docker/credentials.js';
 import { renderUsageBar, formatReset, elapsedFromEndAndWindow } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
@@ -66,17 +65,6 @@ export function codexWindowLabel(w: any, fallback: string): string {
 }
 import type { ProviderAdapter } from './base.js';
 
-function extractCodexEmail(authJson: string): string | undefined {
-  try {
-    const data = JSON.parse(authJson);
-    if (data.email) return data.email;
-    const claims = decodeJwtClaims(data?.tokens?.id_token);
-    return claims?.email || claims?.email_address;
-  } catch {
-    return undefined;
-  }
-}
-
 const P = 'codex';
 
 /**
@@ -115,12 +103,7 @@ function extractPlanFromIdToken(idToken: string) {
 async function attemptCodexNativeRefresh(accountName: string): Promise<boolean> {
   const { raw, vaultUser } = await readVaultAccountCredential(P, accountName);
   if (!raw || !vaultUser) return false;
-  const fresh = await attemptVaultCodexRefresh(vaultUser);
-  if (!fresh) return false;
-
-  const email = extractCodexEmail(fresh);
-  addAccount({ provider: P, name: accountName, label: accountName, email });
-  return true;
+  return (await attemptVaultCodexRefresh(vaultUser)) != null;
 }
 
 async function fetchCodexUsagePayload(

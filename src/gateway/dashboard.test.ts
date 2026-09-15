@@ -28,9 +28,14 @@ describe('React dashboard surface', () => {
     expect(app).toContain('Accounts');
     expect(api).toContain('/healthz');
     expect(api).toContain('/api/usage');
+    expect(api).toContain('/api/stats');
     expect(app).toContain('gw-status');
     expect(app).toContain('Online');
     expect(app).toContain('Offline');
+    expect(app).toContain('totalTokens');
+    expect(app).toContain('formatCompactCount');
+    expect(app).not.toContain('value="—"');
+    expect(read('lib/utils.ts')).toContain('formatCompactCount');
     expect(bar).toContain('usage-bar-track');
     expect(bar).toContain('usage-bar-fill');
     expect(bar).toContain('usage-bar-elapsed');
@@ -76,6 +81,13 @@ describe('React dashboard surface', () => {
     expect(app).toContain('@/components/ui/tabs');
     expect(read('components/AccountCard.tsx')).toContain('compact-row');
     expect(read('components/ModelCard.tsx')).toContain('compact-row');
+  });
+
+  it('formats compact KPI counts', async () => {
+    const { formatCompactCount } = await import('../../dashboard/src/lib/utils.ts');
+    expect(formatCompactCount(0)).toBe('0');
+    expect(formatCompactCount(47)).toBe('47');
+    expect(formatCompactCount(1200)).toBe('1.2K');
   });
 
   it('hydrates the last dashboard snapshot instead of an empty boot list', () => {

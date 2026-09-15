@@ -6,7 +6,7 @@ const jwt = (claims: any) => `${b64url({ alg: 'none' })}.${b64url(claims)}.sig`;
 
 describe('decodeJwtClaims', () => {
   it('decodes a payload', () => {
-    expect(decodeJwtClaims(jwt({ email: 'a@b.c', exp: 42 }))).toEqual({ email: 'a@b.c', exp: 42 });
+    expect(decodeJwtClaims(jwt({ sub: 'user-1', exp: 42 }))).toEqual({ sub: 'user-1', exp: 42 });
   });
   it('handles payloads whose base64url length is not a multiple of 4 (padding)', () => {
     // pick a claim set whose encoded length % 4 !== 0 to exercise padding tolerance

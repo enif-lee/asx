@@ -2,27 +2,12 @@ import readline from 'node:readline';
 import type { ProviderAdapter } from './base.js';
 import { writeVaultCredential } from '../docker/credentials.js';
 import { addAccount, setActive } from '../storage/account-store.js';
-import { decodeJwtClaims } from '../utils/jwt.js';
 import { readVaultAccountCredential } from './vault-credential.js';
 
 const GEMINI_MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 function parseJson(raw: string): any | undefined {
   try { return JSON.parse(raw); } catch { return undefined; }
-}
-
-function extractEmailFromCred(raw: string): string | undefined {
-  const data = parseJson(raw);
-  if (!data || typeof data !== 'object') return undefined;
-  if (data.id_token) {
-    const claims = decodeJwtClaims(data.id_token);
-    if (claims?.email) return claims.email;
-  }
-  if (data.token?.id_token) {
-    const claims = decodeJwtClaims(data.token.id_token);
-    if (claims?.email) return claims.email;
-  }
-  return undefined;
 }
 
 async function verifyApiKey(key: string): Promise<boolean> {
@@ -78,10 +63,9 @@ export const agyAdapter: ProviderAdapter = {
 
     const data = parseJson(raw);
     if (data && typeof data === 'object') {
-      const email = extractEmailFromCred(raw) || 'Google OAuth';
       const expiry = data.token?.expiry || data.expiry_date;
       const expStr = expiry ? new Date(expiry).toLocaleTimeString() : 'active';
-      return `${email} (Google OAuth, exp: ${expStr})`;
+      return `Google OAuth (exp: ${expStr})`;
     }
 
     // API Key

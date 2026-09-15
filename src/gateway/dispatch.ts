@@ -12,7 +12,8 @@ export async function runCommonInference(opts: {
   reqId: string;
   sourceLabel?: string;
   isCancelled: () => boolean;
-  onEvent: (ev: CommonEvent) => void;
+  onEvent: (ev: CommonEvent) => void | Promise<void>;
+  onError?: (httpStatus?: number) => void;
 }): Promise<void> {
   const targetProvider = opts.cred.provider.toLowerCase();
   const backend = pickBackend(targetProvider);
@@ -26,6 +27,7 @@ export async function runCommonInference(opts: {
   let usage = newUsageAcc();
   let failed = false;
   const finishRequest = (status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error', error?: string) => {
+    if (status === 'upstream_error' || status === 'error') opts.onError?.(upstreamRes.status);
     defaultStatsManager.recordRequest({
       account: opts.targetAccount, provider: targetProvider, model: opts.common.model,
       source: opts.sourceLabel || 'agent', stream: opts.common.stream, status,
@@ -45,28 +47,34 @@ export async function runCommonInference(opts: {
 
   const tools = toolAccumulator();
   let sawDone = false;
+  let terminated = false;
+  let lastError = '';
   try {
-    await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+    await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
       if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
       if (ev.type === 'tool_call_delta') {
         tools.push(ev);
         return;
       }
       if (ev.type === 'done' || ev.type === 'error') {
-        for (const t of tools.list()) opts.onEvent(t);
+        // Forward a terminal frame once — an upstream error followed by done must
+        // not produce two finish frames on the agent wire.
+        if (terminated) return;
+        terminated = true;
+        for (const t of tools.list()) await opts.onEvent(t);
         tools.clear();
         sawDone = true;
       }
-      if (ev.type === 'error') failed = true;
-      opts.onEvent(ev);
+      if (ev.type === 'error') { failed = true; lastError = ev.message || ''; }
+      await opts.onEvent(ev);
     }, { isCancelled: opts.isCancelled });
-    for (const t of tools.list()) opts.onEvent(t);
+    for (const t of tools.list()) await opts.onEvent(t);
     if (!sawDone && !opts.isCancelled()) {
-      opts.onEvent({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' });
-      opts.onEvent({ type: 'done' });
+      await opts.onEvent({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' });
+      await opts.onEvent({ type: 'done' });
     }
   } finally {
     try { await upstreamRes.body?.cancel(); } catch {}
-    finishRequest(opts.isCancelled() ? 'client_cancelled' : failed || !sawDone ? 'error' : 'ok');
+    finishRequest(opts.isCancelled() ? 'client_cancelled' : failed || !sawDone ? 'error' : 'ok', lastError || undefined);
   }
 }

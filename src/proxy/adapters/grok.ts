@@ -39,6 +39,7 @@ export const grokAgent: AgentAdapter = {
       choices: [{ index: 0, delta, finish_reason: finish }],
     });
     if (ev.type === 'text') {
+      ctx.acc = (ctx.acc || '') + ev.text;
       const delta: any = { content: ev.text };
       if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
       return chunk(delta, null);
@@ -63,14 +64,24 @@ export const grokAgent: AgentAdapter = {
     }
     if (ev.type === 'done') {
       const reason = ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop');
-      return chunk({}, reason) + 'data: [DONE]\n\n';
+      // Grok TUI: "The model returned no content. Empty response" when a
+      // completion has reasoning_content / finish but no `content` (title,
+      // recap, prompt-suggest, or thinking-only turns).
+      let prefix = '';
+      if (!ctx.acc && !ctx.items!.length) {
+        const delta: any = { content: '\u200b' };
+        if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
+        prefix = chunk(delta, null);
+        ctx.acc = '\u200b';
+      }
+      return prefix + chunk({}, reason) + 'data: [DONE]\n\n';
     }
     // Unknown events (image, raw deltas) — dropped, never treated as stream end.
     return '';
   },
 
   formatResponse(resp: CommonResponse, req: CommonRequest) {
-    const message: any = { role: 'assistant', content: resp.text || null };
+    const message: any = { role: 'assistant', content: resp.text || (resp.toolCalls?.length ? null : '\u200b') };
     if (resp.toolCalls?.length) {
       message.tool_calls = resp.toolCalls.map((tc) => ({ id: tc.id, type: 'function', function: { name: tc.name, arguments: tc.arguments || '{}' } }));
     }

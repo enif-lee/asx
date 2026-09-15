@@ -1,10 +1,10 @@
 import { listAccounts, getActive } from '../storage/account-store.js';
 import { readVaultCredential } from '../docker/credentials.js';
-import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId } from '../proxy/models.js';
+import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId, splitEffortSuffix, slugPresentedModelId } from '../proxy/models.js';
 import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
 import { isModelEnabled } from './model-catalog.js';
-import { loadRoutePriority, type RoutePriorityPolicy } from './route-priority.js';
+import { loadRoutePriority, prefForModel, backendRank, isBackendEnabled, type RoutePriorityPolicy } from './route-priority.js';
 
 const ACRONYMS = new Set(['gpt', 'glm', 'o1', 'o3', 'o4', 'swe', 'tpu', 'api']);
 
@@ -163,6 +163,21 @@ export interface ParsedModelRoute {
   realModel: string;
 }
 
+/** Cursor brackets or a trailing effort token on a presented / real id. */
+export function splitModelDecoration(id: string): { base: string; decoration: string } {
+  const br = (id || '').match(/^(.*)(\[[^\]]+\])$/);
+  if (br) return { base: br[1], decoration: br[2] };
+  const split = splitEffortSuffix(id || '');
+  if (split.effort) return { base: split.model, decoration: `-${split.effort}` };
+  return { base: id || '', decoration: '' };
+}
+
+function withDecoration(realModel: string, decoration: string): string {
+  if (!decoration) return realModel;
+  if (realModel.endsWith(decoration)) return realModel;
+  return `${realModel}${decoration}`;
+}
+
 export function parseModelRoute(
   requestedModel: string,
   headerProfile?: string,
@@ -177,9 +192,54 @@ export function parseModelRoute(
     requestedModel = requestedModel.slice('claude-asx-'.length);
   }
 
-  const presented = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel);
+  const deco = splitModelDecoration(requestedModel);
+  const presented = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel)
+    || (deco.decoration
+      ? catalog.find((m) => m.id === deco.base || m.displayName === deco.base)
+      : undefined);
   if (presented) {
-    return { accountName: presented.accountName, realModel: presented.realModel };
+    return { accountName: presented.accountName, realModel: withDecoration(presented.realModel, deco.decoration) };
+  }
+
+  // Devin CLI lowercases and turns spaces into hyphens before matching.
+  const requestedSlug = slugPresentedModelId(requestedModel);
+  const baseSlug = slugPresentedModelId(deco.base);
+  const slugged = catalog.find((m) => {
+    const s = slugPresentedModelId(m.id);
+    return s === requestedSlug || s === baseSlug || slugPresentedModelId(m.displayName) === requestedSlug;
+  });
+  if (slugged) {
+    return { accountName: slugged.accountName, realModel: withDecoration(slugged.realModel, deco.decoration) };
+  }
+
+  const byReal = catalog.filter((m) => (
+    m.realModel === requestedModel
+    || m.realModel === deco.base
+    || canonicalizeModelId(m.realModel) === canonicalizeModelId(requestedModel)
+    || canonicalizeModelId(m.realModel) === canonicalizeModelId(deco.base)
+  ));
+  let realHit: VirtualModelInfo | undefined;
+  if (headerProfile) {
+    realHit = byReal.find((m) => m.accountName === headerProfile);
+  } else {
+    realHit = byReal[0];
+    // A bare model id that several accounts offer routes by the user's route
+    // priority (native provider first, disabled backends last) instead of raw
+    // account order — the catalog order previously sent e.g. `glm-5.3` to the
+    // first listed account even when it was a devin alias.
+    const policy = loadRoutePriority();
+    if (policy.enabled && byReal.length > 1) {
+      const pref = prefForModel(policy, requestedModel);
+      if (pref.enabled) {
+        const ranked = [...byReal].sort(
+          (a, b) => backendRank(pref, a.provider) - backendRank(pref, b.provider),
+        );
+        realHit = ranked.find((m) => isBackendEnabled(pref, m.provider)) ?? ranked[0];
+      }
+    }
+  }
+  if (realHit) {
+    return { accountName: realHit.accountName, realModel: withDecoration(realHit.realModel, deco.decoration) };
   }
 
   // Legacy composite syntax: account--model
@@ -203,8 +263,16 @@ export function parseModelRoute(
   if (space > 0) {
     const accountName = requestedModel.slice(0, space);
     const pretty = requestedModel.slice(space + 1);
-    const fromPretty = catalog.find((m) => m.accountName === accountName && humanModelName(m.realModel) === pretty);
-    if (fromPretty) return { accountName: fromPretty.accountName, realModel: fromPretty.realModel };
+    const prettyDeco = splitModelDecoration(pretty);
+    const fromPretty = catalog.find((m) => m.accountName === accountName && (
+      humanModelName(m.realModel) === pretty || humanModelName(m.realModel) === prettyDeco.base
+    ));
+    if (fromPretty) {
+      return {
+        accountName: fromPretty.accountName,
+        realModel: withDecoration(fromPretty.realModel, prettyDeco.decoration),
+      };
+    }
     if (headerProfile === accountName || !headerProfile) {
       // Last resort: keep the profile, leave pretty text as model (resolveChoice will map).
       return { accountName, realModel: pretty };

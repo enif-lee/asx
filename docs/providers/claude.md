@@ -1,6 +1,6 @@
 # Claude (`claude`, alias `claude-code`)
 
-Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth 구독 추론, usage/profile API, vault npm 설치.
+Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth 구독 추론, usage API, vault npm 설치.
 
 ## 왜 이렇게 구현했나
 
@@ -21,7 +21,6 @@ Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth
 | 로그인 | `claude auth login` |
 | Refresh | `POST https://console.anthropic.com/v1/oauth/token` (refresh_token grant, Claude Code client_id). 회전된 credential은 vault에만 기록 |
 | Usage | `GET https://api.anthropic.com/api/oauth/usage` → `five_hour` / `seven_day` |
-| Profile | `GET https://api.anthropic.com/api/oauth/profile` + 로컬 `.claude.json` `oauthAccount` |
 
 구현: `src/providers/claude-code.ts`.
 
@@ -38,7 +37,7 @@ Frontend + backend. 가장 완전한 제공자: 공식 Messages 와이어, OAuth
 **Agent (호스트 `asx claude`)**
 
 - 감지: `POST /v1/messages` (`detectSourceProvider`, `wireFamilyForPath` → `messages`)
-- Injection: `ANTHROPIC_BASE_URL=<gw>`, dummy `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, 슬롯 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL*`
+- Injection: scratch `CLAUDE_CONFIG_DIR`. 세션/훅/플러그인/스킬은 `~/.claude` 심링크. `settings.json`은 복제. dummy `.credentials.json`. `ANTHROPIC_BASE_URL=<gw>` + 슬롯 리맵 + gateway discovery
 - `count_tokens`: same-family면 upstream `/v1/messages/count_tokens`로 전달
 
 **Backend**

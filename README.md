@@ -75,6 +75,8 @@ asx status
 
 ASX includes a native macOS menubar app (`desktop/asx-menubar`) and an embedded web dashboard at `http://127.0.0.1:8080/dashboard`. Both start and stop with `asx start` / `asx stop` — no extra commands. Right-click the menubar icon to quit.
 
+The compact X stays monochrome while ready. During inference, its arrows fly out, disappear, and glide back into place in the actual backend provider's color: Claude terracotta, Codex/OpenAI emerald, Grok sky blue, Cursor lavender, Devin blue, Z.AI gold, Pi pink, and Antigravity indigo. Concurrent providers take turns every 1.5 seconds; completion pulses in the finishing provider's color for two seconds. The latest failed request shows an orange warning for authentication/rate limits or a red error badge for eight seconds after completion; offline uses a dimmed icon with a minus badge. Hover for status and provider names. Animations respect macOS Reduce Motion.
+
 - **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
 - **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
 - **Virtual models (`GET /v1/models`)**: Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.

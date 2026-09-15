@@ -129,7 +129,6 @@ describe('devin credentials (vault-only)', () => {
   it('exposes no host snapshot APIs', () => {
     expect(devinAdapter.loadCurrent).toBeUndefined();
     expect(devinAdapter.getCurrentCredential).toBeUndefined();
-    expect(devinAdapter.getCurrentEmail).toBeUndefined();
     expect(devinAdapter.clearCurrent).toBeUndefined();
   });
 });
@@ -144,7 +143,6 @@ describe('devin usage', () => {
     const snap = parseDevinUserStatus(statusBody());
     expect(snap.planName).toBe('Pro');
     expect(snap.teamsTier).toBe('DEVIN_PRO');
-    expect(snap.email).toBe('enif.lee@gmail.com');
     expect(snap.daily).toEqual({ usedPct: 0, resetAtMs: 1789286400 * 1000 });
     expect(snap.weekly).toEqual({ usedPct: 4, resetAtMs: 1789286400 * 1000 });
     expect(snap.promptCredits).toBeNull(); // -1 means unlimited
@@ -341,7 +339,7 @@ describe('devin refresh', () => {
       { id: 'glm-5-2' },
       { id: 'fusion-claude-opus-5-high-sidekick-swe-2-medium' },
       { id: 'subagent-default' },
-    ]).map((m) => m.id)).toEqual(['grok-4-6', 'glm-5-2']);
+    ]).map((m) => m.id)).toEqual(['grok-4-6-high', 'glm-5-2']);
   });
 
   it('collapses effort-priority and effort-fast catalog ids onto the base', () => {
@@ -359,8 +357,8 @@ describe('devin refresh', () => {
       { id: 'swe-1-6-fast' },
       { id: 'swe-1-6' },
     ]).map((m) => m.id)).toEqual([
-      'gpt-5-6-sol',
-      'claude-opus-4-8',
+      'gpt-5-6-sol-medium-priority',
+      'claude-opus-4-8-high-fast',
       'glm-5-2-1m',
       'swe-1-6-fast',
       'swe-1-6',

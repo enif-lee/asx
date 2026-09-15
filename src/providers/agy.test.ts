@@ -75,7 +75,6 @@ describe('agyAdapter (vault-only)', () => {
   it('exposes no host snapshot APIs', () => {
     expect(agyAdapter.loadCurrent).toBeUndefined();
     expect(agyAdapter.getCurrentCredential).toBeUndefined();
-    expect(agyAdapter.getCurrentEmail).toBeUndefined();
     expect(agyAdapter.clearCurrent).toBeUndefined();
   });
 });

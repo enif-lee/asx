@@ -103,6 +103,51 @@ export function decodeFields(buf: Uint8Array): Array<{ field: number; wire: numb
   return out;
 }
 
+/** Like decodeFields but yields the raw tag+payload span of each field — needed to re-encode uint64/varint fields losslessly (decodeFields truncates >32-bit varints). */
+export function walkFieldsRaw(buf: Uint8Array): Array<{ field: number; wire: number; raw: Uint8Array; value: Uint8Array }> {
+  const out: Array<{ field: number; wire: number; raw: Uint8Array; value: Uint8Array }> = [];
+  let o = 0;
+  const readVarint = (): number => {
+    let shift = 0;
+    let result = 0;
+    for (;;) {
+      if (o >= buf.length) throw new Error('truncated varint');
+      const b = buf[o++];
+      result |= (b & 0x7f) << shift;
+      shift += 7;
+      if (!(b & 0x80)) break;
+    }
+    return result >>> 0;
+  };
+  while (o < buf.length) {
+    const start = o;
+    const tag = readVarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire === 0) {
+      readVarint();
+      out.push({ field, wire, raw: buf.slice(start, o), value: buf.slice(start, o) });
+    } else if (wire === 2) {
+      const len = readVarint();
+      const vstart = o;
+      o += len;
+      if (o > buf.length) break;
+      out.push({ field, wire, raw: buf.slice(start, o), value: buf.slice(vstart, o) });
+    } else if (wire === 5) {
+      o += 4;
+      if (o > buf.length) break;
+      out.push({ field, wire, raw: buf.slice(start, o), value: buf.slice(start, o) });
+    } else if (wire === 1) {
+      o += 8;
+      if (o > buf.length) break;
+      out.push({ field, wire, raw: buf.slice(start, o), value: buf.slice(start, o) });
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
 export function fieldBytes(msg: Uint8Array, num: number): Uint8Array[] {
   const out: Uint8Array[] = [];
   for (const f of decodeFields(msg)) {
@@ -201,10 +246,11 @@ export function decodeValueMap(msg: Uint8Array, num: number): Record<string, unk
 export interface ConnectFrame { compressed: boolean; payload: Uint8Array }
 export interface ConnectError { code: string; message: string }
 
-/** Split a byte stream into Connect frames (tolerates partial tails). Flag-0x02 error frames are parsed, not yielded. */
-export function splitFrames(buf: Uint8Array): { frames: ConnectFrame[]; errors: ConnectError[]; rest: Uint8Array } {
+/** Split a byte stream into Connect frames (tolerates partial tails). Flag-0x02 error frames are parsed, not yielded. `ended` marks that an end trailer was consumed — the RPC is complete even if the socket stays open. */
+export function splitFrames(buf: Uint8Array): { frames: ConnectFrame[]; errors: ConnectError[]; rest: Uint8Array; ended: boolean } {
   const frames: ConnectFrame[] = [];
   const errors: ConnectError[] = [];
+  let ended = false;
   let o = 0;
   while (o + 5 <= buf.length) {
     const flag = buf[o];
@@ -216,6 +262,7 @@ export function splitFrames(buf: Uint8Array): { frames: ConnectFrame[]; errors: 
     o += 5 + len;
     if (flag === 0x02) {
       // Connect end trailer. A successful unary ends with `{}`; only `{error:...}` is a failure.
+      ended = true;
       try {
         const parsed = JSON.parse(new TextDecoder().decode(payload));
         if (parsed?.error) {
@@ -232,7 +279,7 @@ export function splitFrames(buf: Uint8Array): { frames: ConnectFrame[]; errors: 
     }
     frames.push({ compressed, payload });
   }
-  return { frames, errors, rest: buf.slice(o) };
+  return { frames, errors, rest: buf.slice(o), ended };
 }
 
 export function frameMessage(payload: Uint8Array, compress = false): Uint8Array {
@@ -457,13 +504,33 @@ export interface CursorRunInput {
   tools?: CursorToolDef[];
   conversationId?: string;
   runId?: string;
+  /**
+   * Latest conversation_checkpoint_update bytes the server pushed (the real
+   * CLI's ConversationStateStructure — it echoes it back verbatim, minus the
+   * stripped usage tree). Empty/absent = fresh conversation, exactly like the
+   * CLI's first turn.
+   */
+  conversationState?: Uint8Array;
   /** Include full history in the action (default true). Fresh-convo style omits it. */
   includeHistory?: boolean;
 }
 
+/** UserMessage {1 text, 2 message_id, 3 selected_context(empty), 4 mode} — what the CLI sends. */
+function encodeUserMessage(text: string, hasTools: boolean): Uint8Array {
+  return concat(
+    encStr(1, text),
+    encStr(2, randomUUID()), // message_id
+    encMsg(3, new Uint8Array(0)), // selected_context (CLI sends it explicitly empty)
+    encVar(4, hasTools ? AGENT_MODE.AGENT : AGENT_MODE.ASK), // mode
+  );
+}
+
 /**
  * Build one gzipped AgentClientMessage frame for AgentService/Run.
- * Stateless per turn: full history rides the action; conversation_state is empty.
+ * Matches the real CLI: conversation_state echoes the last server checkpoint
+ * (empty structure on the first turn) and the action carries only the new
+ * user message — history lives in the state's turn blob ids, which the server
+ * fetches back over the run's KV channel.
  */
 export function buildAgentRunFrame(input: CursorRunInput): Uint8Array {
   const history: Uint8Array[] = [];
@@ -479,27 +546,23 @@ export function buildAgentRunFrame(input: CursorRunInput): Uint8Array {
     if (input.messages[i].role === 'user') { latestUser = input.messages[i].content; break; }
   }
   const hasTools = (input.tools?.length || 0) > 0;
-  const userMessage = concat(
-    encStr(1, latestUser),
-    encStr(2, randomUUID()), // message_id
-    encMsg(3, new Uint8Array(0)), // selected_context (CLI sends it explicitly empty)
-    encVar(4, hasTools ? AGENT_MODE.AGENT : AGENT_MODE.ASK), // mode
-  );
+  const userMessage = encodeUserMessage(latestUser, hasTools);
   const action = encMsg(2, encMsg(1, concat(
     encMsg(1, userMessage), // user_message_action{1: user_message}
     ...((input.includeHistory !== false && history.length) ? [encMsg(7, concat(...history))] : []),
   )));
   const modelId = input.modelId;
+  const convId = input.conversationId || randomUUID();
   const runRequest = concat(
-    encMsg(1, new Uint8Array(0)), // conversation_state (empty: stateless turn)
+    encMsg(1, input.conversationState || new Uint8Array(0)), // conversation_state
     action, // 2
-    // NOTE: no model_details(3)/harness(13)/agent_session_id(26): the CLI omits
-    // them on fresh runs; the server rejects unknown combinations (bisected).
+    // NOTE: no model_details(3)/harness(13)/agent_session_id(26): the CLI leaves
+    // them unset on local runs (agent_session_id only appears on cloud transfer).
     ...(hasTools ? [encMsg(4, encodeMcpTools(input.tools || []))] : [encMsg(4, new Uint8Array(0))]),
-    encStr(5, input.conversationId || randomUUID()),
+    encStr(5, convId),
     encMsg(9, encodeRequestedModel(modelId, input.modelParams || {}, input.isVariantString || false)),
     encVar(12, 0), // exclude_workspace_context (CLI sends explicit false)
-    encStr(16, input.conversationId || randomUUID()), // conversation_group_id
+    encStr(16, convId), // conversation_group_id defaults to the agent id
     encStr(25, input.runId || randomUUID()),
   );
   const clientMessage = encMsg(1, runRequest); // AgentClientMessage{1: run_request}
@@ -733,13 +796,14 @@ export function buildAvailableModelsRequest(): Uint8Array {
   return concat(encBool(5, true), encBool(7, true));
 }
 
-// --- managed bidi turn ----------------------------------------------------------
+// --- managed bidi run -----------------------------------------------------------
 // The Run stream is a conversation, not a plain response: after run_request the
 // server asks for request context (workspace snapshot) via exec_server_message
 // and waits. Tool calls for client-side (MCP) tools also arrive as exec
-// messages. This loop answers the context handshake, converts MCP exec calls
-// into stream updates, and returns a plain update stream the response parser
-// consumes. Native exec calls the proxy cannot run end the turn with a note.
+// messages — the real CLI answers them on the same stream and the run
+// continues. CursorRun answers the context handshake, persists KV blobs and
+// checkpoints per conversation, converts MCP exec calls into stream updates,
+// and re-exposes the update stream to each downstream response via attach().
 
 export interface BidiTurnOpts {
   stallTimeoutMs?: number;
@@ -757,6 +821,12 @@ function bidiStallMs(): number {
 function bidiMaxMs(): number {
   const v = Number.parseInt(process.env.ASX_CURSOR_MAX_TURN_MS || '', 10);
   return Number.isFinite(v) && v > 0 ? v : 600_000;
+}
+
+/** How long an open run waits for MCP tool results before being abandoned. */
+function toolWaitMs(): number {
+  const v = Number.parseInt(process.env.ASX_CURSOR_TOOL_WAIT_MS || '', 10);
+  return Number.isFinite(v) && v > 0 ? v : 1_800_000;
 }
 
 /** Build the exec reply accepting request context with an empty snapshot. */
@@ -782,7 +852,14 @@ export function buildStreamCloseControl(): Uint8Array {
   return frameMessage(encMsg(5, encMsg(1, new Uint8Array(0))), false);
 }
 
-export interface CapturedMcpCall { callId: string; toolCallBytes: Uint8Array }
+export interface CapturedMcpCall {
+  callId: string;
+  toolCallBytes: Uint8Array;
+  /** ExecServerMessage.id (field 1, uint32) — echoed back on the mcp_result reply. */
+  msgId?: number;
+  /** ExecServerMessage.exec_id (field 15) — echoed back on the mcp_result reply. */
+  execId?: string;
+}
 
 /**
  * Extract an MCP tool call from an exec_server_message (field 11 mcp_args),
@@ -793,7 +870,97 @@ export function captureExecMcpCall(execMsg: Uint8Array): CapturedMcpCall | null 
   if (!mcpArgs) return null;
   const callId = fieldString(mcpArgs, 3) || fieldString(execMsg, 15) || randomUUID();
   const toolCall = encMsg(15, encMsg(1, mcpArgs)); // ToolCall{15: mcp_tool_call{1: args}}
-  return { callId, toolCallBytes: toolCall };
+  const msgId = fieldVarint(execMsg, 1);
+  const execId = fieldString(execMsg, 15);
+  return { callId, toolCallBytes: toolCall, msgId, execId };
+}
+
+/**
+ * ExecClientMessage answering an mcp_args call — the real client executes the
+ * tool locally and replies on the SAME stream; the run does not end.
+ *   ExecClientMessage {1 id, 15 exec_id, 11 mcp_result}
+ *   McpResult {1 success: McpSuccess{1 content[]{1 text{1 text}}, 2 is_error}
+ *            | 2 error: McpError{1 error}}
+ */
+export function buildMcpResultFrame(call: CapturedMcpCall, text: string, isError: boolean): Uint8Array {
+  const contentItem = encMsg(1, encStr(1, text)); // McpToolResultContentItem{1: McpTextContent{1: text}}
+  const success = concat(
+    encMsg(1, contentItem),
+    ...(isError ? [encBool(2, true)] : []),
+  );
+  const mcpResult = encMsg(1, success); // McpResult{1: success}
+  const execReply = concat(
+    ...(call.msgId !== undefined ? [encVar(1, call.msgId)] : []),
+    ...(call.execId ? [encStr(15, call.execId)] : []),
+    encMsg(11, mcpResult),
+  );
+  return frameMessage(encMsg(2, execReply), false); // AgentClientMessage{2: exec_client_message}
+}
+
+/**
+ * ExecClientMessage{1 id, 15 exec_id, 28 subagent_result{2 error{2: message}}}.
+ * The model's Task call arrives as `subagent_args` (field 28) — an exec op the
+ * real client runs locally by hosting a nested conversation. The proxy cannot
+ * host one, so reply with an explicit SubagentError: the run stays alive and
+ * the model degrades to an inline answer instead of the turn dying silently.
+ */
+export function buildSubagentErrorFrame(execMsg: Uint8Array, message: string): Uint8Array {
+  const msgId = fieldVarint(execMsg, 1);
+  const execId = fieldString(execMsg, 15);
+  const subagentResult = encMsg(2, encStr(2, message)); // SubagentResult{2: SubagentError{2: error}}
+  const execReply = concat(
+    ...(msgId !== undefined ? [encVar(1, msgId)] : []),
+    ...(execId ? [encStr(15, execId)] : []),
+    encMsg(28, subagentResult),
+  );
+  return frameMessage(encMsg(2, execReply), false);
+}
+
+/** AgentClientMessage{4: conversation_action{1: user_message_action{1: user_message}}} — the CLI's mid-run user-message channel. */
+export function buildConversationActionFrame(text: string, hasTools: boolean): Uint8Array {
+  const action = encMsg(1, encMsg(1, encodeUserMessage(text, hasTools))); // ConversationAction{1: user_message_action{1: user_message}}
+  return frameMessage(encMsg(4, action), false);
+}
+
+/** AgentClientMessage{7: client_heartbeat{}} — the CLI sends one every 5s while a run is open. */
+export function buildHeartbeatFrame(): Uint8Array {
+  return frameMessage(encMsg(7, new Uint8Array(0)), false);
+}
+
+/**
+ * Replicate the CLI's send-time ConversationStateStructure scrub: drop
+ * token_details.prompt_context_usage_tree (5→4) and recurse into
+ * subagent_states map values' conversation_state (16→2→1). Raw field
+ * pass-through keeps uint64 varints intact.
+ */
+export function stripConversationStateForSend(state: Uint8Array): Uint8Array {
+  if (!state.length) return state;
+  let fields: ReturnType<typeof walkFieldsRaw>;
+  try {
+    fields = walkFieldsRaw(state);
+  } catch {
+    return state;
+  }
+  const out: Uint8Array[] = [];
+  for (const f of fields) {
+    if (f.field === 5 && f.wire === 2) {
+      // token_details minus prompt_context_usage_tree (inner field 4)
+      const inner = concat(...walkFieldsRaw(f.value).filter((x) => !(x.field === 4 && x.wire === 2)).map((x) => x.raw));
+      out.push(encMsg(5, inner));
+    } else if (f.field === 16 && f.wire === 2) {
+      // subagent_states map entry {1: key, 2: SubagentPersistedState{1: conversation_state}}
+      const entry = walkFieldsRaw(f.value).map((e) => {
+        if (e.field !== 2 || e.wire !== 2) return e.raw;
+        const sub = walkFieldsRaw(e.value).map((x) =>
+          x.field === 1 && x.wire === 2 ? encMsg(1, stripConversationStateForSend(x.value)) : x.raw);
+        return encMsg(2, concat(...sub));
+      });
+      out.push(encMsg(16, concat(...entry)));
+    } else {
+      out.push(f.raw);
+    }
+  }
+  return concat(...out);
 }
 
 /** Build KV replies for one kv_server_message. Stateless per turn: an in-memory
@@ -855,117 +1022,251 @@ function synthTextFrame(text: string): Uint8Array {
 }
 
 /**
- * Run one managed bidi turn: send the run frame, answer the request-context
- * handshake, translate exec MCP calls into stream updates, and return a
- * fetch-compatible Response over the resulting update stream.
+ * A live AgentService/Run bidi stream, modelled on the real CLI:
+ * the stream outlives a single downstream response — MCP tool calls pause the
+ * response (the run stays open), the agent's tool results come back as
+ * exec_client_message replies written onto the same stream, and the run then
+ * continues streaming into the next response. conversation_checkpoint_update
+ * frames update the conversation state verbatim, and the KV blob store is
+ * shared across all runs of a conversation so get_blob for turn blobs hits.
+ *
+ * Downstream contract: `attach()` returns a Response whose body ends when the
+ * turn ends OR when the run starts waiting on tool results (pending calls).
  */
-export async function runAgentTurn(req: {
-  url: string;
-  headers: Record<string, string>;
-  body: Uint8Array;
-}, opts: BidiTurnOpts = {}): Promise<Response> {
-  const u = new URL(req.url);
-  const session = http2.connect(u.origin);
-  const log = opts.onLog || (() => {});
-  const h2headers: Record<string, string> = { ':method': 'POST', ':path': u.pathname + u.search };
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (H2_HOP_HEADERS.has(k.toLowerCase())) continue;
-    h2headers[k.toLowerCase()] = v;
-  }
-  const stream = session.request(h2headers, { endStream: false });
-  const ttfbMs = cursorTtfbMs();
-  const resHeaders = await new Promise<Record<string, string | string[]>>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const err = new Error('cursor upstream timed out waiting for response headers');
-      try { stream.destroy(err); } catch { /* noop */ }
-      try { session.destroy(err); } catch { /* noop */ }
-      reject(err);
-    }, ttfbMs);
-    stream.on('response', (headers) => {
-      clearTimeout(timer);
-      resolve(headers as Record<string, string | string[]>);
-    });
+export class CursorRun {
+  private stream: http2.ClientHttp2Stream;
+  private reader: ReadableStreamDefaultController<Uint8Array> | null = null;
+  private queue: Uint8Array[] = [];
+  /** MCP calls emitted downstream and still awaiting their result. */
+  readonly pendingCalls = new Map<string, CapturedMcpCall>();
+  /** Every call id already shown downstream — filters transcript echoes. */
+  private emittedCalls = new Set<string>();
+  /** True once the h2 stream has ended (turn_ended / error / abort). */
+  closed = false;
+  private buf: Uint8Array = new Uint8Array(0);
+  private lastActivity = Date.now();
+  private readonly startedAt = Date.now();
+  private watchdog: ReturnType<typeof setInterval> | undefined;
+  private readonly status: number;
+  private readonly resHeaders: Headers;
+  private readonly opts: BidiTurnOpts;
+  private readonly blobs: Map<string, Uint8Array>;
+  private readonly onCheckpoint?: (state: Uint8Array) => void;
+  private readonly log: (msg: string) => void;
+  private readonly stallMs: number;
+  private readonly maxMs: number;
+  private readonly waitMs: number;
+
+  private constructor(
+    stream: http2.ClientHttp2Stream,
+    resHeaders: Record<string, string | string[]>,
+    deps: { blobs: Map<string, Uint8Array>; onCheckpoint?: (state: Uint8Array) => void },
+    opts: BidiTurnOpts,
+  ) {
+    this.stream = stream;
+    this.blobs = deps.blobs;
+    this.onCheckpoint = deps.onCheckpoint;
+    this.opts = opts;
+    this.log = opts.onLog || (() => {});
+    this.stallMs = opts.stallTimeoutMs ?? bidiStallMs();
+    this.maxMs = opts.maxTurnMs ?? bidiMaxMs();
+    this.waitMs = toolWaitMs();
+    const statusRaw = (resHeaders as any)[':status'];
+    this.status = typeof statusRaw === 'number' ? statusRaw : Number.parseInt(String(statusRaw), 10) || 200;
+    this.resHeaders = new Headers();
+    for (const [k, v] of Object.entries(resHeaders)) {
+      if (k.startsWith(':')) continue;
+      if (Array.isArray(v)) for (const one of v) this.resHeaders.append(k, String(one));
+      else if (v !== undefined) this.resHeaders.set(k, String(v));
+    }
+    stream.on('data', (chunk: Buffer) => this.onData(chunk));
+    stream.on('end', () => this.close());
     stream.on('error', (e) => {
-      clearTimeout(timer);
-      try { session.destroy(e as Error); } catch { /* noop */ }
-      reject(e);
+      if (!this.closed) this.emit(synthErrorFrame('transport', e?.message || 'h2 stream error'));
+      this.close();
     });
-  });
-  const statusRaw = (resHeaders as any)[':status'];
-  const status = typeof statusRaw === 'number' ? statusRaw : Number.parseInt(String(statusRaw), 10) || 200;
-  const outHeaders = new Headers();
-  for (const [k, v] of Object.entries(resHeaders)) {
-    if (k.startsWith(':')) continue;
-    if (Array.isArray(v)) {
-      for (const one of v) outHeaders.append(k, String(one));
-    } else if (v !== undefined) {
-      outHeaders.set(k, String(v));
+    // The CLI heartbeats every 5s for the life of the run; the same tick drives
+    // stall/max/watchdog checks.
+    this.watchdog = setInterval(() => this.tick(), 5_000);
+    this.watchdog.unref?.();
+  }
+
+  /** Open the h2 stream, write the run frame, wait for response headers. */
+  static async start(
+    req: { url: string; headers: Record<string, string>; body: Uint8Array },
+    deps: { blobs: Map<string, Uint8Array>; onCheckpoint?: (state: Uint8Array) => void },
+    opts: BidiTurnOpts = {},
+  ): Promise<{ run: CursorRun; res: Response }> {
+    const u = new URL(req.url);
+    const session = acquireH2Session(u.origin);
+    const h2headers: Record<string, string> = { ':method': 'POST', ':path': u.pathname + u.search };
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (H2_HOP_HEADERS.has(k.toLowerCase())) continue;
+      h2headers[k.toLowerCase()] = v;
+    }
+    const stream = session.request(h2headers, { endStream: false });
+    const ttfbMs = cursorTtfbMs();
+    const resHeaders = await new Promise<Record<string, string | string[]>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const err = new Error('cursor upstream timed out waiting for response headers');
+        try { stream.destroy(err); } catch { /* noop */ }
+        reject(err);
+      }, ttfbMs);
+      stream.on('response', (headers) => {
+        clearTimeout(timer);
+        resolve(headers as Record<string, string | string[]>);
+      });
+      stream.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+    const run = new CursorRun(stream, resHeaders, deps, opts);
+    stream.write(req.body);
+    return { run, res: run.attach() };
+  }
+
+  /** Heartbeat + timeout checks (one 5s tick for the whole run, like the CLI). */
+  private tick() {
+    if (this.closed) return;
+    try { this.stream.write(buildHeartbeatFrame()); } catch { /* stream gone */ }
+    const idle = Date.now() - this.lastActivity;
+    if (this.pendingCalls.size > 0) {
+      if (idle > this.waitMs) {
+        this.log(`[cursor-bidi] tool wait exceeded ${this.waitMs}ms, abandoning run`);
+        this.close();
+      }
+      return;
+    }
+    if (idle > this.stallMs) {
+      this.log(`[cursor-bidi] stall: no frames for ${this.stallMs}ms, ending turn`);
+      this.emit(synthErrorFrame('timeout', 'cursor turn stalled: no response from upstream'));
+      this.emit(synthTurnEnded());
+      this.close();
+      return;
+    }
+    if (Date.now() - this.startedAt > this.maxMs) {
+      this.log(`[cursor-bidi] max turn time ${this.maxMs}ms reached, ending turn`);
+      this.emit(synthTurnEnded());
+      this.close();
     }
   }
 
-  const stallMs = opts.stallTimeoutMs ?? bidiStallMs();
-  const maxMs = opts.maxTurnMs ?? bidiMaxMs();
-  const startedAt = Date.now();
-  const blobStore = new Map<string, Uint8Array>();
-  let buf: Uint8Array = new Uint8Array(0);
-  let finished = false;
-  let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let maxTimer: ReturnType<typeof setTimeout> | undefined;
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const pending: Uint8Array[] = [];
+  /** True while the run waits on MCP tool results (downstream response ended). */
+  get awaitingToolResults(): boolean {
+    return !this.closed && this.pendingCalls.size > 0;
+  }
 
-  const emit = (bytes: Uint8Array) => {
-    if (finished) return;
-    if (ctrl) {
-      try { ctrl.enqueue(bytes); } catch { /* closed */ }
-    } else {
-      pending.push(bytes);
+  /**
+   * Write client messages onto the live stream (mcp_result replies,
+   * conversation_action). `resolved` lists call ids the frames answer.
+   */
+  deliver(frames: Uint8Array[], resolved: string[] = []) {
+    if (this.closed) return;
+    for (const f of frames) {
+      try { this.stream.write(f); } catch { /* stream gone */ }
     }
-  };
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    if (idleTimer) clearTimeout(idleTimer);
-    if (maxTimer) clearTimeout(maxTimer);
-    try { stream.close(); } catch { /* noop */ }
-    try { session.close(); } catch { /* noop */ }
-    if (ctrl) {
-      try { ctrl.close(); } catch { /* noop */ }
+    for (const id of resolved) this.pendingCalls.delete(id);
+  }
+
+  /** New downstream reader for this run's update stream. */
+  attach(): Response {
+    const self = this;
+    const webBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        self.reader = controller;
+        for (const p of self.queue.splice(0)) {
+          try { controller.enqueue(p); } catch { /* closed */ }
+        }
+        // Frames arrived while detached that leave the run waiting on tool
+        // results end this response immediately after the flush.
+        if (self.closed || self.pendingCalls.size > 0) self.closeReader();
+      },
+      cancel() {
+        self.reader = null;
+        // Downstream aborted mid-run with no tools in flight: cancel the run
+        // (same as the CLI's stream abort). Pending tool calls keep it alive —
+        // their results arrive with the next request.
+        if (!self.closed && self.pendingCalls.size === 0) self.close();
+      },
+    });
+    return new Response(webBody, { status: this.status, headers: this.resHeaders });
+  }
+
+  private emit(bytes: Uint8Array) {
+    if (this.closed) return;
+    if (this.reader) {
+      try { this.reader.enqueue(bytes); return; } catch { this.reader = null; }
     }
-  };
-  const armIdle = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      log(`[cursor-bidi] stall: no frames for ${stallMs}ms, ending turn`);
-      emit(synthErrorFrame('timeout', 'cursor turn stalled: no response from upstream'));
-      emit(synthTurnEnded());
-      finish();
-    }, stallMs);
-  };
-  maxTimer = setTimeout(() => {
-    log(`[cursor-bidi] max turn time ${maxMs}ms reached, ending turn`);
-    emit(synthTurnEnded());
-    finish();
-  }, maxMs);
+    this.queue.push(bytes);
+  }
 
-  const endTurnEarly = (note?: string) => {
-    if (note) emit(synthTextFrame(note));
-    emit(synthTurnEnded());
-    finish();
-  };
+  private closeReader() {
+    const r = this.reader;
+    this.reader = null;
+    if (r) {
+      try { r.close(); } catch { /* noop */ }
+    }
+  }
 
-  const handlePayload = (payload: Uint8Array) => {
-    // KV blob sync (server state store): answer inline, never forward.
+  /** End the run: close the reader and the h2 stream (pooled session stays). */
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.watchdog) clearInterval(this.watchdog);
+    try { this.stream.close(); } catch { /* noop */ }
+    this.closeReader();
+  }
+
+  /** Drop interaction updates that re-deliver an MCP call already emitted (the server sends each call twice: update + exec). */
+  private filterEmittedUpdates(payload: Uint8Array): Uint8Array | null {
+    if (this.emittedCalls.size === 0) return payload;
+    let fields: ReturnType<typeof walkFieldsRaw>;
+    try {
+      fields = walkFieldsRaw(payload);
+    } catch {
+      return payload;
+    }
+    const parts: Uint8Array[] = [];
+    for (const f of fields) {
+      if (f.field === 1 && f.wire === 2) {
+        const isEcho = [2, 7].some((n) =>
+          fieldBytes(f.value, n).some((b) => {
+            const cid = (fieldString(b, 1) || '').split('\n')[0];
+            return cid !== '' && this.emittedCalls.has(cid);
+          }),
+        );
+        if (isEcho) continue;
+      }
+      parts.push(f.raw);
+    }
+    return parts.length ? concat(...parts) : null;
+  }
+
+  private handlePayload(payload: Uint8Array): boolean {
+    // conversation_checkpoint_update: replace the conversation state verbatim
+    // (the CLI stores it as its latest checkpoint and echoes it next run).
+    let checkpoints: Uint8Array[] = [];
+    try {
+      checkpoints = fieldBytes(payload, 3);
+    } catch { /* noop */ }
+    if (checkpoints.length > 0) {
+      for (const cp of checkpoints) this.onCheckpoint?.(cp);
+      return true;
+    }
+    // KV blob sync: answer inline from the conversation-persistent store.
     let kvMsgs: Uint8Array[] = [];
     try {
       kvMsgs = fieldBytes(payload, 4); // kv_server_message
     } catch { /* noop */ }
-    for (const kv of kvMsgs) {
-      for (const reply of buildKvReplies(kv, blobStore)) {
-        try { stream.write(reply); } catch { /* stream gone */ }
+    if (kvMsgs.length > 0) {
+      for (const kv of kvMsgs) {
+        for (const reply of buildKvReplies(kv, this.blobs)) {
+          try { this.stream.write(reply); } catch { /* stream gone */ }
+        }
       }
+      return true;
     }
-    if (kvMsgs.length > 0) return true; // consumed
     let execMsgs: Uint8Array[] = [];
     try {
       execMsgs = fieldBytes(payload, 2); // exec_server_message
@@ -973,26 +1274,38 @@ export async function runAgentTurn(req: {
     if (execMsgs.length === 0) return false; // not an exec message: forward as-is
     for (const exec of execMsgs) {
       // 1. request-context handshake (required to start the run).
-      const reply = buildRequestContextReply(exec, opts.rejectContext);
+      const reply = buildRequestContextReply(exec, this.opts.rejectContext);
       if (reply) {
-        log('[cursor-bidi] answering request_context handshake');
+        this.log('[cursor-bidi] answering request_context handshake');
         try {
-          stream.write(reply);
-          stream.write(buildStreamCloseControl()); // CLI sends this right after
+          this.stream.write(reply);
+          this.stream.write(buildStreamCloseControl()); // CLI sends this right after
         } catch { /* stream gone */ }
         continue;
       }
-      // 2. MCP tool call for client-side execution: capture into the update stream,
-      // then end the turn (the agent executes it; results return next turn).
+      // 2. MCP tool call for client-side execution: emit it into the update
+      // stream and keep the run open — the result returns as an exec reply.
       const call = captureExecMcpCall(exec);
       if (call) {
-        log(`[cursor-bidi] captured MCP tool call, ending turn`);
-        emit(synthPartialToolCall(call));
-        emit(synthTurnEnded());
-        finish();
-        return true;
+        // The downstream-visible id is the first \n-joined segment (the parser
+        // splits server-joined ids); key pending calls by what agents echo back.
+        const key = call.callId.split('\n')[0] || call.callId;
+        this.log(`[cursor-bidi] captured MCP tool call ${key}, awaiting result`);
+        this.pendingCalls.set(key, call);
+        this.emittedCalls.add(key);
+        this.emit(synthPartialToolCall(call));
+        continue;
       }
-      // 3. Anything else the proxy cannot execute: end the turn with a note
+      // 3. Subagent spawn (Task): the real client hosts a nested conversation
+      // locally. The proxy can't — reply SubagentError so the run continues and
+      // the model falls back to answering inline.
+      if (fieldBytes(exec, 28).length > 0) {
+        this.log('[cursor-bidi] subagent exec op — replying SubagentError, run continues');
+        try { this.stream.write(buildSubagentErrorFrame(exec, 'subagents are not available through this proxy')); } catch { /* stream gone */ }
+        this.emit(synthTextFrame('\n[cursor] subagent execution is not available through the proxy; continuing inline.\n'));
+        continue;
+      }
+      // 4. Anything else the proxy cannot execute: end the turn with a note
       // instead of stalling (the server would wait for a reply forever).
       const kinds: string[] = [];
       try {
@@ -1000,64 +1313,46 @@ export async function runAgentTurn(req: {
           if (f.field !== 1 && f.field !== 15 && f.field !== 39) kinds.push(String(f.field));
         }
       } catch { /* noop */ }
-      log(`[cursor-bidi] unhandled exec message (fields ${kinds.join(',') || '?'}), ending turn`);
-      endTurnEarly(`\n[cursor] model requested an exec operation (${kinds.join(',') || 'unknown'}) the proxy cannot run; ending turn.\n`);
+      this.log(`[cursor-bidi] unhandled exec message (fields ${kinds.join(',') || '?'}), ending turn`);
+      this.emit(synthTextFrame(`\n[cursor] model requested an exec operation (${kinds.join(',') || 'unknown'}) the proxy cannot run; ending turn.\n`));
+      this.emit(synthTurnEnded());
+      this.close();
       return true;
     }
     return true; // consumed
-  };
+  }
 
-  stream.on('data', (chunk: Buffer) => {
-    if (finished) return;
-    armIdle();
-    buf = concat(buf, new Uint8Array(chunk));
-    const { frames, errors, rest } = splitFrames(buf);
-    buf = rest;
+  private onData(chunk: Buffer) {
+    if (this.closed) return;
+    this.lastActivity = Date.now();
+    this.buf = concat(this.buf, new Uint8Array(chunk));
+    const { frames, errors, rest } = splitFrames(this.buf);
+    this.buf = rest;
     for (const f of frames) {
-      const consumed = handlePayload(f.payload);
-      if (!consumed) emit(frameMessage(f.payload, false));
+      const consumed = this.handlePayload(f.payload);
+      if (!consumed) {
+        const filtered = this.filterEmittedUpdates(f.payload);
+        if (filtered) this.emit(frameMessage(filtered, false));
+      }
       // Detect turn_ended to close promptly (parser also sees it).
       try {
         for (const u of fieldBytes(f.payload, 1)) {
-          if (fieldBytes(u, 14).length > 0) { finish(); break; }
+          if (fieldBytes(u, 14).length > 0) { this.close(); break; }
         }
       } catch { /* noop */ }
-      if (finished) break;
+      if (this.closed) break;
     }
     for (const e of errors) {
       if (e.code === 'unknown' && !e.message) continue; // benign end-of-stream marker
-      emit(synthErrorFrame(e.code, e.message));
-      finish();
+      this.emit(synthErrorFrame(e.code, e.message));
+      this.close();
       break;
     }
-    if (Date.now() - startedAt > maxMs) finish();
-  });
-  stream.on('end', () => finish());
-  stream.on('error', (e) => {
-    if (!finished) {
-      emit(synthErrorFrame('transport', e?.message || 'h2 stream error'));
-    }
-    finish();
-  });
-
-  armIdle();
-  stream.write(req.body); // keep the stream open: more client messages follow
-
-  const webBody = new ReadableStream<Uint8Array>({
-    start(controller) {
-      ctrl = controller;
-      for (const p of pending.splice(0)) {
-        try { controller.enqueue(p); } catch { /* closed */ }
-      }
-      if (finished) {
-        try { controller.close(); } catch { /* noop */ }
-      }
-    },
-    cancel() {
-      finish();
-    },
-  });
-  return new Response(webBody, { status, headers: outHeaders });
+    // Once tool calls are in flight the downstream response is done — the run
+    // stays open and the results arrive on the next request.
+    if (this.pendingCalls.size > 0) this.closeReader();
+    if (!this.closed && Date.now() - this.startedAt > this.maxMs) this.close();
+  }
 }
 
 // --- HTTP/2 transport (agent RPC is h2-only; fetch/undici cannot speak it) ---
@@ -1073,6 +1368,26 @@ function cursorTtfbMs(): number {
 
 const H2_HOP_HEADERS = new Set(['connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade']);
 
+// Pooled HTTP/2 sessions per origin. A fresh `http2.connect` per turn pays a
+// full TCP+TLS+h2 handshake; h2 already multiplexes concurrent streams on one
+// session, so sessions are reused across turns and only evicted when they die
+// or sit idle past the timeout (graceful close frees the socket).
+const h2Sessions = new Map<string, http2.ClientHttp2Session>();
+const H2_IDLE_CLOSE_MS = 120_000;
+
+export function acquireH2Session(origin: string): http2.ClientHttp2Session {
+  const cached = h2Sessions.get(origin);
+  if (cached && !cached.destroyed && !cached.closed) return cached;
+  const session = http2.connect(origin);
+  const drop = () => { if (h2Sessions.get(origin) === session) h2Sessions.delete(origin); };
+  session.once('error', drop);
+  session.once('goaway', drop);
+  session.once('close', drop);
+  session.setTimeout(H2_IDLE_CLOSE_MS, () => { try { session.close(); } catch { /* already gone */ } });
+  h2Sessions.set(origin, session);
+  return session;
+}
+
 /**
  * POST over a fresh HTTP/2 session and return a fetch-compatible Response
  * whose body streams the upstream bytes. Throws on transport failure / TTFB
@@ -1087,11 +1402,12 @@ export async function executeH2Post(req: {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
     throw new Error(`cursor h2 transport: unsupported protocol ${u.protocol}`);
   }
-  const session = http2.connect(u.origin);
-  const failSession = (e: unknown) => {
-    try { session.destroy(e as Error); } catch { /* already gone */ }
+  const session = acquireH2Session(u.origin);
+  const failStream = (e: unknown) => {
+    // Kill only this stream — the pooled session may still serve other turns;
+    // a dead session evicts itself via its own 'error'/'close' handlers.
+    try { stream.destroy(e as Error); } catch { /* already gone */ }
   };
-  session.on('error', () => { /* surfaced per-stream */ });
   const h2headers: Record<string, string> = {
     ':method': 'POST',
     ':path': u.pathname + u.search,
@@ -1105,8 +1421,7 @@ export async function executeH2Post(req: {
   const resHeaders = await new Promise<Record<string, string | string[]>>((resolve, reject) => {
     const timer = setTimeout(() => {
       const err = new Error('cursor upstream timed out waiting for response headers');
-      try { stream.destroy(err); } catch { /* noop */ }
-      failSession(err);
+      failStream(err);
       reject(err);
     }, ttfbMs);
     stream.on('response', (headers) => {
@@ -1115,11 +1430,11 @@ export async function executeH2Post(req: {
     });
     stream.on('error', (e) => {
       clearTimeout(timer);
-      failSession(e);
+      failStream(e);
       reject(e);
     });
   }).catch((e) => {
-    failSession(e);
+    failStream(e);
     throw e;
   });
   const statusRaw = (resHeaders as any)[':status'];
@@ -1134,7 +1449,6 @@ export async function executeH2Post(req: {
     }
   }
   const bodyBytes = typeof req.body === 'string' ? new TextEncoder().encode(req.body) : req.body;
-  stream.on('error', () => { try { session.close(); } catch { /* noop */ } });
   const webBody = new ReadableStream<Uint8Array>({
     start(controller) {
       stream.on('data', (chunk: Buffer) => {
@@ -1142,16 +1456,14 @@ export async function executeH2Post(req: {
       });
       stream.on('end', () => {
         try { controller.close(); } catch { /* noop */ }
-        try { session.close(); } catch { /* noop */ }
       });
       stream.on('error', (e) => {
         try { controller.error(e); } catch { /* noop */ }
-        try { session.close(); } catch { /* noop */ }
       });
     },
     cancel() {
       try { stream.destroy(); } catch { /* noop */ }
-      try { session.close(); } catch { /* noop */ }
+      // The h2 session is pooled — leave it open for the next turn.
     },
   });
   stream.end(bodyBytes);

@@ -61,6 +61,130 @@ export function stripEffortRouting(id: string): string {
  * Grouping/routing key: strip Devin effort + priority/fast suffixes,
  * keep context windows (`[1m]` / `-1m`), and treat `glm-5-3` as `glm-5.3`.
  */
+/**
+ * Devin GetChatMessage f21 wants an effort variant (`grok-4-6-high`), not a
+ * picker base (`grok-4-6`). Catalog rows often add `-priority` / `-fast`
+ * after the effort — those routing tokens are not valid on the wire.
+ */
+export function devinWireModelId(id: string): string {
+  const s = id || '';
+  const lower = s.toLowerCase();
+  for (const e of KNOWN_EFFORTS) {
+    for (const r of ROUTING_TOKENS) {
+      const suf = `-${e}-${r}`;
+      if (lower.endsWith(suf)) return s.slice(0, -(r.length + 1));
+    }
+  }
+  return s;
+}
+
+/**
+ * Effort variants GetChatMessage accepted in live probes (2026-09-15, p.devin).
+ * Presence means the wire wants `base-effort`; the bare id is permission_denied.
+ * First entry is the family default; unsupported requests snap to the nearest
+ * listed value (`swe-2-low` → `swe-2-medium`). Bases absent here are sent
+ * verbatim — either the bare id works (swe-1-6, kimi-k2-*, *-review) or the
+ * variant string is opaque.
+ */
+const DEVIN_FAMILY_EFFORTS: Record<string, readonly string[]> = {
+  'swe-2': ['high', 'medium', 'max'],
+  'swe-1-7': ['medium'],
+  'swe-1-7-lightning': ['medium'],
+  'claude-opus-5': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'claude-sonnet-5': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'claude-opus-4-8': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'claude-opus-4-7': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'claude-fable-5-1': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'claude-5-fable': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'gpt-5-6-sol': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'gpt-5-6-terra': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'gpt-5-6-luna': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'gpt-6-astra': ['medium', 'high', 'low', 'xhigh', 'max'],
+  'gpt-5-5': ['medium', 'high', 'low', 'xhigh'],
+  'gpt-5-4-mini': ['medium', 'high', 'low', 'xhigh'],
+  'grok-4-6': ['high', 'medium', 'low', 'xhigh'],
+  'grok-4-5': ['high', 'medium', 'low'],
+  'deepseek-v4-pro': ['high', 'low', 'max'],
+  'deepseek-v4-flash': ['high', 'low', 'max'],
+  'deepseek-v4-1-flash': ['high', 'low', 'max'],
+  'kimi-k3': ['high', 'low', 'max'],
+  'glm-5-3': ['high', 'low', 'max'],
+  'glm-5-3-flash': ['high', 'low', 'max'],
+  'gemini-3-flash': ['low', 'medium', 'high'],
+  'gemini-3-1-flash': ['low', 'medium', 'high'],
+  'gemini-3-1-pro-flash': ['low', 'medium', 'high'],
+  'inkling': ['high', 'low', 'xhigh', 'max'],
+};
+
+const DEVIN_EFFORT_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+
+/** Effort variants a Devin picker base accepts, or undefined when it is sent verbatim. */
+export function devinEffortVariants(base: string): readonly string[] | undefined {
+  return DEVIN_FAMILY_EFFORTS[stripEffortRouting(devinWireModelId(base))];
+}
+
+/** Cursor `[effort=…]` / trailing `-low`. Leaves literal tags like `glm-5.2[1m]`. */
+export function peelModelEffort(id: string): { base: string; effort?: string } {
+  const s = id || '';
+  const br = s.match(/^(.*)\[([^\]]+)\]$/);
+  if (br) {
+    const params: Record<string, string> = {};
+    for (const part of br[2].split(',')) {
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      params[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+    }
+    if (params.effort) return { base: br[1], effort: params.effort };
+    if (/=/.test(br[2])) return { base: br[1] };
+  }
+  const split = splitEffortSuffix(s);
+  return split.effort ? { base: split.model, effort: split.effort } : { base: s };
+}
+
+/** Map harness/COMMON effort onto the Devin chat variant names. */
+export function normalizeDevinEffort(effort?: string): string | undefined {
+  if (!effort) return undefined;
+  const l = effort.toLowerCase();
+  if (l === 'low' || l === 'minimal' || l === 'none') return 'low';
+  if (l === 'medium') return 'medium';
+  if (l === 'high') return 'high';
+  if (l === 'xhigh' || l === 'extra-high') return 'xhigh';
+  if (l === 'max' || l === 'ultra') return 'max';
+  return undefined;
+}
+
+function snapDevinEffort(base: string, want?: string, current?: string): string | undefined {
+  const allowed = DEVIN_FAMILY_EFFORTS[base];
+  if (!allowed?.length) return want || current;
+  if (want && allowed.includes(want)) return want;
+  if (!want && current && allowed.includes(current)) return current;
+  if (!want) return allowed[0];
+  const target = DEVIN_EFFORT_RANK[want] ?? 1;
+  return [...allowed].sort((a, b) => {
+    const da = Math.abs((DEVIN_EFFORT_RANK[a] ?? 1) - target);
+    const db = Math.abs((DEVIN_EFFORT_RANK[b] ?? 1) - target);
+    return da - db || allowed.indexOf(a) - allowed.indexOf(b);
+  })[0];
+}
+
+/** Collapse a picker/catalog id to the variant Devin's chat RPC accepts. */
+export function restoreDevinWireModel(id: string, effort?: string): string {
+  const peeled = peelModelEffort(id);
+  const wired = devinWireModelId(peeled.base);
+  const base = stripEffortRouting(wired);
+  const current = wired !== base ? splitEffortSuffix(wired).effort : undefined;
+  const want = normalizeDevinEffort(effort || peeled.effort);
+  const familyUsesVariants = wired !== base || !!DEVIN_FAMILY_EFFORTS[base];
+  if (!familyUsesVariants) return wired;
+  const snapped = snapDevinEffort(base, want, current);
+  return snapped ? `${base}-${snapped}` : wired;
+}
+
+/** Devin CLI `--model` slug: lowercase and collapse whitespace to `-`. Dots stay. */
+export function slugPresentedModelId(id: string): string {
+  return String(id || '').trim().toLowerCase().replace(/\s+/g, '-');
+}
+
 export function canonicalizeModelId(id: string): string {
   let s = (id || '').trim().toLowerCase();
   s = s.replace(/\[([^\]]+)\]/g, '-$1');

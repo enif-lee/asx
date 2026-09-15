@@ -264,7 +264,6 @@ export const cursorAdapter: ProviderAdapter = {
             await writeVaultCredential(vaultUser, P, JSON.stringify({
               accessToken: j.accessToken,
               refreshToken: j.refreshToken,
-              email: stored?.email,
               apiKey,
             }));
             return { ok: true, message: 'refreshed via API key exchange [vault synced]' };

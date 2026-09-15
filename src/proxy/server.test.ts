@@ -353,6 +353,39 @@ describe('forEachUpstreamEvent cancellation', () => {
     expect(evs.length).toBeLessThanOrEqual(3);
     expect(evs.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('emits an error event instead of hanging when the upstream goes silent', async () => {
+    const evs: CommonEvent[] = [];
+    const stalled = new ReadableStream({
+      start(c) {
+        c.enqueue(enc('data: hello\n\n'));
+        // never produces more bytes and never closes — a dead mid-stream stall
+      },
+    });
+    await forEachUpstreamEvent(stalled, backend, (e) => evs.push(e), {
+      idleTimeoutMs: 20,
+    });
+    expect(evs[0]).toEqual({ type: 'text', text: 'hello' });
+    expect(evs.at(-1)?.type).toBe('error');
+    expect(String((evs.at(-1) as any).message)).toContain('idle');
+  });
+
+  it('awaits emit promises so downstream backpressure pauses upstream reads', async () => {
+    const order: string[] = [];
+    let pulls = 0;
+    const stream = new ReadableStream({
+      pull(c) {
+        pulls++;
+        if (pulls <= 2) c.enqueue(enc(`data: m${pulls}\n\n`));
+        else c.close();
+      },
+    });
+    await forEachUpstreamEvent(stream, backend, async (e) => {
+      order.push(`emit:${e.type}`);
+      await new Promise((r) => setTimeout(r, 1));
+    });
+    expect(order.length).toBeGreaterThanOrEqual(2);
+  });
 });
 
 describe('fetchUpstreamWithRetry fatal errors', () => {
@@ -386,6 +419,23 @@ describe('fetchUpstreamWithRetry fatal errors', () => {
     } catch (e: any) {
       expect(n).toBe(1);
       expect(e.message).toBe('Invalid URL');
+    }
+  });
+
+  it('retries our own TTFB timeout at most once instead of the full retry budget', async () => {
+    let n = 0;
+    const fetchImpl = (async () => {
+      n++;
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    }) as any;
+    try {
+      await fetchUpstreamWithRetry(up, zaiBackend, { fetchImpl, sleep: noSleep, retries: 4 });
+      expect.unreachable('should have thrown');
+    } catch (e: any) {
+      expect(n).toBe(2); // initial attempt + one wider-budget retry
+      expect(e.message).toContain('aborted due to timeout');
     }
   });
 });

@@ -23,7 +23,25 @@ export async function fetchHealth(): Promise<boolean> {
 export async function fetchUsage(force = false): Promise<UsageRow[]> {
   const r = await fetch(force ? '/api/usage?refresh=1' : '/api/usage');
   const j = await r.json();
-  return Array.isArray(j) ? j : (j.rows || []);
+  const rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
+  if (!rows.length || rows.every((row) => typeof row.totalTokens === 'number')) return rows;
+  const stats = await fetchStats();
+  const tokens = new Map(stats.map((s) => [s.accountName, s.totalTokens || 0]));
+  return rows.map((row) => ({ ...row, totalTokens: tokens.get(row.accountName) ?? 0 }));
+}
+
+export interface StatsAccountRow {
+  accountName: string;
+  requestCount?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
+export async function fetchStats(): Promise<StatsAccountRow[]> {
+  const r = await fetch('/api/stats');
+  const j = await r.json();
+  return Array.isArray(j) ? j : [];
 }
 
 export async function fetchModelGroups(force = false): Promise<ModelGroupsResponse> {

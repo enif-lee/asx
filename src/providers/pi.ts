@@ -5,7 +5,7 @@ import { writeVaultCredential } from '../docker/credentials.js';
 import { addAccount, setActive } from '../storage/account-store.js';
 import type { ProviderAdapter } from './base.js';
 
-export function summarizeAuth(raw: string | null): { label?: string; email?: string } {
+export function summarizeAuth(raw: string | null): { label?: string } {
   if (!raw) return {};
   try {
     const data = JSON.parse(raw);
@@ -13,11 +13,6 @@ export function summarizeAuth(raw: string | null): { label?: string; email?: str
     // auth.json is typically { "<provider>": { type, key/token, ... }, ... }
     const keys = Object.keys(data).filter((k) => k && typeof data[k] === 'object');
     if (!keys.length) return { label: 'empty' };
-    // Prefer a known email field on any entry
-    for (const k of keys) {
-      const e = data[k];
-      if (e && typeof e.email === 'string' && e.email) return { email: e.email, label: keys.join('+') };
-    }
     return { label: keys.join('+') };
   } catch {
     return { label: 'auth.json' };
@@ -51,7 +46,6 @@ export const piAdapter: ProviderAdapter = {
       provider: 'pi',
       name: accountName,
       label: label || meta.label || accountName,
-      email: meta.email,
     });
     setActive('pi', accountName);
   },

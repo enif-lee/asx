@@ -82,7 +82,7 @@ Keychain, host config files, and host env vars are never read.
 
 - `src/providers/vault-credential.ts` resolves an account's credential from the
   vault container only (`readVaultAccountCredential`).
-- `src/storage/account-store.ts` stores account metadata, labels, email, profile type, and active markers.
+- `src/storage/account-store.ts` stores account metadata, labels, profile type, and active markers.
 - `src/docker/` owns the vault container: per-user Linux homes, credential capture paths, and the gateway server lifecycle.
 
 The full on-disk profile structure:
@@ -90,7 +90,7 @@ The full on-disk profile structure:
 ```mermaid
 flowchart TD
   Config["ASX config dir<br/>macOS: ~/Library/Application Support/asx"]
-  Accounts["accounts.json<br/>provider, name, label, email, profileType, addedAt"]
+  Accounts["accounts.json<br/>provider, name, label, profileType, addedAt"]
   Active[".active.json<br/>provider -> active profile name"]
 
   VaultUser["vault container user<br/>/home/&lt;user&gt; (isolated login)"]

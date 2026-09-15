@@ -19,7 +19,7 @@ Backend only. 네이티브 ZAI 코딩 에이전트를 ASX가 띄우지 않는다
 | 소스 | 프롬프트 또는 `ASX_ZAI_API_KEY` / `ZAI_API_KEY` |
 | 형태 | raw API key 문자열 |
 | 로그인 | `ProviderAdapter.login` — CLI exec 없음 |
-| Usage | `GET https://api.z.ai/api/monitor/usage/quota/limit` — `TOKENS_LIMIT.percentage`는 **remaining**. 사용량으로 반전. `nextResetTime` → 5h 윈도우 |
+| Usage | `GET https://api.z.ai/api/monitor/usage/quota/limit` — `limits[]`의 `TOKENS_LIMIT`/`CREDIT_LIMIT` (unit 3 → `5h`, unit 6 → `7d`) + `TIME_LIMIT` (월간 web-search/reader/zread → `web/mo`). `percentage`는 **used%** (카운트 `usage`/`currentValue`/`remaining` 우선). `nextResetTime`은 epoch-ms → ISO |
 | User | 없음 (키만) |
 
 구현: `src/providers/key-adapter.ts` (`createKeyAdapter('zai')`).

@@ -20,12 +20,12 @@ describe('pi provider adapter', () => {
     delete process.env.PI_AUTH_JSON;
   });
 
-  it('summarizes auth.json providers and email', () => {
+  it('summarizes auth.json providers', () => {
     expect(summarizeAuth(null)).toEqual({});
     expect(summarizeAuth(JSON.stringify({
       anthropic: { type: 'api_key', key: 'sk-test-anthropic' },
       openai: { type: 'api_key', key: 'sk-test-openai', email: 'pi@example.com' },
-    }))).toEqual({ email: 'pi@example.com', label: 'anthropic+openai' });
+    }))).toEqual({ label: 'anthropic+openai' });
   });
 
   it('login writes PI_AUTH_JSON straight to the vault, never the host', async () => {
@@ -38,7 +38,6 @@ describe('pi provider adapter', () => {
     expect(JSON.parse(vaultWrites[0].content)).toEqual({ openai: { type: 'api_key', key: 'sk', email: 'a@b.c' } });
     const acc = listAccounts('pi').find((a) => a.name === 'env.pi');
     expect(acc).toBeDefined();
-    expect(acc?.email).toBe('a@b.c');
   });
 
   it('login without PI_AUTH_JSON explains the vault-shell flow', async () => {
@@ -54,7 +53,6 @@ describe('pi provider adapter', () => {
   it('exposes no host snapshot APIs', () => {
     expect(piAdapter.loadCurrent).toBeUndefined();
     expect(piAdapter.getCurrentCredential).toBeUndefined();
-    expect(piAdapter.getCurrentEmail).toBeUndefined();
     expect(piAdapter.clearCurrent).toBeUndefined();
     expect(piAdapter.getLoginCommand!()).toBeNull();
   });

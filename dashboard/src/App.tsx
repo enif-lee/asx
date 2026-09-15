@@ -21,6 +21,7 @@ import {
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
 import { loadSnapshot, saveSnapshot } from '@/lib/snapshot';
 import { filterModelGroups } from '@/lib/search';
+import { formatCompactCount } from '@/lib/utils';
 
 const emptyPolicy: RoutePriorityPolicy = { enabled: true, families: {}, models: {}, catalog: {} };
 
@@ -101,6 +102,7 @@ export function App() {
 
   const matched = useMemo(() => filterModelGroups(groups, query), [groups, query]);
   const totalReqs = rows.reduce((n, r) => n + (r.requestCount || 0), 0);
+  const totalTokens = rows.reduce((n, r) => n + (r.totalTokens || 0), 0);
 
   async function persistPolicy(next: RoutePriorityPolicy) {
     const saved = await saveRoutePriority(next);
@@ -152,8 +154,8 @@ export function App() {
       </header>
 
       <div data-testid="stats-bar" className="flex h-[42px] shrink-0 items-center justify-between gap-3 border-b border-border bg-[#161616] px-3 text-[10px]">
-        <Kpi label="REQS" value={String(totalReqs)} />
-        <Kpi label="TOKENS" value="—" />
+        <Kpi label="REQS" value={formatCompactCount(totalReqs)} />
+        <Kpi label="TOKENS" value={formatCompactCount(totalTokens)} />
         <Kpi label="ACCOUNTS" value={String(rows.length)} />
         <Kpi label="MODELS" value={String(groups.length)} />
       </div>

@@ -19,7 +19,7 @@ Frontend + backend. ChatGPT 구독을 **Responses API**로 쓰는 경로. OpenAI
 | 로그인 | `codex login --device-auth` |
 | Refresh | 컨테이너 안에서 `codex doctor --summary` → `codex login status` (vault 유저 home의 auth.json을 in-place) |
 | Usage | `GET https://chatgpt.com/backend-api/wham/usage` — `primary_window`/`secondary_window` (`18000`→5h, `604800`→7d). Plus는 둘 다, Pro는 7d만 |
-| User | `email` 또는 `id_token` JWT. plan은 `https://api.openai.com/auth` claim의 `chatgpt_plan_type` |
+| User | plan은 `id_token` JWT의 `https://api.openai.com/auth` claim의 `chatgpt_plan_type` |
 
 구현: `src/providers/codex.ts`.
 
@@ -36,7 +36,7 @@ Frontend + backend. ChatGPT 구독을 **Responses API**로 쓰는 경로. OpenAI
 **Agent (`asx codex`)**
 
 - 감지: `POST /v1/responses`. UA에 `codex`가 있는 `/chat/completions`도 소스를 codex로 본다 (바디 스키마는 path가 우선 — `wireFamilyForPath`).
-- Injection: scratch `CODEX_HOME`에 `config.toml` (`model_provider="asx-proxy"`, `wire_api="responses"`, `base_url=<gw>/v1`) + 카탈로그 `models.json` + dummy `auth.json`.
+- Injection: scratch `CODEX_HOME`. 세션/스킬/에이전트는 호스트 `~/.codex` 심링크. `config.toml`은 복제 후 `model_provider`/`base_url` 덮어씀. dummy `auth.json`은 공유하지 않음.
 - Bypass: `--dangerously-bypass-approvals-and-sandbox`.
 
 **Backend (검증된 계약, Pro 2026-06)**

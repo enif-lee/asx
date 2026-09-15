@@ -67,8 +67,6 @@ export interface DevinQuotaWindow {
 export interface DevinQuotaSnapshot {
   planName?: string;
   teamsTier?: string;
-  email?: string;
-  name?: string;
   daily: DevinQuotaWindow | null;
   weekly: DevinQuotaWindow | null;
   promptCredits: number | null;
@@ -106,8 +104,6 @@ export function parseDevinUserStatus(body: any): DevinQuotaSnapshot {
   return {
     planName: typeof pi?.planName === 'string' && pi.planName ? pi.planName : undefined,
     teamsTier: shortTier(typeof pi?.teamsTier === 'string' ? pi.teamsTier : undefined),
-    email: typeof us?.email === 'string' && us.email ? us.email : undefined,
-    name: typeof us?.name === 'string' && us.name ? us.name : undefined,
     daily: win(ps?.dailyQuotaRemainingPercent, ps?.dailyQuotaResetAtUnix),
     weekly: win(ps?.weeklyQuotaRemainingPercent, ps?.weeklyQuotaResetAtUnix),
     promptCredits: credits != null && credits >= 0 ? credits : null,
@@ -190,14 +186,55 @@ export async function fetchDevinLegacyModelConfigs(
  * Parse that cache's base64 protobuf payload: field 7 is the repeated allowed
  * model id list. Internal router paths and MODEL_* enum ids are filtered.
  */
+/**
+ * Catalog bases that GetChatMessage rejects for every effort variant
+ * (permission_denied / unavailable in live probes, 2026-09-15). Advertising
+ * them in the picker just produces guaranteed-failing selections.
+ */
+const DEVIN_DEAD_MODELS = new Set([
+  'adaptive', 'fusion',
+  'gpt-5-1', 'gpt-5-2', 'gpt-5-1-codex-max',
+  'gemini-3-pro-high', 'swe-1-5', 'kimi-k2-5-1m',
+  'nemotron-3', 'nemotron-3-1',
+  'opus-4-8-review', 'sonnet-4-6-review',
+]);
+
+function skipDevinCatalogId(id: string): boolean {
+  return id.includes('sidekick-')
+    || id.startsWith('fusion-')
+    || id.startsWith('subagent-')
+    || id.startsWith('memory-')
+    || DEVIN_DEAD_MODELS.has(id)
+    || DEVIN_DEAD_MODELS.has(stripEffortRouting(id));
+}
+
+/** Prefer medium, then high, then low so GetChatMessage gets a real variant. */
+function rankDevinVariant(id: string): number {
+  const l = id.toLowerCase();
+  if (/-medium(?:-|$)/.test(l)) return 3;
+  if (/-high(?:-|$)/.test(l)) return 2;
+  if (/-low(?:-|$)/.test(l)) return 1;
+  return 0;
+}
+
 export function uniqueDevinBaseModels(models: DevinClientModel[]): DevinClientModel[] {
-  const byBase = new Map<string, DevinClientModel>();
+  const byBase = new Map<string, DevinClientModel[]>();
   for (const m of models) {
-    const id = stripEffortRouting(m.id);
-    if (id.includes('sidekick-') || id.startsWith('fusion-') || id.startsWith('subagent-') || id.startsWith('memory-')) continue;
-    if (!byBase.has(id)) byBase.set(id, { id, label: m.label && m.label !== m.id && m.label !== id ? m.label : undefined });
+    const base = stripEffortRouting(m.id);
+    if (skipDevinCatalogId(m.id) || skipDevinCatalogId(base)) continue;
+    const arr = byBase.get(base) || [];
+    arr.push(m);
+    byBase.set(base, arr);
   }
-  return [...byBase.values()];
+  return [...byBase.values()].map((arr) => {
+    const preferred = [...arr].sort((a, b) => (
+      rankDevinVariant(b.id) - rankDevinVariant(a.id) || a.id.length - b.id.length
+    ))[0];
+    const label = preferred.label && preferred.label !== preferred.id && preferred.label !== stripEffortRouting(preferred.id)
+      ? preferred.label
+      : undefined;
+    return { id: preferred.id, ...(label ? { label } : {}) };
+  });
 }
 
 export function readDevinTeamSettings(): any | null {

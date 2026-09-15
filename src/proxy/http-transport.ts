@@ -1,0 +1,79 @@
+// Shared upstream HTTP transport for provider calls.
+//
+// The default global dispatcher keeps sockets alive for only ~4s, so every
+// agent turn — separated by tens of seconds of model thinking — pays a fresh
+// TCP+TLS handshake (typically 100-500ms of TTFB). A dedicated Agent with a
+// long keep-alive keeps provider connections warm across turns, and `allowH2`
+// negotiates HTTP/2 where ALPN offers it (one multiplexed connection per
+// origin, HPACK header compression).
+//
+// Timeouts are owned by the proxy layer (TTFB + mid-stream idle budgets), so
+// undici's own headers/body timeouts are disabled here — its 300s default
+// body timeout would otherwise cut off multi-minute thinking streams.
+
+import { Agent, type Dispatcher } from 'undici';
+import { dlog } from '../utils/log.js';
+
+let agent: Agent | undefined;
+
+export function upstreamDispatcher(): Dispatcher {
+  if (!agent) {
+    agent = new Agent({
+      connections: 32,
+      // Sockets survive the gaps between agent turns instead of re-handshaking.
+      keepAliveTimeout: 120_000,
+      keepAliveMaxTimeout: 600_000,
+      // HTTP/2 to providers that offer it via ALPN. Opt-out if an upstream
+      // misbehaves on h2: ASX_PROXY_DISABLE_H2=1.
+      allowH2: !process.env.ASX_PROXY_DISABLE_H2,
+      // The proxy owns request-header (TTFB) and stream-idle budgets.
+      headersTimeout: 0,
+      bodyTimeout: 0,
+      connect: { timeout: 30_000 },
+    });
+  }
+  return agent;
+}
+
+/**
+ * `fetch` pinned to the shared dispatcher — use for any provider-API call
+ * (model refresh, quota checks) so those requests also keep the pool warm.
+ */
+export const providerFetch: typeof fetch = (input, init) =>
+  fetch(input, { ...(init || {}), dispatcher: upstreamDispatcher() } as RequestInit);
+
+/** Default upstream origins per provider, used for connection prewarming.
+ * Cursor is absent on purpose: its agent RPC rides the pooled node http2
+ * session (acquireH2Session), not this dispatcher. */
+export const PROVIDER_ORIGINS: Record<string, string[]> = {
+  claude: ['https://api.anthropic.com'],
+  codex: ['https://chatgpt.com'],
+  grok: ['https://cli-chat-proxy.grok.com', 'https://api.x.ai'],
+  zai: ['https://api.z.ai'],
+  agy: ['https://generativelanguage.googleapis.com'],
+  gemini: ['https://generativelanguage.googleapis.com'],
+  devin: ['https://server.codeium.com'],
+};
+
+/**
+ * Establish TCP+TLS(+h2) to an origin ahead of the first real request so the
+ * pooled connection is warm. Fire-and-forget: a failed prewarm only means the
+ * first request pays the handshake itself.
+ */
+export function prewarmUpstream(origin: string): void {
+  fetch(origin, { method: 'HEAD', dispatcher: upstreamDispatcher() } as RequestInit)
+    .then((res) => { res.body?.cancel().catch(() => {}); })
+    .catch((e) => { dlog(`[asx-proxy] prewarm ${origin} failed: ${e?.message || e}`); });
+}
+
+/** Prewarm the upstream origins for a set of provider ids. */
+export function prewarmProviderOrigins(providers: Iterable<string>): void {
+  const seen = new Set<string>();
+  for (const p of providers) {
+    for (const origin of PROVIDER_ORIGINS[p.toLowerCase()] || []) {
+      if (seen.has(origin)) continue;
+      seen.add(origin);
+      prewarmUpstream(origin);
+    }
+  }
+}

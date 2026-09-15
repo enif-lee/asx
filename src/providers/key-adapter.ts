@@ -1,6 +1,6 @@
 import { addAccount, setActive } from '../storage/account-store.js';
 import { writeVaultCredential } from '../docker/credentials.js';
-import { renderUsageBar, formatReset, elapsedFromRange } from '../utils/bar.js';
+import { renderUsageBar, formatReset, elapsedFromRange, toMs } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 import { getGrokVersion } from '../utils/platform.js';
 import type { ProviderAdapter } from './base.js';
@@ -78,36 +78,97 @@ async function grokRefreshGrant(entry: any): Promise<{ token: string; refreshTok
   };
 }
 
-function parsePercent(value: any): number | null {
-  const n = typeof value === 'number' ? value : Number.parseFloat(String(value ?? ''));
-  if (!Number.isFinite(n)) return null;
-  return n <= 1 && !String(value).trim().endsWith('%') ? n * 100 : n;
+function zaiNum(v: any): number | null {
+  const n = typeof v === 'number' ? v : Number.parseFloat(String(v ?? ''));
+  return Number.isFinite(n) ? n : null;
 }
 
 export interface ZaiQuotaWindow {
-  remainingPct: number;
+  label: string;          // '5h' | '7d' | 'web/mo' | 'tokens' | <lowercased unknown type>
   usedPct: number;
-  resetsAt?: string;
+  remainingPct: number;
+  resetsAt?: string;      // ISO 8601
+  windowSecs?: number;    // nominal window length, for elapsed/pace shading
+}
+
+// Live payloads carry `unit`/`number` bucket codes: unit 3 / number 5 is the
+// 5-hour rolling token window, unit 6 / number 1 the 7-day token window, and
+// TIME_LIMIT is the monthly web-search/reader/zread call budget. Older
+// responses name token rows TOKENS_LIMIT; newer ones say CREDIT_LIMIT.
+const ZAI_TOKEN_TYPES = new Set(['TOKENS_LIMIT', 'CREDIT_LIMIT']);
+const ZAI_WINDOW_SECS: Record<string, number> = { '5h': 5 * 3600, '7d': 7 * 86400, 'web/mo': 30 * 86400 };
+
+function zaiWindowLabel(limit: any): string | null {
+  const type = limit?.type;
+  if (type === 'TIME_LIMIT') return 'web/mo';
+  if (ZAI_TOKEN_TYPES.has(type)) {
+    if (limit?.unit === 3 || limit?.number === 5) return '5h';
+    if (limit?.unit === 6 || limit?.number === 1) return '7d';
+    return 'tokens';
+  }
+  return typeof type === 'string' && type ? type.toLowerCase() : null;
+}
+
+// nextResetTime is epoch ms in live payloads; older fixtures used ISO strings.
+function zaiResetToIso(v: any): string | undefined {
+  const ms = toMs(v);
+  return ms == null ? undefined : new Date(ms).toISOString();
+}
+
+// Z.AI `percentage` is percent *used* — verified against live counts
+// (usage=2000, currentValue=1653, percentage=82). Prefer explicit counts when
+// the entry carries them; the raw 0-100 percentage is the sparse-shape
+// fallback (never parsePercent: `1` is 1%, not a 0-1 fraction).
+function zaiUsedPct(l: any): number | null {
+  const limit = zaiNum(l?.usage);
+  if (limit != null && limit > 0) {
+    const cur = zaiNum(l?.currentValue);
+    if (cur != null) return Math.max(0, Math.min(100, (cur / limit) * 100));
+    const rem = zaiNum(l?.remaining);
+    if (rem != null) return Math.max(0, Math.min(100, ((limit - rem) / limit) * 100));
+  }
+  const pct = zaiNum(l?.percentage);
+  return pct == null ? null : Math.max(0, Math.min(100, pct));
+}
+
+function zaiLimitToWindow(l: any): ZaiQuotaWindow | null {
+  const usedPct = zaiUsedPct(l);
+  const label = zaiWindowLabel(l);
+  if (usedPct == null || label == null) return null;
+  return {
+    label,
+    usedPct,
+    remainingPct: Math.max(0, 100 - usedPct),
+    resetsAt: zaiResetToIso(l?.nextResetTime),
+    windowSecs: ZAI_WINDOW_SECS[label],
+  };
+}
+
+/** Every quota window in the monitor payload, shortest window first. */
+export function zaiQuotasFromMonitorPayload(payload: any): ZaiQuotaWindow[] {
+  const limits = payload?.data?.limits || payload?.limits || [];
+  if (!Array.isArray(limits)) return [];
+  const order = ['5h', '7d', 'web/mo', 'tokens'];
+  return limits
+    .map(zaiLimitToWindow)
+    .filter((w): w is ZaiQuotaWindow => w != null)
+    .sort((a, b) => {
+      const ia = order.indexOf(a.label), ib = order.indexOf(b.label);
+      return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);
+    });
 }
 
 /**
- * Z.AI monitor `percentage` is remaining quota, not consumed.
- * Convert at this boundary so CLI bars and gateway windows share one mapping.
+ * Quota-exhausted errors (1308/1310/1316-1321) embed the reset timestamp in
+ * the message ("... resets at <ts>" / next_flush_time). Extract it so callers
+ * can say when to retry. Returns ISO 8601, undefined when absent.
  */
-export function mapZaiRemainingToUsed(tokenLimit: any): ZaiQuotaWindow | null {
-  const remainingPct = parsePercent(tokenLimit?.percentage);
-  if (remainingPct == null) return null;
-  const usedPct = Math.max(0, Math.min(100, 100 - remainingPct));
-  const resetsAt = typeof tokenLimit?.nextResetTime === 'string' && tokenLimit.nextResetTime
-    ? tokenLimit.nextResetTime
-    : undefined;
-  return { remainingPct, usedPct, resetsAt };
-}
-
-export function zaiQuotaFromMonitorPayload(payload: any): ZaiQuotaWindow | null {
-  const limits = payload?.data?.limits || payload?.limits || [];
-  const tokenLimit = Array.isArray(limits) ? limits.find((x: any) => x?.type === 'TOKENS_LIMIT') : null;
-  return mapZaiRemainingToUsed(tokenLimit);
+export function zaiErrorResetAt(body: string): string | undefined {
+  if (!body) return undefined;
+  const m = /(?:next_flush_time|reset(?:s|ting)?\s*(?:at|time|on)?)[^0-9]{0,20}(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\d{10,13})/i.exec(body);
+  if (!m) return undefined;
+  const ms = toMs(/^\d+$/.test(m[1]) ? Number(m[1]) : m[1]);
+  return ms == null ? undefined : new Date(ms).toISOString();
 }
 
 /** Parse an xAI amount which may be a number, a numeric string, or `{ val }`. */
@@ -241,7 +302,8 @@ async function testZaiKey(key: string): Promise<void> {
   });
   if (!res.ok) {
     const detail = (await res.text().catch(() => '')).slice(0, 240);
-    throw new Error(`ZAI endpoint test failed (${res.status} ${res.statusText}${detail ? `: ${detail}` : ''})`);
+    const reset = zaiErrorResetAt(detail);
+    throw new Error(`ZAI endpoint test failed (${res.status} ${res.statusText}${reset ? `, resets ${reset}` : ''}${detail ? `: ${detail}` : ''})`);
   }
 }
 
@@ -330,14 +392,18 @@ async function fetchZaiQuotas(accountName: string): Promise<Array<{
       },
     });
     if (!res.ok) return [];
-    const q = zaiQuotaFromMonitorPayload(await res.json());
-    if (!q) return [];
-    return [{
-      label: '5h',
-      used: q.usedPct,
+    const windows = zaiQuotasFromMonitorPayload(await res.json());
+    return windows.map((w) => ({
+      label: w.label,
+      used: w.usedPct,
       limit: 100,
-      resetsAt: q.resetsAt,
-    }];
+      resetsAt: w.resetsAt,
+      // Approximate start = reset − nominal window. Only used for pace shading;
+      // the 5h bucket is a rolling window so its true start is per-consumption.
+      windowStart: w.resetsAt && w.windowSecs
+        ? new Date(toMs(w.resetsAt)! - w.windowSecs * 1000).toISOString()
+        : undefined,
+    }));
   } catch {
     return [];
   }
@@ -440,13 +506,23 @@ export function createKeyAdapter(provider: string): ProviderAdapter {
               'Content-Type': 'application/json',
             },
           });
-          if (!res.ok) return `ZAI usage fetch failed: ${res.status}`;
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            const hint = zaiErrorResetAt(errBody);
+            return `ZAI usage fetch failed: ${res.status}${hint ? ` (resets ${hint})` : ''}`;
+          }
 
           const payload: any = await res.json();
-          const q = zaiQuotaFromMonitorPayload(payload);
-          if (!q) return 'ZAI usage (no token quota returned)';
-          const reset = q.resetsAt ? formatReset(q.resetsAt) : '';
-          return `5h: ${renderUsageBar(q.usedPct)} used ${q.usedPct.toFixed(1)}%${reset ? ` - ${reset}` : ''}`;
+          const windows = zaiQuotasFromMonitorPayload(payload);
+          if (windows.length === 0) return 'ZAI usage (no token quota returned)';
+          const lines: string[] = [];
+          const level = payload?.data?.level;
+          if (typeof level === 'string' && level) lines.push(`plan: ${level}`);
+          for (const w of windows) {
+            const reset = w.resetsAt ? formatReset(w.resetsAt) : '';
+            lines.push(`${w.label}: ${renderUsageBar(w.usedPct)} used ${w.usedPct.toFixed(1)}%${reset ? ` - ${reset}` : ''}`);
+          }
+          return lines.join('\n');
         }
 
         // generic key provider - minimal info

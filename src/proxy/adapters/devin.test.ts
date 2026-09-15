@@ -110,6 +110,28 @@ describe('pickBackend grok + devin', () => {
     expect(devinToolsFromCommon(undefined)).toBeUndefined();
   });
 
+  it('sends a Devin effort variant on f21 instead of a collapsed picker base', () => {
+    const built = pickBackend('devin')!.buildRequest({ ...devinReq, model: 'grok-4-6' }, TOML);
+    const req = (built.body as Uint8Array).slice(5);
+    expect(topStrings(req, 21)).toEqual(['grok-4-6-medium']);
+    const swe = pickBackend('devin')!.buildRequest({ ...devinReq, model: 'swe-2' }, TOML);
+    expect(topStrings((swe.body as Uint8Array).slice(5), 21)).toEqual(['swe-2-medium']);
+  });
+
+  it('honors request reasoningEffort on the Devin f21 variant', () => {
+    const built = pickBackend('devin')!.buildRequest({
+      ...devinReq, model: 'grok-4-6', reasoningEffort: 'low',
+    }, TOML);
+    expect(topStrings((built.body as Uint8Array).slice(5), 21)).toEqual(['grok-4-6-low']);
+  });
+
+  it('snaps SWE 2 low onto a variant Devin accepts', () => {
+    const built = pickBackend('devin')!.buildRequest({
+      ...devinReq, model: 'swe-2', reasoningEffort: 'low',
+    }, TOML);
+    expect(topStrings((built.body as Uint8Array).slice(5), 21)).toEqual(['swe-2-medium']);
+  });
+
   it('round-trips the encoded request through the proto decoder', () => {
     const bytes = encodeDevinChatRequest(
       { model: 'swe-1-7-lightning', system: 's', messages: [{ role: 'user', content: 'hey' }], stream: true },
@@ -119,6 +141,46 @@ describe('pickBackend grok + devin', () => {
     expect(topStrings(bytes, 21)).toEqual(['swe-1-7-lightning']);
     expect(fieldVarint(bytes, 7)).toBe(5);
     expect(fieldVarint(bytes, 20)).toBe(1);
+  });
+
+  it('parses proto ChatMessageResponse tool calls on f6', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const call = Buffer.concat([
+      encodeField(1, 2, 'functions.read:0'),
+      encodeField(2, 2, 'read'),
+      encodeField(3, 2, '{"path":"package.json"}'),
+    ]);
+    const payload = Buffer.concat([
+      encodeField(9, 2, 'calling read'),
+      encodeField(6, 2, call),
+    ]);
+    const evs = [...parser.push(frameMessage(payload)), ...parser.flush()];
+    expect(evs.filter((e) => e.type === 'tool_call')).toEqual([{
+      type: 'tool_call',
+      id: 'functions.read:0',
+      name: 'read',
+      arguments: '{"path":"package.json"}',
+    }]);
+    expect(evs.some((e) => e.type === 'done')).toBe(true);
+  });
+
+  it('streams Claude-style f6 tool argument shards into tool_call_delta', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const start = Buffer.concat([
+      encodeField(1, 2, 'toolu_01abc'),
+      encodeField(2, 2, 'read'),
+    ]);
+    const evs = [
+      ...parser.push(frameMessage(Buffer.concat([encodeField(6, 2, start)]))),
+      ...parser.push(frameMessage(Buffer.concat([encodeField(6, 2, Buffer.concat([encodeField(3, 2, '{"file_path":"package')]))]))),
+      ...parser.push(frameMessage(Buffer.concat([encodeField(6, 2, Buffer.concat([encodeField(3, 2, '.json"}')]))]))),
+      ...parser.flush(),
+    ];
+    expect(evs.filter((e) => e.type === 'tool_call_delta')).toEqual([
+      { type: 'tool_call_delta', index: 0, id: 'toolu_01abc', name: 'read' },
+      { type: 'tool_call_delta', index: 0, argsDelta: '{"file_path":"package' },
+      { type: 'tool_call_delta', index: 0, argsDelta: '.json"}' },
+    ]);
   });
 
   it('parses proto ChatMessageResponse frames (f9 thinking, f3 answer)', () => {
@@ -145,5 +207,55 @@ describe('pickBackend grok + devin', () => {
     header[4] = payload.length;
     const evs = [...parser.push(header), ...parser.push(payload), ...parser.flush()];
     expect(evs.some((e) => e.type === 'error' && String((e as any).message).includes('resource_exhausted'))).toBe(true);
+  });
+
+  it('emits done on a clean Connect end trailer without waiting for socket close', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const text = frameMessage(encodeField(3, 2, 'PONG'));
+    const trailer = new Uint8Array(5);
+    trailer[0] = 0x02;
+    trailer[4] = 2; // "{}"
+    const evs = [
+      ...parser.push(text),
+      ...parser.push(trailer),
+      ...parser.push(new TextEncoder().encode('{}')),
+    ];
+    // The trailer completes the RPC — done arrives on push, before flush(),
+    // so a server that lingers the response open cannot stall the turn.
+    expect(evs.some((e) => e.type === 'done')).toBe(true);
+    expect(parser.flush().filter((e) => e.type === 'done')).toHaveLength(0);
+    expect(evs.filter((e) => e.type === 'done')).toHaveLength(1);
+  });
+
+  it('reuses a stable session id across turns of one conversation', () => {
+    const a = encodeDevinChatRequest(
+      { model: 'swe-2', messages: [{ role: 'user', content: 'analyze this project' }], stream: true },
+      'k', 'swe-2-medium',
+    );
+    const b = encodeDevinChatRequest(
+      { model: 'swe-2', messages: [
+        { role: 'user', content: 'analyze this project' },
+        { role: 'assistant', content: 'analysis…' },
+        { role: 'user', content: 'continue' },
+      ], stream: true },
+      'k', 'swe-2-medium',
+    );
+    expect(topStrings(a, 16)).toEqual(topStrings(b, 16));
+    const other = encodeDevinChatRequest(
+      { model: 'swe-2', messages: [{ role: 'user', content: 'different chat' }], stream: true },
+      'k', 'swe-2-medium',
+    );
+    expect(topStrings(other, 16)).not.toEqual(topStrings(a, 16));
+  });
+
+  it('does not duplicate the system prompt into the flat transcript', () => {
+    const bytes = encodeDevinChatRequest(
+      { model: 'swe-2', system: 'be brief', messages: [{ role: 'user', content: 'hi' }], stream: true },
+      'k', 'swe-2-medium',
+    );
+    expect(topStrings(bytes, 2)).toEqual(['be brief']);
+    const msgs = decodeFields(bytes).filter((f) => f.field === 3 && f.wire === 2);
+    expect(msgs).toHaveLength(1);
+    expect(fieldString(msgs[0].value as Uint8Array, 3)).toBe('hi');
   });
 });

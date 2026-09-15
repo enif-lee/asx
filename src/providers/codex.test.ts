@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   stored: JSON.stringify({ tokens: { access_token: 'expired', refresh_token: 'refresh' } }),
-  refreshed: JSON.stringify({ email: 'fresh@example.com', tokens: { access_token: 'fresh', refresh_token: 'refresh' } }),
+  refreshed: JSON.stringify({ tokens: { access_token: 'fresh', refresh_token: 'refresh' } }),
   vaultRead: null as string | null,
   vaultUser: 'personal.codex',
   execCalls: [] as Array<{ cmd: string[]; user?: string }>,
@@ -41,7 +41,6 @@ describe('codex login command', () => {
   it('exposes no host snapshot APIs', () => {
     expect(codexAdapter.loadCurrent).toBeUndefined();
     expect(codexAdapter.getCurrentCredential).toBeUndefined();
-    expect(codexAdapter.getCurrentEmail).toBeUndefined();
     expect(codexAdapter.clearCurrent).toBeUndefined();
   });
 });

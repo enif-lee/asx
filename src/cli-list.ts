@@ -9,7 +9,6 @@ export interface ListFlags {
 export interface ListRowInput {
   provider: string;
   name: string;
-  email: string;
   vaultUser?: string;
   vaultLabel?: string;
   active: boolean;
@@ -31,19 +30,19 @@ export function vaultCell(row: ListRowInput): string {
 }
 
 /**
- * Default: Provider / Account / Email only.
+ * Default: Provider / Account only.
  * `-v`: add Vault.
  * `-s`: add Active.
  * `-u`: add Usage (unchanged meaning).
  */
 export function presentList(rows: ListRowInput[], flags: ListFlags = {}): ListPresentation {
-  const headers = ['Provider', 'Account', 'Email'];
+  const headers = ['Provider', 'Account'];
   if (flags.vault) headers.push('Vault');
   if (flags.system) headers.push('Active');
   if (flags.usage) headers.push('Usage');
 
   const cells = rows.map((r) => {
-    const row = [r.provider, r.name, r.email];
+    const row = [r.provider, r.name];
     if (flags.vault) row.push(vaultCell(r));
     if (flags.system) {
       row.push(r.active ? '*' : '');

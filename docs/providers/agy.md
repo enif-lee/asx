@@ -9,7 +9,7 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 - Gemini Interactions / 실시간 WebSocket은 하네스가 안 치므로 구현하지 않는다 (`PROXY_PROTOCOL` 범위 밖).
 - `thought: true` 텍스트 파트는 사용자에게 보이는 콘텐츠가 아니다. COMMON `thinking`으로 올리고 `content` fallback에는 넣지 않는다.
 - `google_search` 등 Gemini builtin은 function schema로 위장하면 실패한다. `native.kind = 'web_search' | 'gemini_builtin'`.
-- 쿼터 API가 없다. `getUsage`는 세션(email / token expiry / 마스킹된 키)만 보여 주고 `getQuotas`는 없다.
+- 쿼터 API가 없다. `getUsage`는 세션(token expiry / 마스킹된 키)만 보여 주고 `getQuotas`는 없다.
 - `isExpired`는 항상 false, `refresh` 미구현.
 - macOS에서 `agy`가 `security`를 호출하므로 launch는 격리 HOME + stub을 넣는다.
 
@@ -19,7 +19,6 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 |---|---|
 | 소스 우선순위 | **vault-only**: 컨테이너 `/home/<u>/.gemini/oauth_creds.json` 또는 API key. host Keychain/파일/env는 읽지 않음 |
 | 로그인 | `asx login agy`는 Gemini API key 프롬프트(키는 컨테이너에만 저장). vault OAuth plan은 `agy auth login`도 실행할 수 있다 |
-| User | vault credential의 `id_token` JWT `email` |
 
 구현: `src/providers/agy.ts`.
 

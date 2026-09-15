@@ -3,7 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { dlog } from '../utils/log.js';
 import { backendChoices, refreshBackendChoices } from './models.js';
+import { slugPresentedModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
+import {
+  isAsxScratchPath,
+  overlayJsonObject,
+  overlayToml,
+  readJsonFile,
+  readTextIfExists,
+  resolveUserHarnessHome,
+  shareHarnessHome,
+  writeJsonFile,
+} from './harness-home.js';
 
 /** Process-temp scratch when the caller omitted tmpDir. Not a persistent profile home. */
 function scratchAgentHome(provider: string): string {
@@ -26,6 +37,7 @@ export async function injectProxyEndpoint(
   backendProvider?: string,
   backendCredential?: string,
   modelIds?: string[],
+  modelAliases?: Map<string, string>,
 ): Promise<void> {
   const prov = sourceProvider.toLowerCase();
   const backend = (backendProvider || prov).toLowerCase();
@@ -37,7 +49,7 @@ export async function injectProxyEndpoint(
     : backendChoices(backend);
 
   if (prov === 'codex') {
-    await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+    await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id), modelAliases);
   } else if (prov.includes('claude')) {
     await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir);
   } else if (prov === 'grok') {
@@ -49,58 +61,71 @@ export async function injectProxyEndpoint(
   } else if (prov === 'cursor' || prov === 'cursor-agent') {
     injectCursorProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'devin') {
-    injectDevinProxy(tmpDir, proxyBaseUrl, env);
+    injectDevinProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   }
 }
 
-async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
-  // Determine the private CODEX_HOME we control
+async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[], modelAliases?: Map<string, string>) {
+  const userHome = resolveUserHarnessHome(env, 'CODEX_HOME', '.codex');
   let codexHome = env.CODEX_HOME as string | undefined;
   if (!codexHome && tmpDir) {
     codexHome = path.join(tmpDir, 'codex');
   }
   if (!codexHome) {
     codexHome = scratchAgentHome('codex');
-    env.CODEX_HOME = codexHome;
   }
 
   env.CODEX_HOME = codexHome;
+  shareHarnessHome(userHome, codexHome);
+
   const cfgPath = path.join(codexHome, 'config.toml');
   const catalogPath = path.join(codexHome, 'models.json');
-  fs.mkdirSync(codexHome, { recursive: true });
-
   const providerId = 'asx-proxy';
   const model = models[0] || 'asx-proxy';
-  // Important: Codex expects base_url to point to the root where /v1 or /responses lives.
-  // We follow opencodex convention: base_url ends with /v1, wire_api=responses.
   const base = proxyBaseUrl.replace(/\/+$/, '');
   env.ASX_PROXY_API_KEY = env.ASX_PROXY_API_KEY || 'asx-proxy-dummy';
 
-  // A clean, aggressive config that forces the proxy provider.
-  // We overwrite the file with a minimal reliable content for this isolated run.
-  const cleanConfig = `# ASX Proxy injected config for cross-provider execution
-# This file is inside a private CODEX_HOME for this run only.
-model = ${JSON.stringify(model)}
-model_provider = "${providerId}"
-model_catalog_json = ${JSON.stringify(catalogPath)}
-model_context_window = 200000
-model_auto_compact_token_limit = 160000
-model_supports_reasoning_summaries = false
-model_reasoning_summary = "none"
-
-[model_providers.${providerId}]
-name = "ASX Proxy"
-base_url = "${base}/v1"
-env_key = "ASX_PROXY_API_KEY"
-wire_api = "responses"
-requires_openai_auth = false
-`;
+  const q = (s: string) => JSON.stringify(s);
+  const merged = overlayToml(readTextIfExists(cfgPath), {
+    preamble: {
+      model: q(model),
+      model_provider: q(providerId),
+      model_catalog_json: q(catalogPath),
+      model_context_window: '200000',
+      model_auto_compact_token_limit: '160000',
+      model_supports_reasoning_summaries: 'false',
+      model_reasoning_summary: q('none'),
+      // Print/TUI analysis must be able to read the cwd without -b.
+      approval_policy: q('on-failure'),
+      approval_mode: q('on-failure'),
+      sandbox_mode: q('workspace-write'),
+    },
+    replaceTables: {
+      [`model_providers.${providerId}`]: {
+        name: q('ASX Proxy'),
+        base_url: q(`${base}/v1`),
+        env_key: q('ASX_PROXY_API_KEY'),
+        wire_api: q('responses'),
+        requires_openai_auth: 'false',
+      },
+    },
+  });
 
   try {
-    fs.writeFileSync(catalogPath, JSON.stringify({
-      models: models.map((m, i) => codexModelInfo(m, i, { provider: providerId, hidden: false })),
-    }, null, 2), { mode: 0o600 });
-    fs.writeFileSync(cfgPath, cleanConfig, { mode: 0o600 });
+    const entries = models.map((m, i) => codexModelInfo(m, i, { provider: providerId, hidden: false }));
+    // Hidden aliases keyed by the real model slug so spawn_agent's
+    // "Unknown model" validation accepts canonical ids (e.g. `gpt-5.6-terra`)
+    // the model invents, without polluting the /model picker.
+    const seen = new Set(models);
+    for (const m of models) {
+      const real = modelAliases?.get(m);
+      if (real && !seen.has(real)) {
+        seen.add(real);
+        entries.push(codexModelInfo(real, entries.length, { provider: providerId, hidden: true, visibility: 'hide' }));
+      }
+    }
+    fs.writeFileSync(catalogPath, JSON.stringify({ models: entries }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(cfgPath, merged, { mode: 0o600 });
     env.OPENAI_API_KEY = env.OPENAI_API_KEY || 'asx-proxy-dummy';
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
       auth_mode: 'apikey',
@@ -126,6 +151,11 @@ function slotRank(id: string): number {
   if (/^claude/i.test(rest)) return 3;
   if (/^gemini/i.test(rest)) return 4;
   return 8;
+}
+
+/** Session default: skip Fable so older Claude Code CLIs can start. */
+export function pickClaudeDefaultModel(ids: string[]): string | undefined {
+  return ids.find((id) => !/fable/i.test(id)) || ids[0];
 }
 
 /** Prefer one model per account so grok/glm get a slot, then fill from the rest. */
@@ -157,18 +187,47 @@ export function pickClaudeSlotModels(ids: string[], n = CLAUDE_MODEL_SLOTS.lengt
   return slots;
 }
 
+/** Copy ~/.claude.json into the scratch config dir without oauth secrets. */
+function seedClaudeJson(tmpDir: string, env: NodeJS.ProcessEnv): void {
+  const dest = path.join(tmpDir, '.claude.json');
+  if (fs.existsSync(dest)) return;
+  const home = (env.HOME && !isAsxScratchPath(env.HOME)) ? env.HOME : '';
+  const src = home ? path.join(home, '.claude.json') : '';
+  let base: Record<string, unknown> = {};
+  if (src && fs.existsSync(src)) {
+    const parsed = readJsonFile(src);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      base = { ...(parsed as Record<string, unknown>) };
+    }
+  }
+  delete base.oauthAccount;
+  delete base.claudeAiOauth;
+  writeJsonFile(dest, overlayJsonObject(base, { hasCompletedOnboarding: true }));
+}
+
 async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, models: string[], tmpDir?: string) {
-  // Isolate Claude's config home so auth status does not read the user's real ~/.claude / Keychain.
+  // Isolate Claude's config home so auth status does not read the user's real Keychain.
+  // Sessions / hooks / plugins / skills are symlinked from ~/.claude for continuity.
+  const userHome = resolveUserHarnessHome(env, 'CLAUDE_CONFIG_DIR', '.claude');
   if (tmpDir) {
     env.CLAUDE_CONFIG_DIR = tmpDir;
-    fs.mkdirSync(tmpDir, { recursive: true });
-    try { fs.chmodSync(tmpDir, 0o700); } catch {}
+    shareHarnessHome(userHome, tmpDir);
+    seedClaudeJson(tmpDir, env);
     try {
       fs.writeFileSync(path.join(tmpDir, '.credentials.json'), JSON.stringify({
         claudeAiOauth: { accessToken: 'asx-proxy-dummy' },
       }), { mode: 0o600 });
     } catch {}
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    writeJsonFile(settingsPath, overlayJsonObject(readJsonFile(settingsPath), {
+      permissions: {
+        defaultMode: 'acceptEdits',
+        allow: ['Read', 'Glob', 'Grep', 'Bash'],
+      },
+    }));
   }
+  // Headless -p has no TTY to approve reads; acceptEdits lets analysis work.
+  if (!env.CLAUDE_CODE_PERMISSION_MODE) env.CLAUDE_CODE_PERMISSION_MODE = 'acceptEdits';
   // Claude Code respects ANTHROPIC_BASE_URL for all model calls.
   // We point it at our proxy. Auth is handled inside proxy using target cred.
   env.ANTHROPIC_BASE_URL = proxyBaseUrl.replace(/\/$/, '');
@@ -188,52 +247,72 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   if (models.length > slots.length) {
     dlog(`[asx-proxy] ${models.length - slots.length} extra backend model(s) via gateway /v1/models`);
   }
-  // Default the session to the first backend model instead of Claude's built-in Opus.
-  if (models[0] && !env.ANTHROPIC_MODEL) env.ANTHROPIC_MODEL = models[0];
+  // Default the session to a non-Fable backend model. Claude Code <2.1.251
+  // rejects Fable 5.1 before the first turn.
+  const sessionModel = pickClaudeDefaultModel(models);
+  if (sessionModel && !env.ANTHROPIC_MODEL) env.ANTHROPIC_MODEL = sessionModel;
   // Also help openai-shim paths if claude is in shim mode
   env.OPENAI_BASE_URL = proxyBaseUrl;
 }
 
 async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
+  const userHome = resolveUserHarnessHome(env, 'GROK_HOME', '.grok');
   let grokHome = env.GROK_HOME as string | undefined;
   if (!grokHome && tmpDir) {
     grokHome = path.join(tmpDir, 'grok');
   }
   if (!grokHome) {
     grokHome = scratchAgentHome('grok');
-    env.GROK_HOME = grokHome;
   }
 
   env.GROK_HOME = grokHome;
-  fs.mkdirSync(grokHome, { recursive: true });
+  env.GROK_PROMPT_SUGGESTIONS = '0';
+  shareHarnessHome(userHome, grokHome);
 
   const base = proxyBaseUrl.replace(/\/+$/, '');
 
-  // Custom-model config (verified grok 0.2.x schema). grok appends /chat/completions to base_url,
-  // so base_url must include /v1. api_key here is a dummy; real backend auth lives in the proxy.
-  // permission_mode=always-approve + api_key means headless `grok -p` needs no login/auth.json.
-  // One entry per selectable backend model — grok's picker (Ctrl+M, /model, `-m`) lists them all;
-  // the chosen id is sent back and the proxy maps it to the real upstream. Keys are quoted since
-  // model ids contain dots, which are TOML table-path separators otherwise.
+  // Copy user config.toml then pin virtual models. grok 1.0 always lists
+  // first-party grok-4.6 / grok-4.5; those ignore [model.*] overlays and hit
+  // cli-chat-proxy with session auth. allowed_models blocks that path.
   const list = models.length ? models : ['asx-proxy'];
-  const entries = list.map((m) => `[model."${m}"]
-model = "${m}"
-base_url = "${base}/v1"
-name = "${m}"
-api_backend = "chat_completions"
-api_key = "asx-proxy-dummy"
-context_window = 200000
-`).join('\n');
-  const configContent = `# ASX Proxy injected config for cross-provider execution
-[models]
-default = "${list[0]}"
-
-[ui]
-permission_mode = "always-approve"
-
-${entries}`;
+  const q = (s: string) => JSON.stringify(s);
+  // Header inner name is model."id" — q(m) already includes the quotes.
+  const modelTables: Record<string, Record<string, string>> = {};
+  for (const m of list) {
+    modelTables[`model.${q(m)}`] = {
+      model: q(m),
+      base_url: q(`${base}/v1`),
+      name: q(m),
+      api_backend: q('chat_completions'),
+      api_key: q('asx-proxy-dummy'),
+      context_window: '200000',
+    };
+  }
 
   const cfgPath = path.join(grokHome, 'config.toml');
+  const configContent = overlayToml(readTextIfExists(cfgPath), {
+    tables: {
+      models: {
+        default: q(list[0]),
+        allowed_models: `[${list.map(q).join(', ')}]`,
+        // Title/recap/search/fork otherwise keep first-party grok-4.x and
+        // hit cli-chat-proxy without auth — that aborts the session after turn 1.
+        session_summary: q(list[0]),
+        web_search: q(list[0]),
+        image_description: q(list[0]),
+        prompt_suggestion: q(list[0]),
+      },
+      ui: {
+        permission_mode: q('always-approve'),
+        fork_secondary_model: q(list[0]),
+        // Ghost-text completions after every turn hit the same thinking
+        // model and come back content-empty → Grok "Empty response".
+        prompt_suggestions: 'false',
+      },
+    },
+    replaceTables: modelTables,
+  });
+
   try {
     fs.writeFileSync(cfgPath, configContent, { mode: 0o600 });
     dlog(`[asx-proxy] Injected Grok config at ${cfgPath}`);
@@ -253,14 +332,14 @@ async function injectPiProxy(
   env: NodeJS.ProcessEnv,
   models: string[],
 ): Promise<void> {
+  const userHome = resolveUserHarnessHome(env, 'PI_CODING_AGENT_DIR', path.join('.pi', 'agent'));
   let agentDir = env.PI_CODING_AGENT_DIR as string | undefined;
   if (!agentDir && tmpDir) agentDir = path.join(tmpDir, 'pi-agent');
   if (!agentDir) {
     agentDir = scratchAgentHome('pi');
   }
   env.PI_CODING_AGENT_DIR = agentDir;
-  fs.mkdirSync(agentDir, { recursive: true });
-  try { fs.chmodSync(agentDir, 0o700); } catch {}
+  shareHarnessHome(userHome, agentDir);
 
   const base = proxyBaseUrl.replace(/\/+$/, '');
   // Pi openai-completions clients append paths like /chat/completions to baseUrl;
@@ -294,22 +373,18 @@ async function injectPiProxy(
     },
   };
 
-  const settingsDoc = {
-    defaultProvider: 'asx-proxy',
-    defaultModel,
-    // Avoid interactive trust prompts in isolated cross-provider homes.
-    defaultProjectTrust: 'always',
-  };
-
   try {
     const modelsPath = path.join(agentDir, 'models.json');
     const settingsPath = path.join(agentDir, 'settings.json');
-    // Empty auth.json: models.json apiKey satisfies custom-provider auth for pi.
     const authPath = path.join(agentDir, 'auth.json');
-    fs.writeFileSync(modelsPath, JSON.stringify(modelsDoc, null, 2), { mode: 0o600 });
-    fs.writeFileSync(settingsPath, JSON.stringify(settingsDoc, null, 2), { mode: 0o600 });
+    writeJsonFile(modelsPath, modelsDoc);
+    writeJsonFile(settingsPath, overlayJsonObject(readJsonFile(settingsPath), {
+      defaultProvider: 'asx-proxy',
+      defaultModel,
+      defaultProjectTrust: 'always',
+    }));
     if (!fs.existsSync(authPath)) {
-      fs.writeFileSync(authPath, '{}', { mode: 0o600 });
+      fs.writeFileSync(authPath, '{}\n', { mode: 0o600 });
     }
     dlog(`[asx-proxy] Injected Pi models.json at ${modelsPath}`);
     dlog(`[asx-proxy] baseUrl=${baseUrl} defaultModel=${defaultModel} models=[${list.join(', ')}]`);
@@ -335,7 +410,9 @@ function resolveOnPath(cmd: string, pathEnv: string | undefined, skipDir?: strin
 }
 
 async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
-  // Isolate from the user's ~/.gemini and macOS Keychain (go-keyring shells out to `security`).
+  const userHome = (env.HOME && !isAsxScratchPath(env.HOME)) ? env.HOME : undefined;
+  const userAgy = userHome ? path.join(userHome, '.gemini', 'antigravity-cli') : undefined;
+  const userGemini = userHome ? path.join(userHome, '.gemini') : undefined;
   const agyHome = tmpDir || scratchAgentHome('agy');
   env.HOME = agyHome;
   delete env.GOOGLE_APPLICATION_CREDENTIALS;
@@ -343,7 +420,10 @@ async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, 
   delete env.AGY_ADC_AUTH;
 
   const settingsDir = path.join(agyHome, '.gemini', 'antigravity-cli');
+  const geminiDir = path.join(agyHome, '.gemini');
   const binDir = path.join(agyHome, 'bin');
+  shareHarnessHome(userGemini, geminiDir, { skip: ['antigravity-cli'] });
+  shareHarnessHome(userAgy, settingsDir);
   fs.mkdirSync(settingsDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   try { fs.chmodSync(settingsDir, 0o700); } catch {}
@@ -363,15 +443,14 @@ async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, 
   for (const id of list) {
     customModels[id] = { modelName: `gemini-api://${host}/models/${id}` };
   }
-  const settingsDoc = {
-    modelProvider: 'gemini',
-    model: defaultModel,
-    customModels,
-  };
-
   try {
     const settingsPath = path.join(settingsDir, 'settings.json');
-    fs.writeFileSync(settingsPath, JSON.stringify(settingsDoc, null, 2), { mode: 0o600 });
+    const prev = overlayJsonObject(readJsonFile(settingsPath), {
+      modelProvider: 'gemini',
+      model: defaultModel,
+    });
+    prev.customModels = { ...((prev.customModels as object) || {}), ...customModels };
+    writeJsonFile(settingsPath, prev);
 
     const catalogPath = path.join(settingsDir, 'asx-models.txt');
     fs.writeFileSync(catalogPath, list.map((id) => `${id}\t${id}`).join('\n') + '\n', { mode: 0o600 });
@@ -428,11 +507,18 @@ function injectCursorProxy(
   env: NodeJS.ProcessEnv,
   models: string[],
 ) {
+  const userHome = resolveUserHarnessHome(env, 'CURSOR_CONFIG_DIR', '.cursor');
   const home = tmpDir ? path.join(tmpDir, 'cursor') : scratchAgentHome('cursor');
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(home, 0o700); } catch {}
+  shareHarnessHome(userHome, home);
   env.CURSOR_CONFIG_DIR = home;
-  try { fs.writeFileSync(path.join(home, 'cli-config.json'), '{}\n'); } catch {}
+
+  const defaultModel = models[0] || 'asx-proxy';
+  const cfgPath = path.join(home, 'cli-config.json');
+  writeJsonFile(cfgPath, overlayJsonObject(readJsonFile(cfgPath), {
+    model: { modelId: defaultModel, displayModelId: defaultModel, displayName: defaultModel, displayNameShort: defaultModel },
+    selectedModel: { modelId: defaultModel },
+    hasChangedDefaultModel: true,
+  }));
 
   const base = proxyBaseUrl.replace(/\/+$/, '');
   const v1 = `${base}/v1`;
@@ -449,19 +535,43 @@ function injectCursorProxy(
 }
 
 /** Devin CLI — isolate XDG home and point api_server_url at the gateway Connect-RPC surface. */
-function injectDevinProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv) {
+function injectDevinProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
   const xdg = tmpDir ? path.join(tmpDir, 'xdg') : scratchAgentHome('devin-xdg');
   const dataDir = path.join(xdg, 'devin');
-  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const userXdg = (env.XDG_DATA_HOME && !isAsxScratchPath(env.XDG_DATA_HOME))
+    ? env.XDG_DATA_HOME
+    : ((env.HOME && !isAsxScratchPath(env.HOME)) ? path.join(env.HOME, '.local', 'share') : undefined);
+  const userDevin = userXdg ? path.join(userXdg, 'devin') : undefined;
+  shareHarnessHome(userDevin, dataDir, { override: [] });
   env.XDG_DATA_HOME = xdg;
+  const userConfigHome = (env.XDG_CONFIG_HOME && !isAsxScratchPath(env.XDG_CONFIG_HOME))
+    ? env.XDG_CONFIG_HOME
+    : ((env.HOME && !isAsxScratchPath(env.HOME)) ? path.join(env.HOME, '.config') : undefined);
+  const configHome = tmpDir ? path.join(tmpDir, 'xdg-config') : scratchAgentHome('devin-xdg-config');
+  shareHarnessHome(userConfigHome ? path.join(userConfigHome, 'devin') : undefined, path.join(configHome, 'devin'));
+  env.XDG_CONFIG_HOME = configHome;
+  const cacheHome = tmpDir ? path.join(tmpDir, 'xdg-cache') : scratchAgentHome('devin-xdg-cache');
+  env.XDG_CACHE_HOME = cacheHome;
+  const defaultModel = slugPresentedModelId(models[0] || 'asx-proxy');
+  env.DEVIN_MODEL = defaultModel;
+  // Print mode rejects unconfirmed tools. `auto` only allows read-only, so
+  // analysis (`find_file_by_name` / `exec`) dies. Match Grok always-approve.
+  if (!env.DEVIN_PERMISSION_MODE) env.DEVIN_PERMISSION_MODE = 'dangerous';
+  const cfgPath = path.join(configHome, 'devin', 'config.json');
+  writeJsonFile(cfgPath, overlayJsonObject(readJsonFile(cfgPath), {
+    agent: { model: defaultModel },
+  }));
   const base = proxyBaseUrl.replace(/\/+$/, '');
   env.WINDSURF_API_SERVER_URL = base;
-  const toml = [
-    'windsurf_api_key = "asx-proxy-dummy"',
-    `api_server_url = ${JSON.stringify(base)}`,
-    '',
-  ].join('\n');
-  fs.writeFileSync(path.join(dataDir, 'credentials.toml'), toml, { mode: 0o600 });
-  dlog(`[asx-proxy] Injected devin credentials.toml api_server_url=${base}`);
+  // credentials.toml is auth — never symlink. Copy-overlay if the user file exists.
+  const credPath = path.join(dataDir, 'credentials.toml');
+  const merged = overlayToml(userDevin ? readTextIfExists(path.join(userDevin, 'credentials.toml')) : '', {
+    preamble: {
+      windsurf_api_key: '"asx-proxy-dummy"',
+      api_server_url: JSON.stringify(base),
+    },
+  });
+  fs.writeFileSync(credPath, merged, { mode: 0o600 });
+  dlog(`[asx-proxy] Injected devin credentials.toml api_server_url=${base} models=${models.length}`);
 }
 

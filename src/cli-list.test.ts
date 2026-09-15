@@ -5,7 +5,6 @@ const sample: ListRowInput[] = [
   {
     provider: 'codex',
     name: 'ed.codex',
-    email: 'ed@example.com',
     vaultUser: 'ed-codex',
     vaultLabel: 'vault:ed-codex',
     active: true,
@@ -14,7 +13,6 @@ const sample: ListRowInput[] = [
   {
     provider: 'zai',
     name: 'yano2413.zai',
-    email: '',
     vaultUser: 'yano2413-zai',
     vaultLabel: 'vault:yano2413-zai',
     active: false,
@@ -30,7 +28,7 @@ function dump(flags: Parameters<typeof presentList>[1]) {
 describe('asx list presentation flags', () => {
   it('omits vault text and Active markers without -v/-s', () => {
     const { headers, cells } = presentList(sample, {});
-    expect(headers).toEqual(['Provider', 'Account', 'Email']);
+    expect(headers).toEqual(['Provider', 'Account']);
     const text = dump({});
     expect(text).not.toMatch(/vault/i);
     expect(text).not.toContain('ed-codex');
@@ -44,9 +42,9 @@ describe('asx list presentation flags', () => {
 
   it('shows vault user/label only with -v', () => {
     const { headers, cells } = presentList(sample, { vault: true });
-    expect(headers).toEqual(['Provider', 'Account', 'Email', 'Vault']);
-    expect(cells[0][3]).toBe('ed-codex');
-    expect(cells[1][3]).toBe('yano2413-zai');
+    expect(headers).toEqual(['Provider', 'Account', 'Vault']);
+    expect(cells[0][2]).toBe('ed-codex');
+    expect(cells[1][2]).toBe('yano2413-zai');
     const text = dump({ vault: true });
     expect(text).toContain('ed-codex');
     expect(text).not.toContain('Active');
@@ -56,9 +54,9 @@ describe('asx list presentation flags', () => {
 
   it('shows Active column only with -s (no host-native System marker)', () => {
     const { headers, cells } = presentList(sample, { system: true });
-    expect(headers).toEqual(['Provider', 'Account', 'Email', 'Active']);
-    expect(cells[0][3]).toBe('*');
-    expect(cells[1][3]).toBe('');
+    expect(headers).toEqual(['Provider', 'Account', 'Active']);
+    expect(cells[0][2]).toBe('*');
+    expect(cells[1][2]).toBe('');
     const text = dump({ system: true });
     expect(text).not.toMatch(/vault:/);
     expect(text).not.toContain('ed-codex');
@@ -79,11 +77,11 @@ describe('asx list presentation flags', () => {
 
   it('keeps -u usage column independent of -v/-s', () => {
     const { headers, cells } = presentList(sample, { usage: true });
-    expect(headers).toEqual(['Provider', 'Account', 'Email', 'Usage']);
-    expect(cells[0][3]).toBe('5h: used 10.0%');
+    expect(headers).toEqual(['Provider', 'Account', 'Usage']);
+    expect(cells[0][2]).toBe('5h: used 10.0%');
     const both = presentList(sample, { vault: true, system: true, usage: true });
-    expect(both.headers).toEqual(['Provider', 'Account', 'Email', 'Vault', 'Active', 'Usage']);
-    expect(both.cells[0][3]).toBe('ed-codex');
-    expect(both.cells[0][5]).toBe('5h: used 10.0%');
+    expect(both.headers).toEqual(['Provider', 'Account', 'Vault', 'Active', 'Usage']);
+    expect(both.cells[0][2]).toBe('ed-codex');
+    expect(both.cells[0][4]).toBe('5h: used 10.0%');
   });
 });

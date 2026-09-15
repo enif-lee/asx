@@ -9,9 +9,14 @@ const titlePath = path.join(repoRoot, 'docs/assets/asx-title.svg');
 const swiftPath = path.join(repoRoot, 'desktop/main.swift');
 
 describe('menubar status icon', () => {
-  it('ships a compact [asx] SVG that is not the README title asset', () => {
+  it('ships a compact, font-independent switch mark with a matching embedded fallback', () => {
     const icon = fs.readFileSync(iconPath, 'utf8');
     const title = fs.readFileSync(titlePath, 'utf8');
+    const swift = fs.readFileSync(swiftPath, 'utf8');
+    const embedded = swift.match(/static let embeddedIconSVG = """\s*([\s\S]*?)\s*"""/)?.[1];
+
+    expect(icon).not.toMatch(/<text\b|font-/);
+    expect(embedded?.replace(/\s+/g, ' ').trim()).toBe(icon.replace(/\s+/g, ' ').trim());
 
     expect(icon).toMatch(/<svg\b/);
     expect(icon).toMatch(/\[asx\]|aria-label="\[asx\]"/);

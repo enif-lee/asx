@@ -1,8 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import {
   buildAgentRunFrame,
   buildAvailableModelsRequest,
+  buildConversationActionFrame,
+  buildHeartbeatFrame,
   buildKvReplies,
+  buildMcpResultFrame,
+  buildSubagentErrorFrame,
   buildRequestContextReply,
   buildStreamCloseControl,
   captureExecMcpCall,
@@ -24,11 +28,21 @@ import {
   parseCursorModelRef,
   splitCursorVariant,
   splitFrames,
+  stripConversationStateForSend,
   synthErrorFrame,
   synthPartialToolCall,
   synthTurnEnded,
+  walkFieldsRaw,
 } from './cursor-proto.js';
-import { cursorBackend, flattenTranscript, resolveCursorModel } from './cursor.js';
+import {
+  conversations,
+  cursorBackend,
+  cursorConversationKey,
+  flattenTranscript,
+  resetCursorConversations,
+  resolveCursorModel,
+  transcriptHash,
+} from './cursor.js';
 
 const TOKEN = 'header.eyJzdWIiOiJ1c2VyXzEifQ.sig';
 
@@ -300,8 +314,93 @@ describe('cursor AvailableModels exact parse', () => {
   });
 });
 
+describe('cursor native client frames', () => {
+  it('builds mcp_result exec replies with id/exec_id correlation', () => {
+    const mcpArgs = msgOf(encodeField(5, 2, 't'), encodeField(3, 2, 'call_9'));
+    const exec = msgOf(
+      encodeField(1, 0, 42),
+      encodeField(11, 2, mcpArgs),
+      encodeField(15, 2, 'exec-1'),
+    );
+    const call = captureExecMcpCall(exec)!;
+    expect(call.msgId).toBe(42);
+    expect(call.execId).toBe('exec-1');
+    const frame = buildMcpResultFrame(call, 'tool output', false);
+    const clientMsg = splitFrames(frame).frames[0].payload;
+    const execReply = fieldBytes(clientMsg, 2)[0]; // exec_client_message
+    expect(fieldVarint(execReply, 1)).toBe(42);
+    expect(fieldString(execReply, 15)).toBe('exec-1');
+    const result = fieldBytes(execReply, 11)[0]; // mcp_result
+    const success = fieldBytes(result, 1)[0];
+    const content = fieldBytes(success, 1)[0];
+    expect(fieldString(fieldBytes(content, 1)[0], 1)).toBe('tool output');
+  });
+
+  it('builds subagent_result error replies with id/exec_id correlation', () => {
+    const exec = msgOf(
+      encodeField(1, 0, 77),
+      encodeField(15, 2, 'exec-task-1'),
+      encodeField(28, 2, encodeField(1, 2, 'subagent args')),
+    );
+    const frame = buildSubagentErrorFrame(exec, 'not available');
+    const clientMsg = splitFrames(frame).frames[0].payload;
+    const execReply = fieldBytes(clientMsg, 2)[0]; // exec_client_message
+    expect(fieldVarint(execReply, 1)).toBe(77);
+    expect(fieldString(execReply, 15)).toBe('exec-task-1');
+    const result = fieldBytes(execReply, 28)[0];   // subagent_result
+    const err = fieldBytes(result, 2)[0];          // SubagentResult.error
+    expect(fieldString(err, 2)).toBe('not available');
+  });
+
+  it('builds conversation_action (field 4 -> 1 -> 1) and heartbeat (field 7)', () => {
+    const action = splitFrames(buildConversationActionFrame('steer', true)).frames[0].payload;
+    const ca = fieldBytes(action, 4)[0]; // conversation_action
+    const uma = fieldBytes(ca, 1)[0];    // user_message_action
+    const um = fieldBytes(uma, 1)[0];    // user_message
+    expect(fieldString(um, 1)).toBe('steer');
+    expect(fieldVarint(um, 4)).toBe(1); // AGENT with tools
+    const hb = splitFrames(buildHeartbeatFrame()).frames[0].payload;
+    expect(fieldBytes(hb, 7)).toHaveLength(1);
+  });
+
+  it('strips only the usage tree from conversation state, preserving raw fields', () => {
+    // ConversationStateStructure {1: root, 5: token_details{3: keep, 4: usage_tree}, 16: subagent_states}
+    const big = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]); // huge varint
+    const tokenDetails = msgOf(
+      encodeField(3, 2, 'keep-me'),
+      encodeField(4, 2, 'usage-tree-bytes'),
+      new Uint8Array([0x08, ...big]), // field 1 varint (raw passthrough test)
+    );
+    const subagent = msgOf(encodeField(1, 2, msgOf(
+      encodeField(5, 2, msgOf(encodeField(4, 2, 'nested-tree'))),
+      encodeField(9, 2, 'sub-keep'),
+    )));
+    const state = msgOf(
+      encodeField(1, 2, 'root-json'),
+      encodeField(5, 2, tokenDetails),
+      encodeField(16, 2, msgOf(encodeField(1, 2, 'k'), encodeField(2, 2, subagent))),
+    );
+    const stripped = stripConversationStateForSend(state);
+    // usage tree gone, everything else intact
+    const td = fieldBytes(stripped, 5)[0];
+    expect(fieldString(td, 3)).toBe('keep-me');
+    expect(fieldBytes(td, 4)).toHaveLength(0);
+    // big varint survived untouched
+    const f1 = walkFieldsRaw(td).find((f) => f.field === 1)!;
+    expect([...f1.raw]).toEqual([0x08, ...big]); // tag + varint span intact
+    expect(fieldString(stripped, 1)).toBe('root-json');
+    // subagent state's nested usage tree stripped too
+    const entry = fieldBytes(stripped, 16)[0];
+    const sub = fieldBytes(entry, 2)[0];
+    const subState = fieldBytes(sub, 1)[0];
+    expect(fieldBytes(fieldBytes(subState, 5)[0], 4)).toHaveLength(0);
+    expect(fieldString(subState, 9)).toBe('sub-keep');
+  });
+});
+
 describe('cursorBackend adapter', () => {
   const CRED = JSON.stringify({ accessToken: TOKEN });
+  beforeEach(() => resetCursorConversations());
 
   it('builds an agent Run request with resolved model + effort params', () => {
     const up = cursorBackend.buildRequest(
@@ -350,6 +449,164 @@ describe('cursorBackend adapter', () => {
     expect(text.startsWith('[available tools')).toBe(true);
     expect(text).toContain('- exec_command: Run shell');
     expect(text).toContain('ONLY these tools');
+  });
+
+  it('derives a stable registry key across turns of one session', () => {
+    const turn1 = {
+      system: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+    } as any;
+    const turn2 = {
+      system: 'sys',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'hello' },
+        { role: 'user', content: 'follow up' },
+      ],
+    } as any;
+    const a = cursorConversationKey(turn1, 'muse-spark-1.3');
+    const b = cursorConversationKey(turn2, 'muse-spark-1.3');
+    expect(a).toBe(b);
+    const other = cursorConversationKey({ system: 'sys', messages: [{ role: 'user', content: 'different' }] } as any, 'muse-spark-1.3');
+    expect(other).not.toBe(a);
+  });
+
+  it('mints one wire conversation_id per conversation and reuses it', () => {
+    const req = { model: 'muse-spark-1.3', messages: [{ role: 'user', content: 'hi' }], stream: true } as any;
+    const up1 = cursorBackend.buildRequest(req, CRED);
+    const run1 = fieldBytes(splitFrames(up1.body as Uint8Array).frames[0].payload, 1)[0];
+    const cid1 = fieldString(run1, 5);
+    expect(cid1).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(fieldString(run1, 16)).toBe(cid1); // conversation_group_id defaults to it
+    expect(fieldBytes(run1, 1)[0]).toHaveLength(0); // no checkpoint yet: empty state
+
+    // Second turn of the same conversation: same conversation_id, same registry entry.
+    const req2 = {
+      model: 'muse-spark-1.3',
+      messages: [...req.messages, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'next' }],
+      stream: true,
+    } as any;
+    const up2 = cursorBackend.buildRequest(req2, CRED);
+    const run2 = fieldBytes(splitFrames(up2.body as Uint8Array).frames[0].payload, 1)[0];
+    expect(fieldString(run2, 5)).toBe(cid1);
+    expect(conversations.size).toBe(1);
+
+    // A different conversation gets a different minted id.
+    const up3 = cursorBackend.buildRequest(
+      { model: 'muse-spark-1.3', messages: [{ role: 'user', content: 'unrelated' }], stream: true } as any,
+      CRED,
+    );
+    const run3 = fieldBytes(splitFrames(up3.body as Uint8Array).frames[0].payload, 1)[0];
+    expect(fieldString(run3, 5)).not.toBe(cid1);
+    expect(conversations.size).toBe(2);
+  });
+
+  it('echoes the stripped checkpoint state and sends only the tail as the action', () => {
+    const req = { model: 'muse-spark-1.3', messages: [{ role: 'user', content: 'hi' }], stream: true } as any;
+    const key = cursorConversationKey(req, 'muse-spark-1.3');
+    cursorBackend.buildRequest(req, CRED); // creates the conv entry
+    const real = conversations.get(key)!;
+    // commit is done by executeRequest (untestable here) — simulate it.
+    real.consumedCount = req.messages.length;
+    real.consumedHash = transcriptHash(req.messages);
+    real.state = msgOf(
+      encodeField(1, 2, 'state-json'),
+      encodeField(5, 2, msgOf(encodeField(4, 2, 'usage-tree'))),
+    );
+    const req2 = {
+      model: 'muse-spark-1.3',
+      messages: [...req.messages, { role: 'assistant', content: 'ans' }, { role: 'user', content: 'next' }],
+      stream: true,
+    } as any;
+    const up = cursorBackend.buildRequest(req2, CRED);
+    const run = fieldBytes(splitFrames(up.body as Uint8Array).frames[0].payload, 1)[0];
+    expect(fieldString(run, 5)).toBe(real.conversationId);
+    // conversation_state echoes the checkpoint minus the usage tree
+    const sent = fieldBytes(run, 1)[0];
+    expect(fieldString(sent, 1)).toBe('state-json');
+    expect(fieldBytes(fieldBytes(sent, 5)[0], 4)).toHaveLength(0);
+    // action carries only the new user message, no flattened transcript
+    const uma = fieldBytes(fieldBytes(run, 2)[0], 1)[0];
+    const um = fieldBytes(uma, 1)[0];
+    expect(fieldString(um, 1)).toBe('next');
+  });
+
+  it('sends tool results as mcp_result exec replies on a live run', () => {
+    const req = {
+      model: 'muse-spark-1.3',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 't', description: 'd' }],
+      stream: true,
+    } as any;
+    cursorBackend.buildRequest(req, CRED); // create conv
+    const key = cursorConversationKey(req, 'muse-spark-1.3');
+    const conv = conversations.get(key)!;
+    conv.consumedCount = req.messages.length;
+    conv.consumedHash = transcriptHash(req.messages);
+    const call = {
+      callId: 'call_1',
+      toolCallBytes: new Uint8Array(0),
+      msgId: 42,
+      execId: 'exec-1',
+    };
+    conv.run = {
+      closed: false,
+      pendingCalls: new Map([['call_1', call]]),
+      close() { this.closed = true; },
+    } as any;
+    const req2 = {
+      ...req,
+      messages: [
+        ...req.messages,
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call_1', name: 't', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'call_1', toolName: 't', content: 'result text' },
+      ],
+    } as any;
+    const up = cursorBackend.buildRequest(req2, CRED);
+    const { frames } = splitFrames(up.body as Uint8Array);
+    // Only the mcp_result frame — the assistant echo is not resent upstream.
+    expect(frames).toHaveLength(1);
+    const execReply = fieldBytes(frames[0].payload, 2)[0]; // exec_client_message
+    expect(fieldVarint(execReply, 1)).toBe(42);
+    expect(fieldString(execReply, 15)).toBe('exec-1');
+    const success = fieldBytes(fieldBytes(execReply, 11)[0], 1)[0];
+    expect(fieldString(fieldBytes(fieldBytes(success, 1)[0], 1)[0], 1)).toBe('result text');
+    // A user message in the same tail rides along as a conversation_action.
+    // Simulate delivery + commit of the previous round trip first.
+    conv.run.pendingCalls.delete('call_1');
+    conv.consumedCount = req2.messages.length;
+    conv.consumedHash = transcriptHash(req2.messages);
+    conv.run.pendingCalls.set('call_2', { ...call, callId: 'call_2' });
+    const req3 = {
+      ...req2,
+      messages: [
+        ...req2.messages,
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call_2', name: 't', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'call_2', content: 'r2' },
+        { role: 'user', content: 'and also' },
+      ],
+    } as any;
+    const up3 = cursorBackend.buildRequest(req3, CRED);
+    const kinds = splitFrames(up3.body as Uint8Array).frames.map((f) =>
+      fieldBytes(f.payload, 2).length ? 'exec' : fieldBytes(f.payload, 4).length ? 'action' : 'other');
+    expect(kinds).toEqual(['exec', 'action']);
+  });
+
+  it('resets the conversation when the transcript prefix is rewritten', () => {
+    const req = { model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true } as any;
+    cursorBackend.buildRequest(req, CRED);
+    const key = cursorConversationKey(req, resolveCursorModel(req).modelId);
+    const conv = conversations.get(key)!;
+    const oldCid = conv.conversationId;
+    // Simulate a committed first turn, then a rewritten/compacted prefix.
+    conv.consumedCount = 1;
+    conv.consumedHash = 'bogus';
+    conv.state = new Uint8Array([1, 2, 3]);
+    const up2 = cursorBackend.buildRequest(req, CRED);
+    const run = fieldBytes(splitFrames(up2.body as Uint8Array).frames[0].payload, 1)[0];
+    expect(fieldString(run, 5)).not.toBe(oldCid);
+    expect(fieldBytes(run, 1)[0]).toHaveLength(0); // state dropped
+    expect(conv.conversationId).not.toBe(oldCid);
   });
 
   it('throws without a token', () => {

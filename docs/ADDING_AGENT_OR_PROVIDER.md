@@ -142,7 +142,7 @@ CommonEvent =
 
 1. `src/cli-surface.ts` — `HARNESS_IDS` (+ alias)
 2. `src/gateway/launch.ts` — `getAgentBinary`, bypass 플래그, (cursor면) 바이너리 해석/설치
-3. `src/proxy/inject.ts` — 격리 home + dummy cred + base URL. 유저 글로벌 config를 건드리지 않음
+3. `src/proxy/inject.ts` — scratch home + dummy cred + base URL. 세션/훅/도구는 유저 하네스 홈에 심링크. `config.toml` 등 override 파일은 복제 후 덮어씀. auth는 공유하지 않음.
 4. 필요하면 `AgentAdapter` (`parseRequest`, `formatStreamChunk`, `formatResponse`, `formatModels`) + `adapters/index.ts` `AGENTS`
 5. 전용 HTTP surface가 있으면 `gateway/server.ts` (예: Devin `/exa.*`)
 6. `inject.test.ts` + adapter/server 테스트

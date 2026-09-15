@@ -12,7 +12,8 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(getAgentBinary('agy')).toBe('agy');
     expect(getAgentBinary('gemini')).toBe('agy');
     expect(getAgentBinary('devin')).toBe('devin');
-    expect(getAgentBinary('cursor', {})).toBe('agent-local');
+    // Resolved to an absolute path when agent-local is installed on the host.
+    expect(path.basename(getAgentBinary('cursor', {}))).toBe('agent-local');
   });
 
   it('resolves agent-local from ASX_CURSOR_AGENT_LOCAL and injects --model', async () => {
@@ -114,6 +115,25 @@ describe('Gateway Proxy Environment Launcher', () => {
     cleanup();
   });
 
+  it('ignores inherited GROK_HOME so asx always isolates the scratch home', async () => {
+    const leaked = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-leaked-grok-'));
+    const prev = process.env.GROK_HOME;
+    process.env.GROK_HOME = leaked;
+    try {
+      const plan = await planHostAgentLaunch('personal.codex', 'grok', [], {
+        gatewayUrl: 'http://127.0.0.1:8080',
+      });
+      expect(plan.env.GROK_HOME).toBeTruthy();
+      expect(plan.env.GROK_HOME).not.toBe(leaked);
+      expect(String(plan.env.GROK_HOME)).toMatch(/asx-gw-grok-/);
+      plan.cleanup();
+    } finally {
+      if (prev == null) delete process.env.GROK_HOME;
+      else process.env.GROK_HOME = prev;
+      fs.rmSync(leaked, { recursive: true, force: true });
+    }
+  });
+
   it('injects Grok config.toml and Pi models.json against the gateway, never docker', async () => {
     const grok = await planHostAgentLaunch('personal.codex', 'grok', [], {
       gatewayUrl: 'http://127.0.0.1:8080',
@@ -123,6 +143,7 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(grok.env.GROK_HOME).toBeTruthy();
     const grokCfg = fs.readFileSync(path.join(grok.env.GROK_HOME as string, 'config.toml'), 'utf8');
     expect(grokCfg).toContain('base_url = "http://127.0.0.1:8080/v1"');
+    expect(grokCfg).toMatch(/allowed_models = \[/);
     grok.cleanup();
 
     const pi = await planHostAgentLaunch('personal.codex', 'pi', [], {
@@ -165,5 +186,32 @@ describe('Gateway Proxy Environment Launcher', () => {
     expect(agy.env.HOME).not.toBe(process.env.HOME);
     expect(agy.args).toEqual(['models']);
     agy.cleanup();
+  });
+
+  it('injects harness bypass flags including Devin permission-mode', async () => {
+    const claude = await planHostAgentLaunch('personal.codex', 'claude', ['-p', 'hi'], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+      bypass: true,
+    });
+    expect(claude.args[0]).toBe('--dangerously-skip-permissions');
+    claude.cleanup();
+
+    const codex = await planHostAgentLaunch('personal.codex', 'codex', ['exec', 'hi'], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+      bypass: true,
+    });
+    // The bypass flag must follow the subcommand — `codex --flag exec ...`
+    // makes codex parse `exec` as a prompt, not a subcommand.
+    expect(codex.args.slice(0, 2)).toEqual(['exec', '--dangerously-bypass-approvals-and-sandbox']);
+    codex.cleanup();
+
+    const devin = await planHostAgentLaunch('personal.codex', 'devin', ['-p', 'hi'], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+      bypass: true,
+    });
+    expect(devin.args.slice(0, 2)).toEqual(['--permission-mode', 'dangerous']);
+    expect(devin.env.DEVIN_PERMISSION_MODE).toBe('dangerous');
+    expect(devin.env.CLAUDE_CODE_PERMISSION_MODE).toBeUndefined();
+    devin.cleanup();
   });
 });

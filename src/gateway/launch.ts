@@ -6,7 +6,7 @@ import chalk from 'chalk';
 import { ensureGatewayRunning } from './daemon.js';
 import { dlog } from '../utils/log.js';
 import { injectProxyEndpoint } from '../proxy/inject.js';
-import { defaultHarnessProfile, virtualModelIdsForLaunch } from './models.js';
+import { defaultHarnessProfile, virtualModelIdsForLaunch, visibleVirtualModels, buildVirtualModels } from './models.js';
 import { getAccountByName } from '../storage/account-store.js';
 
 export interface LaunchGatewayOptions {
@@ -23,6 +23,12 @@ export async function setupAgentProxyEnv(
   const normFront = frontend.toLowerCase();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-gw-${normFront}-`));
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // Inherited harness homes would skip scratch isolation and can overwrite the
+  // user's real config.toml. Always launch from a fresh temp home; shareHarnessHome
+  // still symlinks sessions/hooks from ~/.grok etc.
+  for (const key of ['GROK_HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'CURSOR_CONFIG_DIR']) {
+    delete env[key];
+  }
 
   if (backendProfile) {
     env.ASX_ACTIVE_PROFILE = backendProfile;
@@ -32,7 +38,11 @@ export async function setupAgentProxyEnv(
 
   const acct = backendProfile ? getAccountByName(backendProfile) : undefined;
   const backendProvider = acct?.provider || (backendProfile.includes('codex') ? 'codex' : undefined);
-  const modelIds = virtualModelIdsForLaunch(backendProfile || undefined);
+  const virtuals = visibleVirtualModels(buildVirtualModels());
+  const modelIds = backendProfile
+    ? [...virtuals.filter((m) => m.accountName === backendProfile), ...virtuals.filter((m) => m.accountName !== backendProfile)].map((m) => m.id)
+    : virtuals.map((m) => m.id);
+  const modelAliases = new Map(virtuals.map((m) => [m.id, m.realModel]));
 
   await injectProxyEndpoint(
     frontend,
@@ -42,6 +52,7 @@ export async function setupAgentProxyEnv(
     backendProvider,
     undefined,
     modelIds,
+    modelAliases,
   );
 
   const cleanup = () => {
@@ -226,8 +237,14 @@ export async function planHostAgentLaunch(
   }
   if (opts.bypass) {
     if (command === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');
-    else if (command === 'codex') spawnArgs.unshift('--dangerously-bypass-approvals-and-sandbox');
+    else if (command === 'codex') {
+      // The flag must come after a subcommand — `codex --flag exec` makes
+      // clap parse `exec` as the interactive-mode positional prompt.
+      const sub = ['exec', 'e', 'review'].includes(spawnArgs[0]) ? 1 : 0;
+      spawnArgs.splice(sub, 0, '--dangerously-bypass-approvals-and-sandbox');
+    }
     else if (command === 'agy') spawnArgs.unshift('--dangerously-skip-permissions');
+    else if (command === 'devin') spawnArgs.unshift('--permission-mode', 'dangerous');
   }
   return {
     command,

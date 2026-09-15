@@ -7,7 +7,6 @@ const AccountSchema = z.object({
   provider: z.string(),
   name: z.string(),
   label: z.string().optional(),
-  email: z.string().optional(), // extracted from login info
   addedAt: z.string(),
   // Leftover on old records only. Launch ignores it; new logins do not write it.
   share: z.array(z.string()).optional(),

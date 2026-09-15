@@ -123,6 +123,7 @@ describe('harness dummy auth + model catalog (shipped inject)', () => {
           const { code, out } = await spawnCapture(bin!, ['models'], env);
           expect(code).toBe(0);
           expect(catalog.some((id) => out.includes(id))).toBe(true);
+          expect(out).not.toMatch(/^\s*[-*]\s+grok-4\.\d+\s*$/m);
         } else if (harness === 'pi') {
           const { code, out } = await spawnCapture(bin!, ['--list-models'], env);
           expect(code).toBe(0);

@@ -14,7 +14,7 @@ Frontend + backend. Cognition/Windsurf **Connect-RPC**. 두 방향의 와이어�
 - 언프레임 `Content-Type: application/json` → HTTP **415**.
 - `application/connect+json` → HTTP 200이지만 **모든 모델**에 Connect trailer `resource_exhausted: an internal error occurred`가 온다. `asx list -u`의 Devin 쿼터와 무관하다. JSON chat은 정식 경로가 아니다.
 - `GetUserStatus` / `GetCliTeamSettings` / `GetCliModelConfigs` / `AssignModel*` 는 로그인 없이 CLI를 띄우기 위한 **synthetic** 응답이다. 실제 추론만 `GetChatMessage` → COMMON → 선택 백엔드.
-- 이미지를 COMMON으로 거의 안 나른다. upstream 메시지에 role enum이 관측되지 않아 transcript는 평탄 `{uuid, kind=1, text}`다. assistant 턴은 `[assistant]` 접두. 어시스턴트 tool call은 요청 시 텍스트 `name(args)`로 접는다. 응답 쪽 tool-call 프레임은 아직 디코딩하지 않는다.
+- 이미지를 COMMON으로 거의 안 나른다. upstream 메시지에 role enum이 관측되지 않아 transcript는 평탄 `{uuid, kind=1, text}`다. assistant 턴은 `[assistant]` 접두. 어시스턴트 tool call은 요청 시 텍스트 `name(args)`로 접는다. 응답 `f6` tool-call은 COMMON `tool_call`로 디코딩하고 CLI로는 같은 필드로 다시 인코딩한다.
 - CLI가 보내는 `f31` 단말 지문은 생략해도 라이브 PONG이 된다. 서버가 요구하기 시작하면 캡처 값으로 추가한다.
 - enterprise는 credential의 `api_server_url`로 호스트만 바꾼다. 경로(`/exa.api_server_pb.…`)는 같다.
 
@@ -27,7 +27,7 @@ Frontend + backend. Cognition/Windsurf **Connect-RPC**. 두 방향의 와이어�
 | 로그인 | `devin auth login` |
 | Refresh | 컨테이너 안에서 `devin auth status` → 회전된 key adopt. `GetUserStatus` 401/403만 expired |
 | Usage | `POST …/exa.seat_management_pb.SeatManagementService/GetUserStatus` — daily/weekly **remaining** %를 사용량으로 반전 + `availablePromptCredits` |
-| User | 같은 응답의 `email`, `name`, `planStatus.planInfo.planName` |
+| User | 같은 응답의 `planStatus.planInfo.planName` |
 | Models | `GetCliModelConfigs` + 로그인 시 캐시된 `team_settings.*.bin` (field 7 = 허용 모델). `snapshotDevinModelCache`가 vault 캐시를 host config로 복사 |
 
 구현: `src/providers/devin.ts`. Status/models RPC는 JSON을 받는다. chat만 proto.
@@ -63,15 +63,15 @@ Connect-Protocol-Version: 1
 | `f15` | session `{1 uuid, 2:1, 3:4}` |
 | `f16` | session uuid |
 | `f20` | varint `1` |
-| `f21` | model variant id (`swe-1-6-fast`, `swe-1-7-lightning`, …) |
+| `f21` | effort variant id (`grok-4-6-high`, `swe-2-high`, `swe-1-6-fast`). Bare picker bases (`grok-4-6`, `swe-2`) get `permission_denied`. Requested effort is snapped to a probed-valid variant (`swe-2-low` → `swe-2-medium`) |
 
-응답은 Connect 프레임. **`f9` = thinking 델타**, **`f3` = 정답 텍스트**. 에러는 flag `0x02` 트레일러 JSON `{"error":{"code","message"}}`. 빈 `{}` 트레일러는 성공이다 — 에러로 보지 않는다.
+응답은 Connect 프레임. **`f9` = thinking 델타**, **`f3` = 정답 텍스트**, **`f6` = tool call** `{1 id, 2 name, 3 arguments-JSON}`. 에러는 flag `0x02` 트레일러 JSON `{"error":{"code","message"}}`. 빈 `{}` 트레일러는 성공이다 — 에러로 보지 않는다.
 
 인코딩: `encodeDevinChatRequest` / `devinResponseEvents` / `createBinaryParser`. proto 필드 헬퍼는 `cursor-proto.ts`의 `encodeField`(wire 0/1/2/5) + `frameMessage`.
 
 ## Frontend surface (`asx devin`)
 
-Injection: 격리 `XDG_DATA_HOME`, dummy `credentials.toml` (`api_server_url=<gw>`), `WINDSURF_API_SERVER_URL`.
+Injection: 격리 `XDG_DATA_HOME` + `XDG_CONFIG_HOME`, dummy `credentials.toml` (`api_server_url=<gw>`), `WINDSURF_API_SERVER_URL`, `DEVIN_MODEL` + `config.json` `agent.model`을 첫 가상 모델 슬러그로 핀.
 
 게이트웨이 `POST /exa.*` (`src/gateway/devin-rpc.ts`):
 
@@ -81,12 +81,12 @@ Injection: 격리 `XDG_DATA_HOME`, dummy `credentials.toml` (`api_server_url=<gw
 | `GetCliTeamSettings` | synthetic |
 | `GetCliModelConfigs` | 가상 모델 목록 |
 | `AssignModel` / `AssignModelStarting` | stub |
-| `GetChatMessage` | COMMON → 기존 backend. unary는 error 이벤트 텍스트 + `finishReason: error`를 포함한다 |
+| `GetChatMessage` | COMMON → 기존 backend. Connect 프레임 `f3` 텍스트 + `f9` thinking. unary JSON은 error 텍스트를 포함한다 |
 | 그 외 | `{}` stub |
 
 패밀리 `binary`. passthrough 없음.
 
-프론트엔드 `devin-agent.ts` / `devin-rpc.ts`의 proto field number는 CLI 필드명 순서 **best-effort**다. 게이트웨이가 JSON도 받으므로 JSON 클라이언트는 이름만으로 동작한다. **upstream 백엔드 필드 번호는 라이브 캡처로 확정**되어 있고, 이쪽을 바꿔서는 안 된다.
+프론트엔드 proto (CLI 3000.10.21 라이브 디코드): `ClientModelConfig.label=1` + `model_uid=22`(슬러그). 라벨만 있으면 `models list`는 되지만 ACP Available uid가 비어 `-p`가 실패한다. field 2는 `model_or_alias` 메시지, field 3은 `credit_multiplier` fixed32 — 문자열을 넣으면 카탈로그가 비워진다. `GetCliTeamSettings`는 `allow_mcp_servers=1`, `allowed_model_uids=5`만 넣는다. `default_model_uid`를 field 19에 넣으면 `sandbox_enforcement_mode`로 깨진다. `GetUserStatus.team_status`는 varint enum이다. `GetChatMessage` 응답은 백엔드와 같이 Connect 프레임, **f3=정답 텍스트**, f9=thinking. field 2는 timestamp 메시지라 문자열을 넣으면 스트림이 끊긴다. 요청 메시지는 `{id, role enum, content}`, 모델은 field 21. JSON 클라이언트는 이름만으로 동작한다. **upstream 백엔드 필드 번호는 라이브 캡처로 확정**되어 있고, 이쪽을 바꿔서는 안 된다.
 
 ## Models
 

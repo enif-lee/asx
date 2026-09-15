@@ -11,7 +11,7 @@ import type { WireFamily } from './wire-family.js';
 import type { CommonUsage } from './types.js';
 import { anthropicUsage, chatUsage, geminiUsage, responsesUsage } from './usage-events.js';
 import { wireFamilyForProvider } from './wire-family.js';
-import { canonicalModelProvider } from './models.js';
+import { canonicalModelProvider, resolveChoice } from './models.js';
 import { CLAUDE_API_BASE, CLAUDE_CODE_ID, claudeTokenFromCred } from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
@@ -133,11 +133,19 @@ function rewriteAgy({ path, body, cred, model }: RewriteInput): PassthroughReque
 }
 
 // --- Chat Completions (grok / zai) --------------------------------------------
+function applyChatEffort(body: any, model: string, provider: string): any {
+  const choice = resolveChoice(provider, model);
+  const next = { ...body, model: choice.model };
+  const effort = body.reasoning_effort || body.reasoning?.effort || choice.effort;
+  if (effort && next.reasoning_effort == null) next.reasoning_effort = effort;
+  return next;
+}
+
 function rewriteChat(provider: string, { body, cred, model }: RewriteInput): PassthroughRequest {
+  const next = applyChatEffort(body, model, provider);
   if (provider === 'zai') {
     // GLM-5.x streams reasoning_content first and may never emit `content` unless
     // thinking is off. Same-family grok/cursor agents expect visible tokens.
-    const next = { ...body, model };
     if (next.thinking == null) next.thinking = { type: 'disabled' };
     return {
       url: ZAI_URL,
@@ -150,8 +158,8 @@ function rewriteChat(provider: string, { body, cred, model }: RewriteInput): Pas
     };
   }
   // grok — the backend's upstream resolver picks OIDC (cli-chat-proxy) vs api.x.ai.
-  const up = grokUpstream(cred, model);
-  return { url: up.url, headers: up.headers, body: JSON.stringify({ ...body, model }) };
+  const up = grokUpstream(cred, next.model);
+  return { url: up.url, headers: up.headers, body: JSON.stringify(next) };
 }
 
 /**
@@ -184,6 +192,8 @@ export interface PipeOptions {
   family?: WireFamily;
   /** Called for every usage report seen (callers merge; never throws into the pipe). */
   onUsage?: (u: CommonUsage) => void;
+  /** Application errors can arrive inside a successful HTTP/SSE response. */
+  onError?: () => void;
 }
 
 /**
@@ -209,7 +219,7 @@ export async function pipeUpstreamResponse(
   res.writeHead(upstreamRes.status, headers);
   const stream = upstreamRes.body;
   if (!stream) { res.end(); return; }
-  const sniff = opts.family && opts.onUsage ? new UsageSniffer(opts.family, opts.onUsage) : null;
+  const sniff = opts.family && opts.onUsage ? new UsageSniffer(opts.family, opts.onUsage, opts.onError) : null;
   const reader = stream.getReader();
   try {
     for (;;) {
@@ -245,10 +255,14 @@ export class UsageSniffer {
   constructor(
     private readonly family: WireFamily,
     private readonly onUsage: (u: CommonUsage) => void,
+    private readonly onError?: () => void,
   ) {}
 
   private emit(j: any): void {
     try {
+      if (j?.error || j?.type === 'error' || j?.type === 'response.failed' || j?.response?.status === 'failed') {
+        this.onError?.();
+      }
       const u = sniffUsage(this.family, j);
       if (u) this.onUsage(u);
     } catch {}

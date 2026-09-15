@@ -2,6 +2,7 @@
 // Proto field numbers live in src/gateway/devin-rpc.ts (best-effort from CLI field-name order).
 
 import type { AgentAdapter, CommonEvent, CommonRequest, CommonResponse, StreamCtx } from '../types.js';
+import { slugPresentedModelId } from '../model-id.js';
 
 function textOf(v: unknown): string {
   if (typeof v === 'string') return v;
@@ -44,6 +45,9 @@ export function parseDevinChatRequest(_path: string, body: any): CommonRequest {
     })).filter((t: { name: string }) => t.name)
     : undefined;
   const cfg = body?.completionConfig || body?.completion_config || {};
+  if (typeof body?.system === 'string' && body.system) {
+    system = [body.system, system].filter(Boolean).join('\n') || undefined;
+  }
   return {
     model,
     system,
@@ -68,6 +72,7 @@ export function formatDevinChatEvent(ev: CommonEvent, ctx: StreamCtx): Record<st
     return {
       deltaToolCalls: [{
         id: ev.id,
+        name: ev.name,
         argumentsJson: ev.arguments || '{}',
         isCustomToolCall: true,
       }],
@@ -108,18 +113,21 @@ export const devinAgent: AgentAdapter = {
 
   formatModels(choices) {
     return {
-      clientModelConfigs: choices.map((c, i) => ({
-        modelUid: c.id,
-        modelOrAlias: { model: c.id },
-        label: c.id,
-        isRecommended: i === 0,
-        modelInfo: {
-          modelName: c.id,
-          chatModelName: c.id,
-          maxOutputTokens: 8192,
-        },
-        modelFeatures: { supportsToolCalls: true },
-      })),
+      clientModelConfigs: choices.map((c, i) => {
+        const slug = slugPresentedModelId(c.id);
+        return {
+          modelUid: slug,
+          modelOrAlias: { model: slug },
+          label: c.id,
+          isRecommended: i === 0,
+          modelInfo: {
+            modelName: c.id,
+            chatModelName: c.id,
+            maxOutputTokens: 8192,
+          },
+          modelFeatures: { supportsToolCalls: true },
+        };
+      }),
     };
   },
 };

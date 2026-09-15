@@ -18,6 +18,8 @@ import {
   uniquePickerChoices,
   splitEffortSuffix,
   canonicalizeModelId,
+  restoreDevinWireModel,
+  slugPresentedModelId,
   modelCacheFilePath,
 } from './models.js';
 
@@ -50,6 +52,9 @@ describe('backend model choices — external config injection', () => {
     expect(ids.some((id) => /-(high|low|medium|xhigh|max|ultra)$/.test(id))).toBe(false);
     expect(resolveChoice('codex', 'gpt-5.6-sol-xhigh')).toMatchObject({
       id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'xhigh',
+    });
+    expect(resolveChoice('codex', 'gpt-5.6-sol[effort=low]')).toMatchObject({
+      id: 'gpt-5.6-sol', model: 'gpt-5.6-sol', effort: 'low',
     });
     expect(resolveChoice('codex', 'gpt-5.6-terra-high')).toMatchObject({
       id: 'gpt-5.6-terra', model: 'gpt-5.6-terra', effort: 'high',
@@ -170,6 +175,8 @@ describe('grokModelsToChoices', () => {
       'swe-1-6-fast',
       'swe-1-6',
     ]);
+    expect(collapsed.find((c) => c.id === 'gpt-5-6-sol')?.model).toBe('gpt-5-6-sol-high-priority');
+    expect(collapsed.find((c) => c.id === 'glm-5-2-1m')?.model).toBe('glm-5-2-max-1m');
   });
 
   it('canonicalizes hyphen versions, Devin effort, and priority suffixes', () => {
@@ -196,6 +203,48 @@ describe('grokModelsToChoices', () => {
     expect(canonicalizeModelId('swe-1-6-fast')).toBe('swe-1.6-fast');
     expect(canonicalizeModelId('swe-1-6')).toBe('swe-1.6');
     expect(canonicalizeModelId('kimi-k2-6')).toBe('kimi-k2.6');
+    expect(slugPresentedModelId('p.grok Grok 4.6')).toBe('p.grok-grok-4.6');
+    expect(slugPresentedModelId('p.devin Claude Opus 5')).toBe('p.devin-claude-opus-5');
+  });
+
+  it('restores Devin chat variant ids that the picker collapsed', () => {
+    expect(restoreDevinWireModel('grok-4-6')).toBe('grok-4-6-high');
+    expect(restoreDevinWireModel('swe-2')).toBe('swe-2-high');
+    expect(restoreDevinWireModel('claude-opus-5')).toBe('claude-opus-5-medium');
+    expect(restoreDevinWireModel('gpt-5-6-sol')).toBe('gpt-5-6-sol-medium');
+    expect(restoreDevinWireModel('gpt-5-6-sol-medium-priority')).toBe('gpt-5-6-sol-medium');
+    expect(restoreDevinWireModel('claude-opus-4-8-high-fast')).toBe('claude-opus-4-8-high');
+    expect(restoreDevinWireModel('swe-1-6-fast')).toBe('swe-1-6-fast');
+    expect(restoreDevinWireModel('adaptive')).toBe('adaptive');
+    expect(restoreDevinWireModel('grok-4-6', 'low')).toBe('grok-4-6-low');
+    expect(restoreDevinWireModel('grok-4-6-high', 'low')).toBe('grok-4-6-low');
+    expect(restoreDevinWireModel('grok-4-6-high', 'xhigh')).toBe('grok-4-6-xhigh');
+    expect(restoreDevinWireModel('claude-opus-5-medium', 'high')).toBe('claude-opus-5-high');
+    expect(restoreDevinWireModel('swe-1-6-fast', 'high')).toBe('swe-1-6-fast');
+    expect(restoreDevinWireModel('swe-2', 'low')).toBe('swe-2-medium');
+    expect(restoreDevinWireModel('swe-2-high', 'low')).toBe('swe-2-medium');
+    expect(restoreDevinWireModel('swe-2[effort=low]')).toBe('swe-2-medium');
+    expect(restoreDevinWireModel('gpt-5-6-sol', 'high')).toBe('gpt-5-6-sol-high');
+  });
+
+  it('snaps Devin efforts onto variants each family actually accepts', () => {
+    // Bare ids these families reject get the default variant.
+    expect(restoreDevinWireModel('claude-sonnet-5')).toBe('claude-sonnet-5-medium');
+    expect(restoreDevinWireModel('grok-4-5')).toBe('grok-4-5-high');
+    expect(restoreDevinWireModel('deepseek-v4-pro')).toBe('deepseek-v4-pro-high');
+    expect(restoreDevinWireModel('swe-1-7')).toBe('swe-1-7-medium');
+    // Requested efforts pass through when the family accepts them.
+    expect(restoreDevinWireModel('claude-sonnet-5', 'xhigh')).toBe('claude-sonnet-5-xhigh');
+    expect(restoreDevinWireModel('claude-sonnet-5', 'ultra')).toBe('claude-sonnet-5-max');
+    expect(restoreDevinWireModel('kimi-k3', 'low')).toBe('kimi-k3-low');
+    // Unsupported requests snap to the nearest accepted variant.
+    expect(restoreDevinWireModel('grok-4-5', 'max')).toBe('grok-4-5-high');
+    expect(restoreDevinWireModel('deepseek-v4-pro', 'medium')).toBe('deepseek-v4-pro-high');
+    expect(restoreDevinWireModel('inkling', 'medium')).toBe('inkling-high');
+    // Bare-only families drop the effort and send the id verbatim.
+    expect(restoreDevinWireModel('kimi-k2-6', 'high')).toBe('kimi-k2-6');
+    expect(restoreDevinWireModel('glm-5-2', 'low')).toBe('glm-5-2');
+    expect(restoreDevinWireModel('opus-4-7-review', 'high')).toBe('opus-4-7-review');
   });
 });
 
@@ -312,7 +361,8 @@ describe('refreshBackendChoices — remote Devin API', () => {
   it('loads account model configs and caches them', async () => {
     const fetchImpl = (async () => new Response(JSON.stringify({
       clientModelConfigs: [
-        { label: 'Adaptive', modelOrAlias: { model: 'adaptive' } },
+        { label: 'Sonnet', modelOrAlias: { model: 'claude-sonnet-5-medium' } },
+        { label: 'Dead', modelOrAlias: { model: 'adaptive' } },
         { label: 'Legacy', modelOrAlias: { model: 'MODEL_PRIVATE_2' } },
       ],
     }), { status: 200, headers: { 'content-type': 'application/json' } })) as any;
@@ -321,9 +371,11 @@ describe('refreshBackendChoices — remote Devin API', () => {
       fetchImpl,
       readTeamSettings: () => null,
     });
-    expect(c.map((x) => x.id)).toEqual(['adaptive']);
-    expect(c[0]).toMatchObject({ id: 'adaptive', model: 'adaptive', name: 'Adaptive' });
-    expect(backendChoices('devin').map((x) => x.id)).toEqual(['adaptive']);
+    // 'adaptive' is dead upstream (every variant is permission_denied) — filtered.
+    expect(c.map((x) => x.id)).toEqual(['claude-sonnet-5']);
+    expect(c[0]).toMatchObject({ id: 'claude-sonnet-5', model: 'claude-sonnet-5-medium', name: 'Sonnet' });
+    expect(c[0].efforts).toEqual(['medium', 'high', 'low', 'xhigh', 'max']);
+    expect(backendChoices('devin').map((x) => x.id)).toEqual(['claude-sonnet-5']);
   });
 
   it('falls back to defaults when the API rejects the session', async () => {
@@ -334,7 +386,7 @@ describe('refreshBackendChoices — remote Devin API', () => {
       fetchImpl,
       readTeamSettings: () => null,
     });
-    expect(c[0].id).toBe('adaptive');
+    expect(c[0].id).toBe('swe-2');
   });
 });
 

@@ -55,6 +55,7 @@
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "tailwind-merge": "^3.7.0",
+    "undici": "^6.28.1",
     "zod": "^4.4.3"
   },
   "devDependencies": {

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { injectProxyEndpoint, pickClaudeSlotModels } from './inject.js';
+import { injectProxyEndpoint, pickClaudeDefaultModel, pickClaudeSlotModels } from './inject.js';
 
 describe('injectProxyEndpoint', () => {
   it('sets Codex default model from backend choices', async () => {
@@ -165,6 +165,10 @@ describe('injectProxyEndpoint', () => {
       'personal.codex--gpt-5.6-sol',
       'personal.codex--gpt-5.6-terra',
     ]);
+    expect(pickClaudeDefaultModel([
+      'ed.claude Claude Fable 5.1',
+      'ed.claude Claude Opus 4.6',
+    ])).toBe('ed.claude Claude Opus 4.6');
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-union-'));
     const env: NodeJS.ProcessEnv = {};
@@ -182,6 +186,8 @@ describe('injectProxyEndpoint', () => {
       expect(grokCfg).toContain('personal.grok--grok-4.5');
       expect(grokCfg).toContain('personal.zai--glm-5.2');
       expect(grokCfg).not.toMatch(/grok-4\.5-high/);
+      expect(grokCfg).toContain(`allowed_models = [${union.map((id) => JSON.stringify(id)).join(', ')}]`);
+      expect(grokCfg).not.toMatch(/allowed_models = \[[^\]]*"grok-4\./);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -205,6 +211,93 @@ describe('injectProxyEndpoint', () => {
     }
   });
 
+  it('shares claude and codex sessions via symlink and keeps override files regular', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-share2-'));
+    const home = path.join(root, 'home');
+    fs.mkdirSync(path.join(home, '.claude', 'hooks'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude', 'projects'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), '{"tui":"fullscreen"}\n');
+    fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: { accessToken: 'secret' } }) + '\n');
+    fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), '{"real":true}\n');
+    fs.mkdirSync(path.join(home, '.codex', 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'notify = true\n');
+    fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{"tokens":{}}\n');
+    const tmp = path.join(root, 'tmp');
+    const env: NodeJS.ProcessEnv = { HOME: home };
+    try {
+      await injectProxyEndpoint('claude', env, 'http://127.0.0.1:9', tmp, 'codex', undefined, ['a']);
+      expect(fs.lstatSync(path.join(env.CLAUDE_CONFIG_DIR as string, 'hooks')).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(env.CLAUDE_CONFIG_DIR as string, 'settings.json')).isSymbolicLink()).toBe(false);
+      const claudeSettings = JSON.parse(fs.readFileSync(path.join(env.CLAUDE_CONFIG_DIR as string, 'settings.json'), 'utf8'));
+      expect(claudeSettings.tui).toBe('fullscreen');
+      expect(claudeSettings.permissions.defaultMode).toBe('acceptEdits');
+      expect(claudeSettings.permissions.allow).toContain('Read');
+      expect(env.CLAUDE_CODE_PERMISSION_MODE).toBe('acceptEdits');
+      expect(fs.readFileSync(path.join(env.CLAUDE_CONFIG_DIR as string, '.credentials.json'), 'utf8')).toContain('asx-proxy-dummy');
+      expect(fs.existsSync(path.join(env.CLAUDE_CONFIG_DIR as string, '.claude.json'))).toBe(true);
+      const claudeJson = JSON.parse(fs.readFileSync(path.join(env.CLAUDE_CONFIG_DIR as string, '.claude.json'), 'utf8'));
+      expect(claudeJson.hasCompletedOnboarding).toBe(true);
+      expect(claudeJson.oauthAccount).toBeUndefined();
+
+      const cenv: NodeJS.ProcessEnv = { HOME: home };
+      await injectProxyEndpoint('codex', cenv, 'http://127.0.0.1:9', tmp, 'codex', undefined, ['gpt']);
+      expect(fs.lstatSync(path.join(cenv.CODEX_HOME as string, 'sessions')).isSymbolicLink()).toBe(true);
+      const cfg = fs.readFileSync(path.join(cenv.CODEX_HOME as string, 'config.toml'), 'utf8');
+      expect(cfg).toContain('notify = true');
+      expect(cfg).toContain('model_provider = "asx-proxy"');
+      expect(cfg).toContain('approval_policy = "on-failure"');
+      expect(cfg).toContain('approval_mode = "on-failure"');
+      expect(cfg).toContain('sandbox_mode = "workspace-write"');
+      expect(fs.lstatSync(path.join(cenv.CODEX_HOME as string, 'config.toml')).isSymbolicLink()).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(cenv.CODEX_HOME as string, 'auth.json'), 'utf8')).auth_mode).toBe('apikey');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('shares grok sessions/hooks via symlink and overlays copied config.toml', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-share-'));
+    const home = path.join(root, 'home');
+    const userGrok = path.join(home, '.grok');
+    fs.mkdirSync(path.join(userGrok, 'sessions'), { recursive: true });
+    fs.mkdirSync(path.join(userGrok, 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(userGrok, 'sessions', 'old.json'), '{"ok":true}\n');
+    fs.writeFileSync(path.join(userGrok, 'config.toml'), `[hints]
+worktree_tip_dismissed = true
+
+[models]
+default = "grok-4.6"
+`);
+    fs.writeFileSync(path.join(userGrok, 'auth.json'), '{"secret":"no"}\n');
+    const tmp = path.join(root, 'tmp');
+    const env: NodeJS.ProcessEnv = { HOME: home };
+    try {
+      await injectProxyEndpoint('grok', env, 'http://127.0.0.1:4242', tmp, 'grok', undefined, ['p.grok Grok 4.5']);
+      const grokHome = env.GROK_HOME as string;
+      expect(fs.lstatSync(path.join(grokHome, 'sessions')).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(path.join(grokHome, 'hooks')).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(path.join(grokHome, 'sessions', 'old.json'), 'utf8')).toContain('ok');
+      expect(fs.existsSync(path.join(grokHome, 'auth.json'))).toBe(false);
+      expect(fs.lstatSync(path.join(grokHome, 'config.toml')).isSymbolicLink()).toBe(false);
+      const cfg = fs.readFileSync(path.join(grokHome, 'config.toml'), 'utf8');
+      expect(cfg).toContain('worktree_tip_dismissed = true');
+      expect(cfg).toContain('allowed_models = ["p.grok Grok 4.5"]');
+      expect(cfg).toContain('default = "p.grok Grok 4.5"');
+      expect(cfg).toContain('session_summary = "p.grok Grok 4.5"');
+      expect(cfg).toContain('fork_secondary_model = "p.grok Grok 4.5"');
+      expect(cfg).toContain('prompt_suggestions = false');
+      expect(env.GROK_PROMPT_SUGGESTIONS).toBe('0');
+      expect(cfg).not.toMatch(/^default = "grok-4\.6"$/m);
+      expect(cfg).toContain('base_url = "http://127.0.0.1:4242/v1"');
+
+      fs.rmSync(tmp, { recursive: true, force: true });
+      expect(fs.existsSync(path.join(userGrok, 'sessions', 'old.json'))).toBe(true);
+      expect(fs.readFileSync(path.join(userGrok, 'config.toml'), 'utf8')).toContain('default = "grok-4.6"');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('writes isolated Devin credentials.toml aimed at the gateway', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-devin-'));
     const env: NodeJS.ProcessEnv = {};
@@ -215,6 +308,12 @@ describe('injectProxyEndpoint', () => {
       const cred = fs.readFileSync(path.join(tmp, 'xdg', 'devin', 'credentials.toml'), 'utf8');
       expect(cred).toContain('windsurf_api_key = "asx-proxy-dummy"');
       expect(cred).toContain('api_server_url = "http://127.0.0.1:8080"');
+      expect(env.XDG_CONFIG_HOME).toBe(path.join(tmp, 'xdg-config'));
+      expect(env.XDG_CACHE_HOME).toBe(path.join(tmp, 'xdg-cache'));
+      expect(env.DEVIN_MODEL).toBeTruthy();
+      expect(env.DEVIN_PERMISSION_MODE).toBe('dangerous');
+      const cfg = JSON.parse(fs.readFileSync(path.join(tmp, 'xdg-config', 'devin', 'config.json'), 'utf8'));
+      expect(cfg.agent.model).toBe(env.DEVIN_MODEL);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
