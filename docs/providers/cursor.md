@@ -18,6 +18,14 @@ Vault login은 항상 공식 **`cursor-agent`** (`cursor.com/install`). `agent-l
 - 모델/effort는 CLI와 같이 `RequestedModel { model_id, parameters[{id,value}] }`. `--model 'base[effort=high]'` 브라켓과 legacy suffix(`base-high`)를 파라미터로 정규화한다.
 - 스키마는 `cursor-agent` 번들 + 라이브 캡처. field number는 추정 아님 (`cursor-proto.ts` 헤더). 다만 Cursor가 스키마를 바꾸면 깨진다 → experimental.
 
+### 제약 / 라이프사이클 (2026-09 벤치에서 확정)
+
+- **effort 게이팅**: 카탈로그 variant는 `base-effort`와 `base[effort=x]` 두 표기를 쓴다 — 둘 다 파싱해 모델별 수용 effort를 수집한다. picker choices가 `efforts`를 싣고, `resolveCursorModel`은 미지원 effort를 근사값으로 스냅한다 (grok-4.6 `max`/`ultra` → `xhigh`). verbatim 통과시키면 업스트림이 조용히 다른 레인으로 보낸다.
+- **exec op 거부**: `ExecServerMessage`의 미지원 op(7=read_args 등 네이티브 툴콜; 19/55는 span/hook 메타)는 턴을 끝내지 않고 같은 스트림에 typed `rejected`/`error` 결과 프레임으로 답한다 — `ExecClientMessage`의 `*_result` oneof가 `success|error|rejected`를 지원. 모델이 네이티브 툴을 반복 호출하는 루프 방지로 run당 6회 cap.
+- **run 정리**: stall 180s / max-turn 600s / tool-wait 1800s. 클라이언트 단절 시 `abortRequest`가 pending-call 대기 run을 즉시 close (과거엔 watchdog까지 잔류해 520s outlier 관측). reader 없는 run의 프레임 큐는 8MB cap.
+- **서버사이드 툴 부재**: cursor 백엔드는 요청의 `web_search`(codex/grok 서버사이드 툴)를 실행할 수 없다 — MCP 툴로만 노출되고 결과를 돌려줄 클라이언트가 없다. stateless 요청에 이 툴이 오면 run이 handshake 후 간헐 stall한다. grok 프론트엔드는 `models.web_search` pin으로 회피 (grok.md 참조); codex→cursor는 모델 지식/`no-web-tool` 폴백.
+- 벤치(동일 편집 태스크): codex→cursor ~26s med vs cursor-agent native ~68s med — ASX 경유가 더 빠르다 (codex 하네스 루프가 얕음).
+
 ### Frontend를 stock `cursor-agent`로 안 한 이유
 
 - stock 바이너리는 `--base-url`을 거부한다 (`Error: --base-url can only be used with agent-cli-local`). `localAgentRuntime`이 없는 빌드.

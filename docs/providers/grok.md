@@ -11,6 +11,9 @@ Frontend + backend. 한 제공자에 **OIDC 구독**과 **API key** 두 업스�
 - 스트림만 안정적이다. grok-build는 `reasoning_content` 델타를 `content`보다 먼저 보낸다 → COMMON `thinking_delta`.
 - 에이전트 포맷터는 COMMON `error`를 `delta.content`(`[asx-proxy] …`)로 내보낸 뒤 `stop`한다. 빈 200으로 삼키지 않는다.
 - Chat Completions function tool만 전달한다. native builtin은 이 와이어에 없어 drop.
+- **`/v1/responses`는 두 번째 네이티브 와이어다.** CLI의 서버사이드 `web_search` 툴이 `{base}/v1/responses`에 POST하고 응답의 `web_search_call` 아이템을 소비한다. COMMON으로 트랜스코딩하면 실검색이 사라지고 모델이 결과를 "생성"한다 — `providerServesFamily`가 grok의 responses 패밀리를 인정하고 `rewriteGrokResponses`가 업스트림 `/responses`로 무가공 passthrough한다.
+- CLI의 aux 모델 슬롯(`session_summary`/`web_search`/`image_description`/`prompt_suggestion`/`fork_secondary_model`)은 inject에서 가상 모델로 pin한다. `web_search`만은 **검색을 서버사이드로 실행할 수 있는 백엔드가 필요**해서 grok 계정이 있으면 `InjectAuxModels.webSearch`로 grok 가상 모델을 pin한다 (`src/gateway/launch.ts`). 비-grok 백엔드로 가면 cursor run이 handshake 후 stall → 세션 타임아웃까지 갔다 (2026-09-16 벤치, 540s).
+- web_search 업스트림 지연은 호출당 **18~143s로 극도로 가변** (cli-chat-proxy 직접 계측). grok→grok 벤치에서 native vs ASX 시간 차이의 대부분은 전송 오버헤드가 아니라 모델이 검색을 몇 번 호출했는지의 분산이다 — 턴당 프록시 오버헤드는 1초 미만.
 
 ## Credential / login
 

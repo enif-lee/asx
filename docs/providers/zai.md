@@ -53,6 +53,10 @@ Accept-Language: en-US,en
 
 패밀리 `chat-completions`. grok/pi → zai는 passthrough (thinking 미지정 시 disabled 주입). claude/codex → zai는 COMMON (thinking 기본 off, signature drop, Claude builtin drop).
 
+### Codex 전용 Responses 엔드포인트
+
+Z.AI는 coding PaaS와 별도로 **OpenAI Responses 와이어**를 `https://api.z.ai/api/v1`에 노출한다 (docs.z.ai/devpack/tool/codex). 네이티브 codex가 `wire_api = "responses"` + `experimental_bearer_token` + `model_catalog_json` 조합으로 직결 가능 — 벤치에서 native ~32.8s med vs ASX ~32.4s med로 passthrough 동급 확인 (2026-09-16).
+
 ## Models
 
 `GET https://api.z.ai/api/coding/paas/v4/models` — 로그인 검증에도 사용. 기본값 `glm-5.2`, `glm-5.2[1m]`, `glm-4.5-air`. `ASX_ZAI_MODELS`.

@@ -70,6 +70,12 @@ SSE: `response.output_text.delta` / `.done`, `response.output_item.added|done` (
 
 native: `web_search` → `{type:'web_search'}`, `codex_builtin` → raw. 그 외 builtin drop.
 
+### 제약 (2026-09 벤치에서 확정)
+
+- **custom/freeform 툴**: codex의 `apply_patch`는 `{type:'custom'}` (raw text input, JSON args 아님). function으로 flatten해 빈 schema를 내면 모델이 빈 인자로 호출 → 하네스가 거부 → 모델이 네이티브 툴로 우회하며 세션이 깨진다. COMMON에서는 `{input: string}` required 스키마 + `native.codex_custom`으로 왕복 보존하고, tool call은 `custom_tool_call` 스트림 아이템으로 역변환, 히스토리는 `{"input":…}`로 재생한다.
+- **effort 상속**: `~/.codex/config.toml`의 `model_reasoning_effort`가 `shareHarnessHome`을 통해 주입된 홈에 그대로 상속되어 **모든 요청**에 적용된다. `xhigh`는 같은 작업에서 `high-fast` 대비 ~2.3배 느리다 (grok-4.6 계측) — "프록시가 느리다"는 리포트는 모델 라우팅보다 effort 불일치를 먼저 의심.
+- **서버사이드 `web_search`는 실행형 백엔드에서만 동작**: codex는 응답에 `web_search_call` 아이템을 기대한다. cursor 같은 비실행 백엔드로 트랜스코딩되면 MCP function_call로만 보여 모델 지식/폴백에 의존한다.
+
 ## COMMON / passthrough
 
 패밀리 `responses`. codex→codex passthrough는 URL·계정 헤더·모델 id만 바꾸고 `store`/`stream` 제약을 보정한다.

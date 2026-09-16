@@ -14,7 +14,7 @@ Frontend + backend. Cognition/Windsurf **Connect-RPC**. 두 방향의 와이어�
 - 언프레임 `Content-Type: application/json` → HTTP **415**.
 - `application/connect+json` → HTTP 200이지만 **모든 모델**에 Connect trailer `resource_exhausted: an internal error occurred`가 온다. `asx list -u`의 Devin 쿼터와 무관하다. JSON chat은 정식 경로가 아니다.
 - `GetUserStatus` / `GetCliTeamSettings` / `GetCliModelConfigs` / `AssignModel*` 는 로그인 없이 CLI를 띄우기 위한 **synthetic** 응답이다. 실제 추론만 `GetChatMessage` → COMMON → 선택 백엔드.
-- 이미지를 COMMON으로 거의 안 나른다. upstream 메시지에 role enum이 관측되지 않아 transcript는 평탄 `{uuid, kind=1, text}`다. assistant 턴은 `[assistant]` 접두. 어시스턴트 tool call은 요청 시 텍스트 `name(args)`로 접는다. 응답 `f6` tool-call은 COMMON `tool_call`로 디코딩하고 CLI로는 같은 필드로 다시 인코딩한다.
+- 이미지를 COMMON으로 거의 안 나른다. prompt 메시지는 **구조화된 tool-call 필드**를 가진다: `f2` source enum (1=user/system, 2=assistant, 4=tool), `f6` 반복 ToolCall `{1 id, 2 name, 3 arguments}`, `f7` tool_call_id. 텍스트 `name(args)`로 접어내면 swe-2가 그 패턴을 학습해 몇 턴 뒤 tool_use 대신 텍스트 pseudo-call을 출력하고 조기 end_turn한다 (2026-09-16 재현). 응답 `f6` tool-call은 COMMON `tool_call`로 디코딩하고 CLI로는 같은 필드로 다시 인코딩한다. tool call만 있는 assistant 턴(텍스트 없음)도 버리지 않고 재생한다.
 - CLI가 보내는 `f31` 단말 지문은 생략해도 라이브 PONG이 된다. 서버가 요구하기 시작하면 캡처 값으로 추가한다.
 - 업스트림은 prompt뿐 아니라 **tool description(f10)** 도 스크린한다. Codex 0.147 unified-exec 툴 문서를 그대로 보내면 모든 모델에서 턴 전체가 `permission_denied: Unable to process request due to an MCP configuration issue.` 로 거부된다 (2026-09-16 라이브 검증: `exec_command`, `write_stdin` 설명 두 줄이 트리거). 문장 단위 fuzzy 매칭이라 접두/접미를 붙여도 걸리고, 한 단어만 바꿔도 통과한다 — 그래서 `scrubDevinScreenedText`가 해당 문장을 패러프레이즈한다.
 - enterprise는 credential의 `api_server_url`로 호스트만 바꾼다. 경로(`/exa.api_server_pb.…`)는 같다.
@@ -57,7 +57,7 @@ Connect-Protocol-Version: 1
 |---|---|
 | `f1` | metadata `{1 ide, 2 version, 3 apiKey, 4 locale, 5 os, 7 version, 12/28 'chisel'}` |
 | `f2` | system prompt 문자열 |
-| `f3*` | message `{1 uuid, 2 kind=1, 3 text}` — role enum 없음 |
+| `f3*` | message `{1 uuid, 2 source, 3 text, 6 tool_calls[], 7 tool_call_id}` — source: 1=user/system, 2=assistant, 4=tool |
 | `f7` | varint `5` |
 | `f8` | completion `{1:1, 2 maxTokens, 3:400, 5 temp-double, 7:40, 8:0.95}` |
 | `f10*` | tool `{1 name, 2 description, 3 parameters-JSON}` |
@@ -96,6 +96,8 @@ Injection: 격리 `XDG_DATA_HOME` + `XDG_CONFIG_HOME`, dummy `credentials.toml` 
 ## 라이브 검증
 
 2026-09-14 매트릭스에서 Devin 백엔드 11셀 + Devin 하니스 행 전부 PONG. 재현: `node scripts/live-matrix.mjs`. 보고서: [`docs/MATRIX_LIVE_REPORT.md`](../MATRIX_LIVE_REPORT.md).
+
+2026-09-16 크로스하네스 벤치 (`scripts/bench-cross-harness.mjs`, 동일 툴 태스크 ×3): claude→devin(swe-2) med 55.1s vs native devin med 39.1s — ~1.4배 (messages→binary 트랜스코딩 + aux 호출). 전수 성공.
 
 ## 파일
 
