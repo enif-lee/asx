@@ -1,75 +1,79 @@
 import Cocoa
 import WebKit
 
-enum StatusIconState: String {
-    case connecting, idle, active, success, warning, error, offline
+// MARK: - Gateway payloads
 
-    var animated: Bool { self == .connecting || self == .active || self == .success }
-    var color: NSColor {
-        switch self {
-        case .connecting: return .systemPurple
-        case .active: return NSColor(srgbRed: 0.02, green: 0.58, blue: 0.78, alpha: 1)
-        case .success: return NSColor(srgbRed: 0.12, green: 0.67, blue: 0.40, alpha: 1)
-        case .warning: return .systemOrange
-        case .error: return .systemRed
-        case .idle, .offline: return .black
-        }
+/// Per-account usage snapshot from GET /api/usage (polled every 30s).
+struct UsageRow: Decodable {
+    struct Window: Decodable { let usedPct: Double }
+    let accountName: String
+    let provider: String
+    let windows: [Window]?
+
+    /// Remaining quota 0...1 from the most constrained window; nil when unknown.
+    var remaining: Double? {
+        guard let windows, !windows.isEmpty else { return nil }
+        return max(0, 1 - windows.map(\.usedPct).max()! / 100)
+    }
+    var exhausted: Bool {
+        guard let windows, !windows.isEmpty else { return false }
+        return windows.map(\.usedPct).max()! >= 100
     }
 }
 
 struct GatewayHealth: Decodable {
+    struct ActiveAccount: Decodable {
+        let account: String
+        let provider: String
+    }
+    struct AccountResult: Decodable {
+        let at: Double
+        let status: String
+        let httpStatus: Int
+        let provider: String?
+    }
     struct Activity: Decodable {
-        struct Result: Decodable {
-            let at: Double
-            let status: String
-            let httpStatus: Int
-            let provider: String?
-        }
         let activeRequests: Int
-        let providers: [String]?
-        let lastResult: Result?
+        let activeAccounts: [ActiveAccount]?
+        let accountResults: [String: AccountResult]?
     }
     let status: String
     let service: String
     let activity: Activity?
 
-    func iconProvider(frame: Int) -> String? {
-        if let activity, activity.activeRequests > 0 {
-            guard let providers = activity.providers, !providers.isEmpty else { return nil }
-            return providers[(frame / 36) % providers.count]
-        }
-        return activity?.lastResult?.provider
-    }
+    var online: Bool { status == "ok" && service == "asx-gateway" }
+}
 
-    func iconState(now: TimeInterval = Date().timeIntervalSince1970) -> StatusIconState {
-        guard status == "ok", service == "asx-gateway" else { return .offline }
-        if let activity, activity.activeRequests > 0 { return .active }
-        guard let result = activity?.lastResult else { return .idle }
-        let age = now - result.at / 1000
-        if result.status == "error", age >= 0, age < 8 {
-            return [401, 403, 429].contains(result.httpStatus) ? .warning : .error
-        }
-        if result.status == "ok", age >= 0, age < 2 { return .success }
-        return .idle
-    }
+enum LinkState { case connecting, online, offline }
+
+/// One menubar bar: width encodes remaining quota, motion encodes activity.
+struct BarState {
+    let name: String
+    let provider: String
+    let remaining: Double?
+    let active: Bool
+    let errorFlash: Bool
+    let exhausted: Bool
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var statusItem: NSStatusItem?
     var popover = NSPopover()
     var webView: WKWebView!
-    lazy var baseStatusImage = Self.loadStatusImage() ?? Self.drawWordmarkImage()
     var health: GatewayHealth?
-    var iconState = StatusIconState.connecting
+    var usageRows: [UsageRow] = []
+    var usageLoaded = false
+    var everOnline = false
     var pollInFlight = false
+    var usageInFlight = false
     var statusTimer: Timer?
+    var usageTimer: Timer?
     var animationTimer: Timer?
-    var animationFrame = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem?.button {
-            button.image = Self.statusImage(base: baseStatusImage, state: .connecting)
+            button.image = Self.statusImage(link: .connecting, bars: nil, now: Date().timeIntervalSince1970, animate: false)
             button.imagePosition = .imageOnly
             button.imageScaling = .scaleProportionallyDown
             button.title = ""
@@ -104,11 +108,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
         loadDashboard()
         pollGatewayStatus()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollGatewayStatus() }
-        timer.tolerance = 0.2
-        RunLoop.main.add(timer, forMode: .common)
-        statusTimer = timer
+        pollUsage()
+        let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollGatewayStatus() }
+        statusTimer.tolerance = 0.2
+        RunLoop.main.add(statusTimer, forMode: .common)
+        self.statusTimer = statusTimer
+        let usageTimer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.pollUsage() }
+        usageTimer.tolerance = 2
+        RunLoop.main.add(usageTimer, forMode: .common)
+        self.usageTimer = usageTimer
     }
+
+    // MARK: - Polling
 
     func pollGatewayStatus() {
         guard !pollInFlight, let url = URL(string: "http://127.0.0.1:\(gatewayPort())/healthz") else { return }
@@ -121,40 +132,107 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 guard let self else { return }
                 self.pollInFlight = false
                 self.health = health
+                if health?.online == true { self.everOnline = true }
                 self.updateStatusIcon()
             }
         }.resume()
     }
 
-    func updateStatusIcon() {
-        let state = health?.iconState() ?? .offline
-        if iconState != state {
-            iconState = state
-            animationFrame = 0
-        }
-        let label: String
-        switch state {
-        case .connecting: label = "Connecting to gateway"
-        case .idle: label = "Ready"
-        case .active:
-            let providers = health?.activity?.providers?.joined(separator: ", ") ?? ""
-            label = "\(health?.activity?.activeRequests ?? 0) request(s) in progress\(providers.isEmpty ? "" : " · " + providers)"
-        case .success: label = "Request completed\(health?.activity?.lastResult?.provider.map { " · " + $0 } ?? "")"
-        case .warning:
-            label = health?.activity?.lastResult?.httpStatus == 429 ? "Rate limited — retry later" : "Sign-in or permission required"
-        case .error: label = "Last request failed"
-        case .offline: label = "Gateway offline"
-        }
-        statusItem?.button?.toolTip = "ASX — \(label)"
-        statusItem?.button?.setAccessibilityLabel("ASX — \(label)")
-        if state.animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            if animationTimer == nil {
-                let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in
-                    guard let self else { return }
-                    let providers = max(self.health?.activity?.providers?.count ?? 0, 1)
-                    self.animationFrame = (self.animationFrame + 1) % (36 * providers)
-                    self.drawStatusFrame()
+    func pollUsage() {
+        guard !usageInFlight, let url = URL(string: "http://127.0.0.1:\(gatewayPort())/api/usage") else { return }
+        usageInFlight = true
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let rows = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
+                ? data.flatMap { try? JSONDecoder().decode([UsageRow].self, from: $0) } : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.usageInFlight = false
+                if let rows {
+                    self.usageRows = rows
+                    self.usageLoaded = true
+                    self.updateStatusIcon()
                 }
+            }
+        }.resume()
+    }
+
+    // MARK: - Bar model
+
+    func linkState() -> LinkState {
+        guard let health else { return everOnline ? .offline : .connecting }
+        return health.online ? .online : .offline
+    }
+
+    func isFreshError(_ name: String, now: TimeInterval) -> Bool {
+        guard let r = health?.activity?.accountResults?[name], r.status == "error" else { return false }
+        let age = now - r.at / 1000
+        return age >= 0 && age < 8
+    }
+
+    /// Merged per-account bars, capped at maxBars. Nil while nothing is known yet.
+    /// Active accounts missing from the usage snapshot still get a bar so activity
+    /// is visible immediately at launch, before the first /api/usage lands.
+    func currentBars(now: TimeInterval = Date().timeIntervalSince1970) -> [BarState]? {
+        let actives = health?.activity?.activeAccounts ?? []
+        let activeNames = Set(actives.map(\.account))
+        var providersByAccount: [String: String] = [:]
+        for a in actives { providersByAccount[a.account] = a.provider }
+        for (name, r) in health?.activity?.accountResults ?? [:] {
+            if let p = r.provider { providersByAccount[name] = providersByAccount[name] ?? p }
+        }
+        var bars = usageRows.map { row in
+            BarState(name: row.accountName, provider: row.provider, remaining: row.remaining,
+                     active: activeNames.contains(row.accountName),
+                     errorFlash: isFreshError(row.accountName, now: now),
+                     exhausted: row.exhausted)
+        }
+        for name in activeNames.sorted() where !bars.contains(where: { $0.name == name }) {
+            bars.append(BarState(name: name, provider: providersByAccount[name] ?? "", remaining: nil,
+                                 active: true, errorFlash: isFreshError(name, now: now), exhausted: false))
+        }
+        if !usageLoaded && bars.isEmpty { return nil }
+        return Self.orderedBars(bars)
+    }
+
+    static func barPriority(_ b: BarState) -> Int {
+        if b.active { return 0 }
+        if b.errorFlash || b.exhausted { return 1 }
+        return 2
+    }
+
+    /// Stable registration order up to the cap; beyond it, attention first.
+    static func orderedBars(_ bars: [BarState]) -> [BarState] {
+        guard bars.count > maxBars else { return bars }
+        return bars.sorted {
+            let p0 = barPriority($0), p1 = barPriority($1)
+            if p0 != p1 { return p0 < p1 }
+            switch ($0.remaining, $1.remaining) {
+            case let (a?, b?): return a == b ? $0.name < $1.name : a < b
+            case (nil, _?): return false
+            case (_?, nil): return true
+            case (nil, nil): return $0.name < $1.name
+            }
+        }.prefix(maxBars).map { $0 }
+    }
+
+    static func needsAnimation(_ bars: [BarState]?) -> Bool {
+        guard let bars else { return true } // connecting placeholder pulses
+        return bars.contains { $0.active || $0.errorFlash }
+    }
+
+    // MARK: - Status item
+
+    func updateStatusIcon() {
+        let link = linkState()
+        let now = Date().timeIntervalSince1970
+        let bars = link == .online ? currentBars(now: now) : (usageLoaded ? currentBars(now: now) : nil)
+        let label = Self.toolTip(link: link, bars: bars, activeRequests: health?.activity?.activeRequests ?? 0)
+        statusItem?.button?.toolTip = label
+        statusItem?.button?.setAccessibilityLabel(label)
+        if Self.needsAnimation(bars) && link == .online && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if animationTimer == nil {
+                let timer = Timer(timeInterval: 1.0 / 24, repeats: true) { [weak self] _ in self?.drawStatusFrame() }
                 timer.tolerance = 0.015
                 RunLoop.main.add(timer, forMode: .common)
                 animationTimer = timer
@@ -162,16 +240,62 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         } else {
             animationTimer?.invalidate()
             animationTimer = nil
-            animationFrame = 0
         }
         drawStatusFrame()
     }
 
     func drawStatusFrame() {
+        let link = linkState()
+        let bars = link == .online ? currentBars() : (usageLoaded ? currentBars() : nil)
         statusItem?.button?.image = Self.statusImage(
-            base: baseStatusImage, state: iconState, phase: Double(animationFrame % 36) / 36,
-            provider: health?.iconProvider(frame: animationFrame)
-        )
+            link: link, bars: bars,
+            now: Date().timeIntervalSince1970,
+            animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    static func toolTip(link: LinkState, bars: [BarState]?, activeRequests: Int) -> String {
+        switch link {
+        case .connecting: return "ASX — Connecting to gateway"
+        case .offline: return "ASX — Gateway offline"
+        case .online: break
+        }
+        guard let bars, !bars.isEmpty else {
+            return "ASX — No accounts configured. Run asx login to add one."
+        }
+        var lines = [activeRequests > 0 ? "ASX — \(activeRequests) request(s) in progress" : "ASX — Ready"]
+        for b in bars {
+            var parts = [b.name]
+            if let rem = b.remaining {
+                parts.append("\(Int(round(rem * 100)))% left")
+            } else {
+                parts.append("usage unknown")
+            }
+            if b.exhausted { parts.append("exhausted") }
+            else if b.errorFlash { parts.append("failed") }
+            else if b.active { parts.append("active") }
+            lines.append(parts.joined(separator: " · "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Rendering
+
+    static let maxBars = 6
+    static let barCanvas = NSSize(width: 18, height: 18)
+    static let trackX = 0.0
+    static let trackW = 18.0
+    static let activeSpeed = 12.0 // pt/s for the rotation loop
+
+    static func barLayout(count: Int) -> (h: Double, gap: Double, top: Double) {
+        let h: Double, gap: Double
+        switch count {
+        case 1: h = 6; gap = 0
+        case 2: h = 5; gap = 2
+        case 3: h = 4; gap = 2
+        case 4: h = 3; gap = 1
+        default: h = 2; gap = 1
+        }
+        return (h, gap, (18 - (Double(count) * h + Double(count - 1) * gap)) / 2)
     }
 
     static func providerColor(_ provider: String?) -> NSColor {
@@ -184,107 +308,137 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         case "devin": rgb = 0x3B82F6
         case "zai": rgb = 0xEAB308
         case "pi": rgb = 0xEC4899
-        case "agy": rgb = 0x6366F1
-        default: return StatusIconState.active.color
+        case "agy", "gemini": rgb = 0x6366F1
+        default: return .systemGray
         }
         return NSColor(srgbRed: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
                        blue: Double(rgb & 255) / 255, alpha: 1)
     }
 
-    static func statusImage(base: NSImage, state: StatusIconState, phase: Double = 0, provider: String? = nil) -> NSImage {
-        if state == .idle { return base }
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
-            if state == .active {
-                let context = NSGraphicsContext.current!.cgContext
-                context.clip(to: rect)
-                for lane in 0...1 {
-                    // Hold the X, fly out along the arrow, then return from its tail.
-                    let t = (phase + Double(lane) * 0.12).truncatingRemainder(dividingBy: 1)
-                    var offset = 0.0
-                    var opacity = 1.0
-                    if t >= 0.18 && t < 0.48 {
-                        let p = (t - 0.18) / 0.30
-                        let eased = p * p * (3 - 2 * p)
-                        offset = 18 * eased
-                        opacity = 1 - eased
-                    } else if t >= 0.48 && t < 0.58 {
-                        continue
-                    } else if t >= 0.58 && t < 0.90 {
-                        let p = (t - 0.58) / 0.32
-                        let eased = 1 - pow(1 - p, 3)
-                        offset = -18 * (1 - eased)
-                        opacity = eased
-                    }
-                    let arrow = NSBezierPath()
-                    arrow.lineCapStyle = .round
-                    arrow.lineJoinStyle = .round
-                    if lane == 0 {
-                        arrow.move(to: NSPoint(x: 3, y: 3))
-                        arrow.line(to: NSPoint(x: 15, y: 15))
-                        arrow.move(to: NSPoint(x: 11, y: 15))
-                        arrow.line(to: NSPoint(x: 15, y: 15))
-                        arrow.line(to: NSPoint(x: 15, y: 11))
-                    } else {
-                        arrow.move(to: NSPoint(x: 3, y: 15))
-                        arrow.line(to: NSPoint(x: 7, y: 11))
-                        arrow.move(to: NSPoint(x: 11, y: 7))
-                        arrow.line(to: NSPoint(x: 15, y: 3))
-                        arrow.move(to: NSPoint(x: 11, y: 3))
-                        arrow.line(to: NSPoint(x: 15, y: 3))
-                        arrow.line(to: NSPoint(x: 15, y: 7))
-                    }
-                    context.saveGState()
-                    context.translateBy(x: offset, y: lane == 0 ? offset : -offset)
-                    let color = providerColor(provider)
-                    color.withAlphaComponent(opacity * 0.18).setStroke()
-                    arrow.lineWidth = 3.5
-                    arrow.stroke()
-                    color.withAlphaComponent(opacity).setStroke()
-                    arrow.lineWidth = 2
-                    arrow.stroke()
-                    context.restoreGState()
+    /// - link: connection state. bars nil = nothing known yet (placeholder).
+    /// - bars == [] while online renders the no-accounts asterisk.
+    /// - animate false freezes all pulses at peak for Reduce Motion / static frames.
+    static func statusImage(link: LinkState, bars: [BarState]?, now: TimeInterval, animate: Bool) -> NSImage {
+        if link == .online, let bars, bars.isEmpty { return asteriskImage() }
+        let shown = bars ?? []
+        let image = NSImage(size: barCanvas, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            if shown.isEmpty {
+                let pulse = animate ? 0.65 + 0.35 * sin(now * 4) : 0.8
+                NSColor.gray.withAlphaComponent(0.6 * pulse).setFill()
+                NSBezierPath(roundedRect: NSRect(x: trackX, y: 6, width: trackW, height: 6), xRadius: 2, yRadius: 2).fill()
+            } else {
+                let (h, gap, top) = barLayout(count: shown.count)
+                for (i, bar) in shown.enumerated() {
+                    drawBar(bar, index: i, h: h, gap: gap, top: top, now: now, animate: animate,
+                            dim: link == .offline, ctx: ctx)
+                }
+            }
+            if link == .offline { drawOfflineBadge(ctx: ctx) }
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    static func drawBar(_ bar: BarState, index i: Int, h: Double, gap: Double, top: Double,
+                        now: TimeInterval, animate: Bool, dim: Bool, ctx: CGContext) {
+        let y = 18 - top - Double(i) * (h + gap) - h
+        let trackRect = NSRect(x: trackX, y: y, width: trackW, height: h)
+        let rx = min(1.2, h / 2)
+        let color = providerColor(bar.provider.isEmpty ? nil : bar.provider)
+        ctx.saveGState()
+        if dim { ctx.setAlpha(0.45) }
+        defer { ctx.restoreGState() }
+        // Track: darkened translucent gray shared by light/dark menu bars.
+        NSColor.gray.withAlphaComponent(bar.errorFlash || bar.exhausted ? 0.45 : 0.6).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).fill()
+        if bar.errorFlash {
+            let pulse = animate ? 0.7 + 0.3 * sin(now * 2 * .pi) : 1
+            NSColor.systemRed.withAlphaComponent(pulse).setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).fill()
+        } else if bar.exhausted {
+            NSColor.systemRed.setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).fill()
+        } else if let rem = bar.remaining {
+            let w = max(2, min(trackW, rem * trackW))
+            if bar.active && animate {
+                if w >= trackW - 0.5 {
+                    // Full bar has no room to travel — pulse instead.
+                    let pulse = 0.55 + 0.45 * sin(now * 2 * .pi / 1.2)
+                    color.withAlphaComponent(pulse).setFill()
+                    NSBezierPath(roundedRect: NSRect(x: trackX, y: y, width: w, height: h),
+                                             xRadius: rx, yRadius: rx).fill()
+                } else {
+                    // Rotation loop: the block crosses the line, vanishes past the
+                    // right edge and re-enters from the left. Both loop ends are
+                    // fully invisible, so the wrap has no visible jump cut.
+                    let cycle = trackW + w
+                    let phase = (now * activeSpeed / cycle + Double(i) * 0.37)
+                        .truncatingRemainder(dividingBy: 1)
+                    let x = trackX - w + (phase < 0 ? phase + 1 : phase) * cycle
+                    ctx.saveGState()
+                    NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).addClip()
+                    color.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: x, y: y, width: w, height: h),
+                                             xRadius: rx, yRadius: rx).fill()
+                    ctx.restoreGState()
                 }
             } else {
-                let pulse = state == .success || state == .connecting ? 0.8 + 0.2 * sin(phase * .pi * 2) : 1
-                base.draw(in: rect, from: .zero, operation: .sourceOver, fraction: state == .offline ? 0.45 : pulse)
-                (state == .success && provider != nil ? providerColor(provider) : state.color).setFill()
-                rect.fill(using: .sourceAtop)
+                color.setFill()
+                NSBezierPath(roundedRect: NSRect(x: trackX, y: y, width: w, height: h),
+                                         xRadius: rx, yRadius: rx).fill()
             }
-            if state == .warning || state == .error || state == .offline {
-                let context = NSGraphicsContext.current!.cgContext
-                context.clear(CGRect(x: 10, y: 0, width: 8, height: 8))
-                state.color.setFill()
-                let badge = NSBezierPath()
-                if state == .warning {
-                    badge.move(to: NSPoint(x: 14, y: 8))
-                    badge.line(to: NSPoint(x: 10, y: 1))
-                    badge.line(to: NSPoint(x: 18, y: 1))
-                    badge.close()
-                } else {
-                    badge.appendOval(in: NSRect(x: 10.5, y: 0.5, width: 7, height: 7))
-                }
-                badge.fill()
-                context.saveGState()
-                context.setBlendMode(.clear)
-                let mark = NSBezierPath()
-                mark.lineWidth = 1.2
-                mark.lineCapStyle = .round
-                if state == .offline {
-                    mark.move(to: NSPoint(x: 12, y: 4))
-                    mark.line(to: NSPoint(x: 16, y: 4))
-                } else {
-                    mark.move(to: NSPoint(x: 14, y: 5.7))
-                    mark.line(to: NSPoint(x: 14, y: 3.9))
-                    NSBezierPath(ovalIn: NSRect(x: 13.4, y: 1.9, width: 1.2, height: 1.2)).fill()
-                }
-                mark.stroke()
-                context.restoreGState()
+        } else if bar.active && animate {
+            // Active but quota unknown: pulse the ghost fill.
+            let pulse = 0.16 + 0.20 * (0.5 + 0.5 * sin(now * 2 * .pi / 1.2))
+            color.withAlphaComponent(pulse).setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).fill()
+        } else {
+            color.withAlphaComponent(0.28).setFill()
+            NSBezierPath(roundedRect: trackRect, xRadius: rx, yRadius: rx).fill()
+        }
+    }
+
+    static func drawOfflineBadge(ctx: CGContext) {
+        ctx.clear(CGRect(x: 10, y: 0, width: 8, height: 8))
+        NSColor.systemGray.setFill()
+        NSBezierPath(ovalIn: NSRect(x: 10.5, y: 0.5, width: 7, height: 7)).fill()
+        ctx.saveGState()
+        ctx.setBlendMode(.clear)
+        let mark = NSBezierPath()
+        mark.lineWidth = 1.2
+        mark.lineCapStyle = .round
+        mark.move(to: NSPoint(x: 12, y: 4))
+        mark.line(to: NSPoint(x: 16, y: 4))
+        mark.stroke()
+        ctx.restoreGState()
+    }
+
+    /// No accounts: circled asterisk, template so it adapts to light/dark.
+    static func asteriskImage() -> NSImage {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            NSColor.black.setStroke()
+            let circle = NSBezierPath(ovalIn: NSRect(x: 2.5, y: 2.5, width: 13, height: 13))
+            circle.lineWidth = 1.6
+            circle.stroke()
+            let cx = 9.0, cy = 9.0, len = 3.1
+            for deg in [90.0, 30.0, 150.0] {
+                let t = deg * .pi / 180
+                let line = NSBezierPath()
+                line.lineCapStyle = .round
+                line.lineWidth = 1.5
+                line.move(to: NSPoint(x: cx - len * cos(t), y: cy - len * sin(t)))
+                line.line(to: NSPoint(x: cx + len * cos(t), y: cy + len * sin(t)))
+                line.stroke()
             }
             return true
         }
-        image.isTemplate = state == .offline
+        image.isTemplate = true
         return image
     }
+
+    // MARK: - Dashboard popover
 
     func isDashboardLoaded() -> Bool {
         guard let url = webView.url, let host = url.host else { return false }
@@ -358,45 +512,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         loadOfflinePage()
-    }
-
-    static func iconFileURL() -> URL {
-        let arg = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        return arg.deletingLastPathComponent().appendingPathComponent("asx-menubar-icon.svg")
-    }
-
-    static let embeddedIconSVG = """
-    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" role="img" aria-label="[asx]">
-      <g fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M3 3l4 4m4 4 4 4M11 15h4v-4"/>
-        <path d="M3 15 15 3m-4 0h4v4"/>
-      </g>
-    </svg>
-    """
-
-    static func loadStatusImage() -> NSImage? {
-        let fromDisk = NSImage(contentsOf: iconFileURL())
-        let fromEmbed = embeddedIconSVG.data(using: .utf8).flatMap { NSImage(data: $0) }
-        guard let image = fromDisk ?? fromEmbed else { return nil }
-        image.isTemplate = true
-        image.size = NSSize(width: 18, height: 18)
-        return image
-    }
-
-    static func drawWordmarkImage() -> NSImage {
-        let mark = "[a]"
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .heavy),
-            .foregroundColor: NSColor.black,
-        ]
-        let textSize = mark.size(withAttributes: attrs)
-        let image = NSImage(size: NSSize(width: 18, height: 18))
-        image.lockFocus()
-        let origin = NSPoint(x: (18 - textSize.width) / 2, y: (18 - textSize.height) / 2)
-        mark.draw(at: origin, withAttributes: attrs)
-        image.unlockFocus()
-        image.isTemplate = true
-        return image
     }
 }
 
