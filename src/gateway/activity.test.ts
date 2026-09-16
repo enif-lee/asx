@@ -44,15 +44,22 @@ it('tracks concurrent streams, completion and cancellation without counting heal
       controller.enqueue(encode({ type: 'response.output_text.delta', delta: 'working' }));
     },
   }), { headers: { 'Content-Type': 'text/event-stream' } }));
-  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null });
+  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
   await (await post('/v1/messages/count_tokens')).text();
   await (await post('/exa.service/GetUserStatus')).text();
-  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null });
+  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
 
   const first = await post();
   const second = await post('/v1/messages', undefined, 'test.claude');
   const third = await post();
-  expect(await activity()).toMatchObject({ activeRequests: 3, providers: ['claude', 'codex'] });
+  expect(await activity()).toMatchObject({
+    activeRequests: 3,
+    providers: ['claude', 'codex'],
+    activeAccounts: [
+      { account: 'test.claude', provider: 'claude' },
+      { account: 'test.codex', provider: 'codex' },
+    ],
+  });
   streams[0].enqueue(encode({ type: 'response.completed' }));
   streams[0].close();
   await first.text();
@@ -64,7 +71,16 @@ it('tracks concurrent streams, completion and cancellation without counting heal
   streams[1].enqueue(encode({ type: 'message_stop' }));
   streams[1].close();
   await second.text();
-  expect(await activity()).toMatchObject({ activeRequests: 0, providers: [], lastResult: { status: 'ok', httpStatus: 200, provider: 'claude' } });
+  expect(await activity()).toMatchObject({
+    activeRequests: 0,
+    providers: [],
+    activeAccounts: [],
+    lastResult: { status: 'ok', httpStatus: 200, provider: 'claude' },
+    accountResults: {
+      'test.codex': { status: 'ok', httpStatus: 200, provider: 'codex' },
+      'test.claude': { status: 'ok', httpStatus: 200, provider: 'claude' },
+    },
+  });
 
   const abort = new AbortController();
   const cancelled = await post('/v1/responses', abort.signal);
@@ -83,7 +99,13 @@ it('reports credential failures before dispatch', async () => {
   const result = await post();
   expect(result.status).toBe(401);
   await result.text();
-  expect(await activity()).toMatchObject({ activeRequests: 0, providers: [], lastResult: { status: 'error', httpStatus: 401, provider: null } });
+  expect(await activity()).toMatchObject({
+    activeRequests: 0,
+    providers: [],
+    activeAccounts: [],
+    lastResult: { status: 'error', httpStatus: 401, provider: null },
+    accountResults: { 'test.codex': { status: 'error', httpStatus: 401, provider: null } },
+  });
 });
 
 it.each(['/v1/responses', '/v1/messages', '/exa.service/GetChatMessage'])(
@@ -94,6 +116,12 @@ it.each(['/v1/responses', '/v1/messages', '/exa.service/GetChatMessage'])(
     const result = await post(path);
     expect(result.status).toBe(200);
     await result.text();
-    expect(await activity()).toMatchObject({ activeRequests: 0, providers: [], lastResult: { status: 'error', httpStatus: 500, provider: 'codex' } });
+    expect(await activity()).toMatchObject({
+      activeRequests: 0,
+      providers: [],
+      activeAccounts: [],
+      lastResult: { status: 'error', httpStatus: 500, provider: 'codex' },
+      accountResults: { 'test.codex': { status: 'error', httpStatus: 500, provider: 'codex' } },
+    });
   },
 );

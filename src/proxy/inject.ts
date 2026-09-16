@@ -29,6 +29,11 @@ function scratchAgentHome(provider: string): string {
 // When backendCredential is set, we refresh the model list from the provider API first
 // (Grok /v1/models, Z.AI /models) so the agent picker is not stuck on hardcoded defaults.
 
+export interface InjectAuxModels {
+  /** Model id used for grok's server-side web_search sub-requests. */
+  webSearch?: string;
+}
+
 export async function injectProxyEndpoint(
   sourceProvider: string,
   env: NodeJS.ProcessEnv,
@@ -38,6 +43,7 @@ export async function injectProxyEndpoint(
   backendCredential?: string,
   modelIds?: string[],
   modelAliases?: Map<string, string>,
+  auxModels?: InjectAuxModels,
 ): Promise<void> {
   const prov = sourceProvider.toLowerCase();
   const backend = (backendProvider || prov).toLowerCase();
@@ -53,7 +59,7 @@ export async function injectProxyEndpoint(
   } else if (prov.includes('claude')) {
     await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir);
   } else if (prov === 'grok') {
-    await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+    await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id), auxModels);
   } else if (prov === 'pi') {
     await injectPiProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'agy' || prov === 'gemini') {
@@ -255,7 +261,7 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   env.OPENAI_BASE_URL = proxyBaseUrl;
 }
 
-async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[]) {
+async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[], auxModels?: InjectAuxModels) {
   const userHome = resolveUserHarnessHome(env, 'GROK_HOME', '.grok');
   let grokHome = env.GROK_HOME as string | undefined;
   if (!grokHome && tmpDir) {
@@ -298,7 +304,10 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
         // Title/recap/search/fork otherwise keep first-party grok-4.x and
         // hit cli-chat-proxy without auth — that aborts the session after turn 1.
         session_summary: q(list[0]),
-        web_search: q(list[0]),
+        // web_search is a server-side tool: grok posts to {base}/v1/responses
+        // and expects web_search_call items back. Non-grok backends cannot
+        // execute it, so prefer a grok-backed virtual model when one exists.
+        web_search: q(auxModels?.webSearch || list[0]),
         image_description: q(list[0]),
         prompt_suggestion: q(list[0]),
       },

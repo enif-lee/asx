@@ -43,3 +43,17 @@ export function wireFamilyForPath(urlPath: string): WireFamily | undefined {
 export function sameWireFamily(source: WireFamily | undefined, target: WireFamily): boolean {
   return source != null && source !== 'binary' && source === target;
 }
+
+/**
+ * True when the backend can natively serve the given wire family — either its
+ * primary wire or a secondary upstream surface. Grok's cli-chat-proxy exposes
+ * /v1/responses (used by the CLI's server-side web_search tool) in addition to
+ * /v1/chat/completions; transcoding those through COMMON drops the server-side
+ * tool and turns a ~1s search into a full LLM generation.
+ */
+export function providerServesFamily(provider: string, family: WireFamily | undefined): boolean {
+  if (!family) return false;
+  const p = (provider || '').toLowerCase();
+  if ((p === 'grok' || p === 'xai') && family === 'responses') return true;
+  return sameWireFamily(family, wireFamilyForProvider(p));
+}

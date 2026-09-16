@@ -8,7 +8,7 @@ import {
   forEachUpstreamEvent,
   toolAccumulator,
 } from '../proxy/server.js';
-import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily, providerServesFamily } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
 import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { prewarmProviderOrigins } from '../proxy/http-transport.js';
@@ -133,7 +133,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
   const stats = opts.stats ?? defaultStatsManager;
-  const activeProviders = new Map<http.ServerResponse, string>();
+  const activeReqs = new Map<http.ServerResponse, { account: string; provider: string }>();
+  // Latest terminal result per account — drives the menubar's per-bar error flash.
+  const accountResults = new Map<string, { at: number; status: 'ok' | 'error' | 'cancelled'; httpStatus: number; provider: string | null }>();
   const activity = {
     activeRequests: 0,
     lastResult: null as { at: number; status: 'ok' | 'error' | 'cancelled'; httpStatus: number; provider: string | null } | null,
@@ -142,26 +144,32 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     activity.activeRequests++;
     let finished = false;
     let failureStatus = 0;
+    let account: string | null = null;
     let provider: string | null = null;
     const finish = (cancelled = false) => {
       if (finished) return;
       finished = true;
       activity.activeRequests--;
-      activeProviders.delete(res);
+      activeReqs.delete(res);
       const httpStatus = failureStatus || res.statusCode;
-      activity.lastResult = {
+      const result = {
         at: Date.now(), httpStatus, provider,
-        status: cancelled ? 'cancelled' : httpStatus >= 400 ? 'error' : 'ok',
+        status: (cancelled ? 'cancelled' : httpStatus >= 400 ? 'error' : 'ok') as 'ok' | 'error' | 'cancelled',
       };
+      activity.lastResult = result;
+      if (account) accountResults.set(account, { ...result });
     };
     res.once('close', () => { if (!res.writableFinished) finish(true); });
     return {
       finish,
       fail: (status = 500) => { failureStatus = status >= 400 ? status : 500; },
-      setProvider: (value: string) => {
+      // A null provider records the account for the terminal result without
+      // marking it active (used for pre-dispatch credential failures).
+      setRequester: (accountName: string, value: string | null) => {
         if (finished) return;
-        provider = normalizeProvider(value) ?? value.toLowerCase();
-        activeProviders.set(res, provider);
+        account = accountName;
+        provider = value == null ? null : normalizeProvider(value) ?? value.toLowerCase();
+        if (provider) activeReqs.set(res, { account, provider });
       },
     };
   };
@@ -184,9 +192,17 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // 1. Healthcheck
     if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      const activeList = [...activeReqs.values()];
       res.end(JSON.stringify({
         status: 'ok', service: 'asx-gateway', port,
-        activity: { ...activity, providers: [...new Set(activeProviders.values())].sort() },
+        activity: {
+          ...activity,
+          providers: [...new Set(activeList.map((v) => v.provider))].sort(),
+          activeAccounts: [...new Map(activeList.map((v) => [v.account, v.provider])).entries()]
+            .map(([account, provider]) => ({ account, provider }))
+            .sort((a, b) => a.account.localeCompare(b.account)),
+          accountResults: Object.fromEntries(accountResults),
+        },
       }));
       return;
     }
@@ -398,7 +414,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           onError: requestActivity?.fail,
           resolveTarget: async (model, header) => {
             const target = await resolveTarget(opts, model, header);
-            if (target.cred) requestActivity?.setProvider(target.cred.provider);
+            if (target.cred) requestActivity?.setRequester(target.targetAccount, target.cred.provider);
             return target;
           },
           listVirtualIds: async () => sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())).map((m) => m.id),
@@ -530,6 +546,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const { route, targetAccount, cred } = await resolveTarget(opts, requestedModel, headerProfile);
 
       if (!cred) {
+        requestActivity.setRequester(targetAccount, null);
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>`,
@@ -541,7 +558,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       const sourceProvider = detectSourceProvider(urlPath, req);
       const targetProvider = cred.provider.toLowerCase();
-      requestActivity.setProvider(targetProvider);
+      requestActivity.setRequester(targetAccount, targetProvider);
 
       // Same wire family on both ends → rewrite auth/model and pipe bytes through;
       // COMMON transcode runs only when the families differ.
@@ -562,7 +579,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           error: extra?.error,
         });
       };
-      if (sameWireFamily(sourceFamily, targetFamily)) {
+      // The wire family actually used upstream: normally the shared family,
+      // or the source family when the provider serves it as a secondary
+      // surface (e.g. grok's /v1/responses for server-side web_search).
+      const passthroughFamily = sameWireFamily(sourceFamily, targetFamily)
+        ? sourceFamily
+        : providerServesFamily(targetProvider, sourceFamily) ? sourceFamily : undefined;
+      if (passthroughFamily) {
         const buildPassthrough = (token: string) => rewritePassthrough(targetProvider, {
           path: urlPath, body, cred: token, model: route.realModel,
           agentHeaders: req.headers,
@@ -586,7 +609,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (upstreamRes.ok && errText == null) {
             let usage = newUsageAcc();
             await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
-              family: targetFamily ?? undefined,
+              family: passthroughFamily,
               onUsage: (u) => { usage = mergeUsage(usage, u); },
               onError: () => requestActivity.fail(),
             });

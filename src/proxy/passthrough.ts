@@ -50,6 +50,11 @@ export function rewritePassthrough(targetProvider: string, input: RewriteInput):
   const provider = canonicalModelProvider(targetProvider);
   const family: WireFamily = wireFamilyForProvider(provider);
   try {
+    // Secondary-wire passthroughs: the provider's upstream also speaks the
+    // request's wire even though it isn't the provider's primary family.
+    if ((provider === 'grok' || provider === 'xai') && /\/responses\/?$/.test(input.path)) {
+      return rewriteGrokResponses(input);
+    }
     switch (family) {
       case 'messages': return rewriteClaude(input);
       case 'responses': return rewriteCodex(input);
@@ -221,6 +226,18 @@ function rewriteChat(provider: string, { body, cred, model }: RewriteInput): Pas
   // grok — the backend's upstream resolver picks OIDC (cli-chat-proxy) vs api.x.ai.
   const up = grokUpstream(cred, next.model);
   return { url: up.url, headers: up.headers, body: JSON.stringify(next) };
+}
+
+/**
+ * Grok's secondary surface: the CLI's server-side web_search tool posts the
+ * OpenAI Responses wire to {base}/v1/responses on cli-chat-proxy (or api.x.ai).
+ * Same auth headers as chat completions; only the path and model differ.
+ */
+function rewriteGrokResponses({ body, cred, model }: RewriteInput): PassthroughRequest {
+  const choice = resolveChoice('grok', model);
+  const up = grokUpstream(cred, choice.model);
+  const url = up.url.replace(/\/chat\/completions$/, '/responses');
+  return { url, headers: up.headers, body: JSON.stringify({ ...body, model: choice.model }) };
 }
 
 /**

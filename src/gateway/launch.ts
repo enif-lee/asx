@@ -43,6 +43,9 @@ export async function setupAgentProxyEnv(
     ? [...virtuals.filter((m) => m.accountName === backendProfile), ...virtuals.filter((m) => m.accountName !== backendProfile)].map((m) => m.id)
     : virtuals.map((m) => m.id);
   const modelAliases = new Map(virtuals.map((m) => [m.id, m.realModel]));
+  // Grok's web_search sub-requests need a backend that executes search
+  // server-side; only grok accounts do, so pin the aux slot to one if present.
+  const webSearchModel = virtuals.find((m) => m.provider === 'grok')?.id;
 
   await injectProxyEndpoint(
     frontend,
@@ -53,6 +56,7 @@ export async function setupAgentProxyEnv(
     undefined,
     modelIds,
     modelAliases,
+    { webSearch: webSearchModel },
   );
 
   const cleanup = () => {

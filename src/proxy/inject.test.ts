@@ -298,6 +298,27 @@ default = "grok-4.6"
     }
   });
 
+  it('pins grok web_search to the aux model so server-side search reaches a search-capable backend', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-grok-aux-'));
+    const env: NodeJS.ProcessEnv = { HOME: tmp };
+    try {
+      await injectProxyEndpoint('grok', env, 'http://127.0.0.1:4242', tmp, 'cursor', undefined,
+        ['p.cursor Grok 4.6', 'p.grok Grok 4.6'], undefined, { webSearch: 'p.grok Grok 4.6' });
+      const cfg = fs.readFileSync(path.join(env.GROK_HOME as string, 'config.toml'), 'utf8');
+      expect(cfg).toContain('web_search = "p.grok Grok 4.6"');
+      // Other aux slots stay on the profile model.
+      expect(cfg).toContain('session_summary = "p.cursor Grok 4.6"');
+      // Without an aux pin, web_search falls back to the first model.
+      const env2: NodeJS.ProcessEnv = { HOME: tmp };
+      await injectProxyEndpoint('grok', env2, 'http://127.0.0.1:4242', path.join(tmp, 't2'), 'cursor', undefined,
+        ['p.cursor Grok 4.6']);
+      const cfg2 = fs.readFileSync(path.join(env2.GROK_HOME as string, 'config.toml'), 'utf8');
+      expect(cfg2).toContain('web_search = "p.cursor Grok 4.6"');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('writes isolated Devin credentials.toml aimed at the gateway', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-devin-'));
     const env: NodeJS.ProcessEnv = {};
