@@ -86,6 +86,23 @@ describe('RequestLog', () => {
     expect(log.getCounters()).toEqual([]);
   });
 
+  it('recovers from a corrupt (non-sqlite) db file by moving it aside', () => {
+    log.close();
+    // Zero-filled file — what a crashed/preallocated write leaves behind.
+    fs.writeFileSync(dbPath, Buffer.alloc(4096));
+    const recovered = new RequestLog(dbPath);
+    try {
+      expect(recovered.ready).toBe(true);
+      recovered.recordRequest({ account: 'a', provider: 'p', input: 5, output: 1 });
+      expect(recovered.getTotals().requests).toBe(1);
+      const asides = fs.readdirSync(path.dirname(dbPath)).filter((f) => f.includes('.corrupt-'));
+      expect(asides.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      recovered.close();
+      log = new RequestLog(tmpDb()); // fresh handle for afterEach
+    }
+  });
+
   it('migrates the legacy gateway-stats.json once', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-legacy-'));
     const legacy = path.join(dir, 'gateway-stats.json');

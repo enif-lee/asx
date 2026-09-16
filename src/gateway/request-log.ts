@@ -171,19 +171,42 @@ export class RequestLog {
       return;
     }
     try {
-      if (!this.memoryOnly) fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-      const db = new DatabaseSync(this.dbPath);
-      try { db.exec('PRAGMA journal_mode = WAL'); } catch {}
-      try { db.exec('PRAGMA busy_timeout = 5000'); } catch {}
-      try { db.exec('PRAGMA synchronous = NORMAL'); } catch {}
-      db.exec(SCHEMA);
-      this.db = db;
+      this.db = this.tryOpen(DatabaseSync);
       this.maybeMigrateLegacy();
     } catch (e: any) {
-      dlog(`[stats] cannot open ${this.dbPath} (${e?.message || e}) — stats memory-only`);
       try { (this.db as any)?.close?.(); } catch {}
       this.db = null;
+      // A file that isn't a sqlite DB (e.g. zero-filled by a crashed or
+      // preallocated write) can never recover — move it aside once and
+      // recreate, rather than silently running memory-only forever.
+      if (!this.memoryOnly && /not a database/i.test(e?.message || '') && fs.existsSync(this.dbPath)) {
+        try {
+          const aside = `${this.dbPath}.corrupt-${Date.now()}`;
+          for (const suffix of ['', '-wal', '-shm']) {
+            const f = this.dbPath + suffix;
+            if (fs.existsSync(f)) fs.renameSync(f, aside + suffix);
+          }
+          dlog(`[stats] ${this.dbPath} is not a sqlite database — moved aside, recreating`);
+          this.db = this.tryOpen(DatabaseSync);
+          this.maybeMigrateLegacy();
+        } catch (e2: any) {
+          dlog(`[stats] recreate failed (${e2?.message || e2}) — stats memory-only`);
+          this.db = null;
+        }
+      } else {
+        dlog(`[stats] cannot open ${this.dbPath} (${e?.message || e}) — stats memory-only`);
+      }
     }
+  }
+
+  private tryOpen(DatabaseSync: any): Db {
+    if (!this.memoryOnly) fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const db = new DatabaseSync(this.dbPath);
+    try { db.exec('PRAGMA journal_mode = WAL'); } catch {}
+    try { db.exec('PRAGMA busy_timeout = 5000'); } catch {}
+    try { db.exec('PRAGMA synchronous = NORMAL'); } catch {}
+    db.exec(SCHEMA);
+    return db;
   }
 
   get ready(): boolean {
