@@ -429,6 +429,61 @@ describe('pickBackend grok + devin', () => {
     expect(fieldVarint(msgs[2], 2)).toBe(4);
   });
 
+  it('re-interleaves grouped parallel calls so each result follows its call turn', () => {
+    // Codex batches parallel calls then all outputs (A,A,T,T). The upstream
+    // rejects a tool result that does not immediately follow the assistant
+    // turn carrying its call with `invalid_argument`, so the encoder pulls
+    // each result forward. Verified live: grouped ordering fails, interleaved
+    // ordering completes.
+    const req = {
+      model: 'swe-2',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'parallel seed' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'a1', name: 'Bash', arguments: '{"command":"ls"}' }] },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'a2', name: 'Read', arguments: '{}' }] },
+        { role: 'tool', content: 'r1', toolCallId: 'a1' },
+        { role: 'tool', content: 'r2', toolCallId: 'a2' },
+        { role: 'user', content: 'next' },
+      ],
+    } as any;
+    const msgs = decodeFields(encodeDevinChatRequest(req, 'k', 'swe-2-medium'))
+      .filter((f) => f.field === 3 && f.wire === 2)
+      .map((f) => f.value as Uint8Array);
+    expect(msgs).toHaveLength(6);
+    const shape = msgs.map((m) => ({
+      source: fieldVarint(m, 2),
+      callId: fieldString(m, 7),
+      calls: decodeFields(m).filter((f) => f.field === 6).map((f) => fieldString(f.value as Uint8Array, 1)),
+    }));
+    expect(shape).toEqual([
+      { source: 1, callId: undefined, calls: [] },
+      { source: 2, callId: undefined, calls: ['a1'] },
+      { source: 4, callId: 'a1', calls: [] },
+      { source: 2, callId: undefined, calls: ['a2'] },
+      { source: 4, callId: 'a2', calls: [] },
+      { source: 1, callId: undefined, calls: [] },
+    ]);
+  });
+
+  it('leaves dangling tool results in place instead of dropping them', () => {
+    const req = {
+      model: 'swe-2',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'dangling seed' },
+        { role: 'tool', content: 'orphan', toolCallId: 'missing' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'b1', name: 'Bash', arguments: '{}' }] },
+      ],
+    } as any;
+    const msgs = decodeFields(encodeDevinChatRequest(req, 'k', 'swe-2-medium'))
+      .filter((f) => f.field === 3 && f.wire === 2)
+      .map((f) => f.value as Uint8Array);
+    expect(msgs).toHaveLength(3);
+    expect(fieldVarint(msgs[1], 2)).toBe(4);
+    expect(fieldString(msgs[1], 7)).toBe('missing');
+  });
+
   it('scrubs apply_patch tool-doc triggers and billing-header lines (D4)', () => {
     expect(scrubDevinScreenedText('Input type is FREEFORM text')).toBe('Input type is free-form text');
     expect(scrubDevinScreenedText('Apply edits. Do not wrap the patch in JSON. Done.'))

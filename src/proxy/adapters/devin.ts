@@ -160,7 +160,7 @@ const DEVIN_SOURCE_BY_ROLE: Record<string, number> = {
  * emitted by this backend, so foreign signatures are never replayed upstream.
  */
 export function devinMessagesFromCommon(req: CommonRequest): DevinPromptMessage[] {
-  const out: DevinPromptMessage[] = [];
+  const raw: DevinPromptMessage[] = [];
   for (const m of req.messages) {
     let content = m.content || '';
     const images: Array<{ data: string; mime: string }> = [];
@@ -208,7 +208,36 @@ export function devinMessagesFromCommon(req: CommonRequest): DevinPromptMessage[
       msg.signature = signature;
       if (signatureType) msg.signatureType = signatureType;
     }
-    out.push(msg);
+    raw.push(msg);
+  }
+
+  // The upstream validates that a tool-result turn immediately follows the
+  // assistant turn carrying its call. Parallel-call transcripts arrive grouped
+  // (A(c1)A(c2)T(r1)T(r2)) and get `invalid_argument` — pull each result
+  // forward to sit right after its call. Results with no matching call (or
+  // already emitted) keep their original position.
+  const byCallId = new Map<string, DevinPromptMessage[]>();
+  for (const m of raw) {
+    if (m.role !== 'tool' || !m.toolCallId) continue;
+    const arr = byCallId.get(m.toolCallId) || [];
+    arr.push(m);
+    byCallId.set(m.toolCallId, arr);
+  }
+  const out: DevinPromptMessage[] = [];
+  const emitted = new Set<DevinPromptMessage>();
+  for (const m of raw) {
+    if (emitted.has(m)) continue;
+    emitted.add(m);
+    out.push(m);
+    if (m.role !== 'assistant' || !m.toolCalls?.length) continue;
+    for (const tc of m.toolCalls) {
+      for (const t of byCallId.get(tc.id) || []) {
+        if (!emitted.has(t)) {
+          emitted.add(t);
+          out.push(t);
+        }
+      }
+    }
   }
   return out;
 }
