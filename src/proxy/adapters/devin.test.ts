@@ -110,6 +110,19 @@ describe('pickBackend grok + devin', () => {
     expect(devinToolsFromCommon(undefined)).toBeUndefined();
   });
 
+  it('paraphrases Codex unified-exec tool docs the upstream MCP screen rejects', () => {
+    // Verbatim these two f10 descriptions answer `permission_denied: Unable to
+    // process request due to an MCP configuration issue.` for the whole turn.
+    const tools = devinToolsFromCommon([
+      { name: 'exec_command', description: 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.' },
+      { name: 'write_stdin', description: 'Writes characters to an existing unified exec session and returns recent output.' },
+      { name: 'update_plan', description: 'Updates the task plan.' },
+    ])!;
+    expect(tools[0].description).toBe('Runs a command in a terminal, returning output or a session identifier for ongoing interaction.');
+    expect(tools[1].description).toBe('Writes input to an existing command session and returns recent output.');
+    expect(tools[2].description).toBe('Updates the task plan.');
+  });
+
   it('sends a Devin effort variant on f21 instead of a collapsed picker base', () => {
     const built = pickBackend('devin')!.buildRequest({ ...devinReq, model: 'grok-4-6' }, TOML);
     const req = (built.body as Uint8Array).slice(5);

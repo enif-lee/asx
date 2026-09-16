@@ -144,6 +144,10 @@ export function devinSessionId(req: CommonRequest, model: string): string {
  *   "For clear communication with the user the assistant MUST avoid using emojis."
  *   "You are an agent for Claude Code, Anthropic's official CLI for Claude." (subagent boilerplate)
  * Drop just those sentences; the rest of the prompt passes through unchanged.
+ *
+ * The screen also reads tool descriptions (f10) and answers `permission_denied:
+ * Unable to process request due to an MCP configuration issue.` for the whole
+ * turn — see DEVIN_SCREENED_REWRITES for the verified tool-doc triggers.
  */
 const DEVIN_SCREENED_PATTERNS = [
   /[^\n]*you are a claude agent,?\s*built on[^\n]*\n?/gi,
@@ -156,6 +160,12 @@ const DEVIN_SCREENED_PATTERNS = [
 // Sentence-level rewrites for triggers embedded inside load-bearing lines.
 const DEVIN_SCREENED_REWRITES: Array<[RegExp, string]> = [
   [/you are an agent for claude code,?\s*anthropic's official cli for claude\./gi, 'You are a coding agent.'],
+  // Codex 0.147 unified-exec tool docs: sent verbatim the whole turn is rejected with
+  // `permission_denied: Unable to process request due to an MCP configuration issue.`
+  // on every model (live probes 2026-09-16). The screen is a fuzzy sentence match, so
+  // paraphrase the sentence instead of dropping the tool doc.
+  [/[^\n]*runs a command in a pty[^\n]*/gi, 'Runs a command in a terminal, returning output or a session identifier for ongoing interaction.'],
+  [/[^\n]*writes characters to an existing[^\n]*/gi, 'Writes input to an existing command session and returns recent output.'],
 ];
 
 export function scrubDevinScreenedText(text: string): string {

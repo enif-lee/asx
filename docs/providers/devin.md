@@ -16,6 +16,7 @@ Frontend + backend. Cognition/Windsurf **Connect-RPC**. 두 방향의 와이어�
 - `GetUserStatus` / `GetCliTeamSettings` / `GetCliModelConfigs` / `AssignModel*` 는 로그인 없이 CLI를 띄우기 위한 **synthetic** 응답이다. 실제 추론만 `GetChatMessage` → COMMON → 선택 백엔드.
 - 이미지를 COMMON으로 거의 안 나른다. upstream 메시지에 role enum이 관측되지 않아 transcript는 평탄 `{uuid, kind=1, text}`다. assistant 턴은 `[assistant]` 접두. 어시스턴트 tool call은 요청 시 텍스트 `name(args)`로 접는다. 응답 `f6` tool-call은 COMMON `tool_call`로 디코딩하고 CLI로는 같은 필드로 다시 인코딩한다.
 - CLI가 보내는 `f31` 단말 지문은 생략해도 라이브 PONG이 된다. 서버가 요구하기 시작하면 캡처 값으로 추가한다.
+- 업스트림은 prompt뿐 아니라 **tool description(f10)** 도 스크린한다. Codex 0.147 unified-exec 툴 문서를 그대로 보내면 모든 모델에서 턴 전체가 `permission_denied: Unable to process request due to an MCP configuration issue.` 로 거부된다 (2026-09-16 라이브 검증: `exec_command`, `write_stdin` 설명 두 줄이 트리거). 문장 단위 fuzzy 매칭이라 접두/접미를 붙여도 걸리고, 한 단어만 바꿔도 통과한다 — 그래서 `scrubDevinScreenedText`가 해당 문장을 패러프레이즈한다.
 - enterprise는 credential의 `api_server_url`로 호스트만 바꾼다. 경로(`/exa.api_server_pb.…`)는 같다.
 
 ## Credential / login
