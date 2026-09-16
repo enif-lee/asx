@@ -145,7 +145,7 @@ describe('pickBackend grok + devin', () => {
     expect(JSON.parse(fieldString(toolBytes, 3)!)).toEqual({ type: 'object', properties: { path: { type: 'string' } } });
 
     expect(devinMessagesFromCommon({ model: 'm', messages: [{ role: 'user', content: 'hi' }], stream: true }))
-      .toEqual([{ role: 'user', content: 'hi' }]);
+      .toEqual([{ role: 'user', content: 'hi', source: 1 }]);
     expect(devinToolsFromCommon(undefined)).toBeUndefined();
   });
 
@@ -374,6 +374,59 @@ describe('pickBackend grok + devin', () => {
       'k', 'swe-2-medium',
     ), 15);
     expect(fieldVarint(other, 2)).toBeUndefined();
+  });
+
+  it('encodes tool calls and tool results as structured prompt fields, not text', () => {
+    // Flattening calls to `Bash({...})` text taught swe-2 to emit pseudo tool
+    // calls as plain text — the turn ended with no real tool call and the
+    // session died early. The wire carries them structurally instead.
+    const req = {
+      model: 'swe-2',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'structured-tc seed' },
+        { role: 'assistant', content: 'checking', toolCalls: [{ id: 'call_1', name: 'Bash', arguments: '{"command":"ls"}' }] },
+        { role: 'tool', content: 'file.ts', toolCallId: 'call_1' },
+        { role: 'user', content: 'go on' },
+      ],
+    } as any;
+    const payload = encodeDevinChatRequest(req, 'k', 'swe-2-medium');
+    const msgs = decodeFields(payload)
+      .filter((f) => f.field === 3 && f.wire === 2)
+      .map((f) => f.value as Uint8Array);
+    expect(msgs).toHaveLength(4);
+    expect(fieldVarint(msgs[0], 2)).toBe(1); // user
+    // assistant: source 2, text only its content, calls on f6 {1 id,2 name,3 args}
+    expect(fieldVarint(msgs[1], 2)).toBe(2);
+    expect(fieldString(msgs[1], 3)).toBe('checking');
+    const tcs = decodeFields(msgs[1]).filter((f) => f.field === 6 && f.wire === 2);
+    expect(tcs).toHaveLength(1);
+    expect(fieldString(tcs[0].value as Uint8Array, 1)).toBe('call_1');
+    expect(fieldString(tcs[0].value as Uint8Array, 2)).toBe('Bash');
+    expect(fieldString(tcs[0].value as Uint8Array, 3)).toBe('{"command":"ls"}');
+    // tool result: source 4, call id on f7, content untouched
+    expect(fieldVarint(msgs[2], 2)).toBe(4);
+    expect(fieldString(msgs[2], 7)).toBe('call_1');
+    expect(fieldString(msgs[2], 3)).toBe('file.ts');
+  });
+
+  it('keeps a tool-call-only assistant turn (no text content) on the wire', () => {
+    const req = {
+      model: 'swe-2',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'tc-only seed' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'c9', name: 'Read', arguments: '{}' }] },
+        { role: 'tool', content: 'x', toolCallId: 'c9' },
+      ],
+    } as any;
+    const msgs = decodeFields(encodeDevinChatRequest(req, 'k', 'swe-2-medium'))
+      .filter((f) => f.field === 3 && f.wire === 2)
+      .map((f) => f.value as Uint8Array);
+    expect(msgs).toHaveLength(3);
+    expect(fieldVarint(msgs[1], 2)).toBe(2);
+    expect(decodeFields(msgs[1]).filter((f) => f.field === 6)).toHaveLength(1);
+    expect(fieldVarint(msgs[2], 2)).toBe(4);
   });
 
   it('scrubs apply_patch tool-doc triggers and billing-header lines (D4)', () => {

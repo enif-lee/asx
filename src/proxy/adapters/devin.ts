@@ -134,15 +134,28 @@ function devinCompletionProto(maxTokens?: number, temperature?: number): Uint8Ar
 export interface DevinPromptMessage {
   role: string;
   content: string;
+  /** Wire source enum (prompt f2): 1=user/system, 2=assistant, 4=tool. */
+  source: number;
+  /** Structured assistant tool calls (prompt f6 {1 id, 2 name, 3 args}). */
+  toolCalls?: Array<{ id: string; name: string; arguments: string }>;
+  /** Correlation id on tool-result turns (prompt f7). */
+  toolCallId?: string;
   images?: Array<{ data: string; mime: string }>;
   thinking?: string;
   signature?: Uint8Array;
   signatureType?: string;
 }
 
+const DEVIN_SOURCE_BY_ROLE: Record<string, number> = {
+  user: 1, system: 1, assistant: 2, tool: 4,
+};
+
 /**
- * COMMON transcript -> flat `{uuid, kind=1, text}` messages. Message parts add
- * prompt images (f10), and assistant thinking/signature replay (f11/f12/f18) —
+ * COMMON transcript -> structured prompt messages (source enum f2, tool calls
+ * f6, tool_call_id f7). Flattening calls into text (`name(args)`) teaches the
+ * model to emit pseudo tool calls as plain text — the turn then ends with no
+ * real tool call and the session dies early. Message parts also add prompt
+ * images (f10) and assistant thinking/signature replay (f11/f12/f18) —
  * signature only survives the round-trip when it carries the `dv1.` envelope
  * emitted by this backend, so foreign signatures are never replayed upstream.
  */
@@ -176,12 +189,19 @@ export function devinMessagesFromCommon(req: CommonRequest): DevinPromptMessage[
       if (texts.length) content = texts.join('');
       thinking = thinks.join('');
     }
+    const msg: DevinPromptMessage = {
+      role: m.role,
+      content,
+      source: DEVIN_SOURCE_BY_ROLE[m.role] ?? 1,
+    };
     if (m.role === 'assistant' && m.toolCalls?.length) {
-      const calls = m.toolCalls.map((t) => `${t.name}(${t.arguments || ''})`).join('; ');
-      content = [content, calls].filter(Boolean).join('\n');
+      msg.toolCalls = m.toolCalls.map((t) => ({
+        id: t.id || '',
+        name: t.name,
+        arguments: t.arguments || '{}',
+      }));
     }
-    if (m.role === 'tool') content = `[tool ${m.toolCallId || 'result'}] ${content}`;
-    const msg: DevinPromptMessage = { role: m.role, content };
+    if (m.role === 'tool' && m.toolCallId) msg.toolCallId = m.toolCallId;
     if (images.length) msg.images = images;
     if (thinking) msg.thinking = thinking;
     if (signature?.length) {
@@ -204,8 +224,19 @@ export function devinToolsFromCommon(tools?: CommonToolDef[]): Array<{ name: str
 }
 
 function devinMessageProto(m: DevinPromptMessage): Uint8Array {
-  const text = m.role === 'user' || m.role === 'system' ? m.content : `[${m.role}] ${m.content}`;
-  const parts: Uint8Array[] = [encStr(1, randomUUID()), encVar(2, 1), encStr(3, text)];
+  const parts: Uint8Array[] = [
+    encStr(1, randomUUID()),
+    encVar(2, m.source || 1),
+    encStr(3, m.content),
+  ];
+  for (const tc of m.toolCalls || []) {
+    parts.push(encMsg(6, concat(
+      tc.id ? encStr(1, tc.id) : new Uint8Array(0),
+      tc.name ? encStr(2, tc.name) : new Uint8Array(0),
+      tc.arguments ? encStr(3, tc.arguments) : new Uint8Array(0),
+    )));
+  }
+  if (m.toolCallId) parts.push(encStr(7, m.toolCallId));
   for (const img of m.images || []) {
     if (!img.data) continue;
     parts.push(encMsg(10, concat(encStr(1, img.data), encStr(2, img.mime || 'image/png'))));
@@ -386,7 +417,7 @@ export function encodeDevinChatRequest(
   const emitted: DevinPromptMessage[] = [];
   for (const m of devinMessagesFromCommon(req)) {
     const content = m.content && scrubDevinScreenedText(m.content);
-    if (!content && !m.images?.length) continue;
+    if (!content && !m.images?.length && !m.toolCalls?.length && !m.toolCallId) continue;
     const msg: DevinPromptMessage = { ...m, content };
     emitted.push(msg);
     parts.push(encMsg(3, devinMessageProto(msg)));
