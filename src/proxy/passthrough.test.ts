@@ -102,9 +102,13 @@ describe('same-schema passthrough (Phase 1)', () => {
       // Upstream body is the agent's body verbatim except the resolved model.
       expect(captured!.url).toBe('https://api.anthropic.com/v1/messages?beta=true');
       expect(captured!.body.model).toBe('claude-opus-4-8');
-      expect(captured!.body.system[0]).toEqual({
+      // System head mirrors the real client: billing block, then identity with
+      // ephemeral cache_control.
+      expect(captured!.body.system[0].text).toMatch(/^x-anthropic-billing-header: cc_version=\d+\.\d+\.\d+\.[0-9a-f]{3}; cc_entrypoint=cli;$/);
+      expect(captured!.body.system[1]).toEqual({
         type: 'text',
         text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        cache_control: { type: 'ephemeral' },
       });
       expect(captured!.body.thinking).toEqual({ type: 'enabled', budget_tokens: 2000 });
       expect(captured!.body.messages[0].content[1]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUJD' } });
@@ -231,6 +235,60 @@ describe('same-schema passthrough (Phase 1)', () => {
       cred: JSON.stringify({ tokens: { access_token: 'at', account_id: 'acct' } }),
       model: 'gpt-5.6-luna',
     })).toBeUndefined();
+  });
+
+  it('forwards codex turn/session headers from the agent and rewrites auth', () => {
+    const rewritten = rewritePassthrough('codex', {
+      path: '/v1/responses',
+      body: { model: 'gpt-5.5', stream: true, input: [] },
+      cred: JSON.stringify({ tokens: { access_token: 'at', account_id: 'acct-cred' } }),
+      model: 'gpt-5.5',
+      agentHeaders: {
+        'chatgpt-account-id': 'acct-agent',
+        conversation_id: 'conv-1',
+        'x-codex-turn-state': 'state-1',
+        'x-codex-turn-metadata': 'meta-1',
+        'x-codex-beta-features': 'feat-1',
+        version: '0.99.0',
+        'x-client-request-id': 'req-1',
+        'x-responsesapi-include-timing-metrics': 'true',
+        session_id: 'sess-1',
+        originator: 'codex_vscode',
+      },
+    });
+    const h = rewritten!.headers;
+    expect(h.Authorization).toBe('Bearer at'); // credential token, not the agent's
+    expect(h['chatgpt-account-id']).toBe('acct-agent'); // agent value wins
+    expect(h.conversation_id).toBe('conv-1');
+    expect(h['x-codex-turn-state']).toBe('state-1');
+    expect(h['x-codex-turn-metadata']).toBe('meta-1');
+    expect(h['x-codex-beta-features']).toBe('feat-1');
+    expect(h.version).toBe('0.99.0');
+    expect(h['x-client-request-id']).toBe('req-1');
+    expect(h['x-responsesapi-include-timing-metrics']).toBe('true');
+    expect(h.session_id).toBe('sess-1');
+    expect(h.originator).toBe('codex_vscode');
+  });
+
+  it('falls back to the credential account id and omits the header entirely when neither exists', () => {
+    const withAccount = rewritePassthrough('codex', {
+      path: '/v1/responses',
+      body: { model: 'gpt-5.5', stream: true },
+      cred: JSON.stringify({ tokens: { access_token: 'at', account_id: 'acct-cred' } }),
+      model: 'gpt-5.5',
+    });
+    expect(withAccount!.headers['chatgpt-account-id']).toBe('acct-cred');
+    expect(withAccount!.headers.session_id).toBeTruthy(); // generated uuid
+    expect(withAccount!.headers.originator).toBe('codex_cli_rs');
+
+    const noAccount = rewritePassthrough('codex', {
+      path: '/v1/responses',
+      body: { model: 'gpt-5.5', stream: true },
+      cred: JSON.stringify({ tokens: { access_token: 'at' } }),
+      model: 'gpt-5.5',
+    });
+    expect('chatgpt-account-id' in noAccount!.headers).toBe(false); // never ''
+    expect('conversation_id' in noAccount!.headers).toBe(false);
   });
 
   it('agy -> agy rewrites the model in the URL path and preserves inlineData', async () => {
@@ -416,6 +474,96 @@ describe('rewritePassthrough unit checks', () => {
 
   it('agy rewrite requires the :action suffix', () => {
     expect(rewritePassthrough('agy', { path: '/v1beta/models/foo', body: {}, cred: 'k', model: 'm' })).toBeUndefined();
+  });
+});
+
+describe('claude passthrough fingerprint + identity (L3/L4/L5)', () => {
+  const cred = JSON.stringify({ claudeAiOauth: { accessToken: 'tok', accountUuid: 'acc-9' } });
+  const rewrite = (body: any, agentHeaders: any = {}) => rewritePassthrough('claude', {
+    path: '/v1/messages', body, cred, model: 'claude-opus-4-8', agentHeaders,
+  })!;
+
+  it('forwards x-app / x-stainless-* / x-client-request-id / session-id and synthesizes metadata.user_id', () => {
+    const up = rewrite(
+      { model: 'claude-opus-4-8', messages: [{ role: 'user', content: 'hi there' }] },
+      {
+        'x-app': 'cli',
+        'x-stainless-lang': 'js',
+        'x-stainless-os': 'MacOS',
+        'x-client-request-id': 'req-1',
+        'x-claude-code-session-id': 'sess-uuid-1',
+        'x-unrelated': 'dropped',
+      },
+    );
+    expect(up.headers['x-app']).toBe('cli');
+    expect(up.headers['x-stainless-lang']).toBe('js');
+    expect(up.headers['x-stainless-os']).toBe('MacOS');
+    expect(up.headers['x-client-request-id']).toBe('req-1');
+    expect(up.headers['x-claude-code-session-id']).toBe('sess-uuid-1');
+    expect(up.headers['x-unrelated']).toBeUndefined();
+    const b = JSON.parse(up.body);
+    const uid = JSON.parse(b.metadata.user_id);
+    expect(uid).toMatchObject({ account_uuid: 'acc-9', session_id: 'sess-uuid-1' });
+    expect(uid.device_id).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('synthesizes a deterministic session id (header + metadata agree) when the agent sends none', () => {
+    const body = { model: 'claude-opus-4-8', messages: [{ role: 'user', content: 'pin me' }] };
+    const a = rewrite(body);
+    const b = rewrite(body);
+    const sess = JSON.parse(JSON.parse(a.body).metadata.user_id);
+    expect(a.headers['x-claude-code-session-id']).toBe(sess.session_id);
+    expect(sess.session_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(JSON.parse(JSON.parse(b.body).metadata.user_id).session_id).toBe(sess.session_id);
+  });
+
+  it('preserves a caller-provided metadata.user_id', () => {
+    const up = rewrite({
+      model: 'claude-opus-4-8',
+      messages: [{ role: 'user', content: 'hi' }],
+      metadata: { user_id: '{"device_id":"caller","account_uuid":"a","session_id":"s"}' },
+    });
+    expect(JSON.parse(up.body).metadata.user_id).toBe('{"device_id":"caller","account_uuid":"a","session_id":"s"}');
+  });
+
+  it('keeps an agent-provided billing/identity system head unchanged', () => {
+    const sys = [
+      { type: 'text', text: 'x-anthropic-billing-header: cc_version=9.9.9.abc; cc_entrypoint=cli;' },
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'custom' },
+    ];
+    const up = rewrite({ model: 'm', system: sys, messages: [{ role: 'user', content: 'hi' }] });
+    expect(JSON.parse(up.body).system).toEqual(sys);
+  });
+
+  it('strips thinking + output_config.effort when tool_choice forces a tool (L5)', () => {
+    for (const tool_choice of [{ type: 'any' }, { type: 'tool', name: 'bash' }]) {
+      const up = rewrite({
+        model: 'claude-opus-4-8',
+        messages: [{ role: 'user', content: 'hi' }],
+        thinking: { type: 'enabled', budget_tokens: 2000 },
+        output_config: { effort: 'high' },
+        tool_choice,
+      });
+      const b = JSON.parse(up.body);
+      expect(b.tool_choice).toEqual(tool_choice);
+      expect(b.thinking).toBeUndefined();
+      expect(b.output_config?.effort).toBeUndefined();
+    }
+    const auto = rewrite({
+      model: 'claude-opus-4-8',
+      messages: [{ role: 'user', content: 'hi' }],
+      thinking: { type: 'enabled', budget_tokens: 2000 },
+      tool_choice: { type: 'auto' },
+    });
+    expect(JSON.parse(auto.body).thinking).toEqual({ type: 'enabled', budget_tokens: 2000 });
+  });
+
+  it('defaults the User-Agent to the faithful claude-cli UA when the agent sends none', () => {
+    const up = rewrite({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
+    expect(up.headers['User-Agent']).toBe('claude-cli/2.1.223 (external, cli)');
+    const forwarded = rewrite({ model: 'm', messages: [] }, { 'user-agent': 'claude-cli/9.9.9 (external, cli)' });
+    expect(forwarded.headers['User-Agent']).toBe('claude-cli/9.9.9 (external, cli)');
   });
 });
 

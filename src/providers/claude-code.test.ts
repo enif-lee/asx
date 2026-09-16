@@ -254,6 +254,29 @@ describe('vault-account credential resolution', () => {
     expect(vaultCreds.written[0].user).toBe('personal.claude');
     expect(JSON.parse(vaultCreds.written[0].content).claudeAiOauth.accessToken).toBe('fresh-token');
   });
+
+  it('refreshes against platform.claude.com and retains account_uuid/organization (L6)', async () => {
+    vaultCreds.read = vaultOauth;
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: any) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({
+        access_token: 'fresh-token',
+        refresh_token: 'fresh-refresh',
+        expires_in: 3600,
+        account: { uuid: 'acct-uuid-42', email_address: 'x@y.z' },
+        organization: { uuid: 'org-uuid-7' },
+      }), { status: 200 });
+    }));
+
+    const res = await claudeCodeAdapter.refresh!('acct.claude');
+    expect(res.ok).toBe(true);
+    expect(urls).toEqual(['https://platform.claude.com/v1/oauth/token']);
+    const o = JSON.parse(vaultCreds.written[0].content).claudeAiOauth;
+    expect(o.accountUuid).toBe('acct-uuid-42');
+    expect(o.organizationUuid).toBe('org-uuid-7');
+    expect(o.organization).toEqual({ uuid: 'org-uuid-7' });
+  });
 });
 
 describe('parseClaudeOauthUsage', () => {

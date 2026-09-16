@@ -10,10 +10,12 @@ import {
 } from '../proxy/server.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
+import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { prewarmProviderOrigins } from '../proxy/http-transport.js';
 import type { CommonUsage, StreamCtx } from '../proxy/types.js';
 import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
+import { claudeAccountCooledUntil, noteClaudeRateLimit } from './claude-ratelimit.js';
 import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
 import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, visibleVirtualModels } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
@@ -82,25 +84,47 @@ export function detectSourceProvider(urlPath: string, req: { headers: http.Incom
   return 'codex';
 }
 
+// Credential lookup honoring the test-injected getCredential; forceRefresh only
+// reaches the real token manager (an injected callback decides its own policy).
+function getGatewayCredential(opts: GatewayServerOptions, accountName: string, forceRefresh = false): Promise<GatewayCredential | null> {
+  return opts.getCredential
+    ? opts.getCredential(accountName)
+    : defaultTokenManager.getCredential(accountName, forceRefresh);
+}
+
 // Account + credential resolution shared by inference and count_tokens (which needs
 // the backend family to decide between upstream passthrough and local estimate).
-async function resolveTarget(
+export async function resolveTarget(
   opts: GatewayServerOptions,
   requestedModel: string,
   headerProfile?: string,
 ): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null }> {
   const route = parseModelRoute(requestedModel, headerProfile);
   const stored = listAccounts();
-  const targetAccount = route.accountName
+  let targetAccount = route.accountName
     || opts.defaultProfile
     || stored.find((a) => a.name === 'personal.codex')?.name
     || getActive('codex')
     || getActive('claude')
     || stored[0]?.name
     || 'default';
-  const cred = opts.getCredential
-    ? await opts.getCredential(targetAccount)
-    : await defaultTokenManager.getCredential(targetAccount);
+  let cred = await getGatewayCredential(opts, targetAccount);
+  // Unified rate-limit cooldown (L2): when the routed claude account is cooled,
+  // hand the request to another enabled claude account rather than retrying a
+  // credential the API just rejected.
+  if (cred && wireFamilyForProvider(cred.provider) === 'messages' && claudeAccountCooledUntil(targetAccount)) {
+    const alt = stored.find((a) => a.name !== targetAccount
+      && wireFamilyForProvider(a.provider) === 'messages'
+      && !claudeAccountCooledUntil(a.name));
+    if (alt) {
+      const altCred = await getGatewayCredential(opts, alt.name);
+      if (altCred) {
+        dlog(`[asx-gateway] claude account ${targetAccount} is rate-limit cooled — failing over to ${alt.name}`);
+        targetAccount = alt.name;
+        cred = altCred;
+      }
+    }
+  }
   return { route, targetAccount, cred };
 }
 
@@ -394,22 +418,69 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    // Codex CLI remote compaction posts /v1/responses/compact — it's not a chat
+    // request, so it must not fall into isInference (COMMON transcode) or the
+    // 404. Forward verbatim to the codex backend's compact endpoint.
+    const isCompact = req.method === 'POST' && /\/(v1\/)?responses\/compact\/?$/.test(urlPath);
+    if (isCompact) {
+      const rawBody = await readBody(req);
+      let bodyObj: any = {};
+      try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
+      const { cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      if (cred && cred.provider.toLowerCase() === 'codex') {
+        const { token, account } = codexAuthFromCred(cred.token);
+        const fwd: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+          'OpenAI-Beta': 'responses=experimental',
+          originator: String(req.headers['originator'] || 'codex_cli_rs'),
+          'content-type': 'application/json',
+          accept: String(req.headers['accept'] || 'text/event-stream'),
+        };
+        if (account) fwd['chatgpt-account-id'] = account;
+        for (const h of ['session_id', 'conversation_id', 'x-codex-turn-state', 'x-codex-beta-features', 'version', 'x-client-request-id'] as const) {
+          const v = req.headers[h];
+          if (typeof v === 'string' && v) fwd[h] = v;
+        }
+        try {
+          const upstreamRes = await fetch(`${CODEX_URL}/compact`, { method: 'POST', headers: fwd, body: rawBody });
+          res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
+          res.end(Buffer.from(await upstreamRes.arrayBuffer()));
+        } catch (e: any) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'compact upstream failed', message: e?.message || String(e) }));
+        }
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'compact not supported for this backend' }));
+      return;
+    }
+
     const isCountTokens = req.method === 'POST' && /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath);
     if (isCountTokens) {
       const rawBody = await readBody(req);
       let bodyObj: any = {};
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
       const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
-      const { route, cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      const { route, targetAccount, cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
       // Claude-family backend answers count_tokens for real on the same wire.
       if (cred && wireFamilyForProvider(cred.provider) === 'messages') {
-        const up = rewritePassthrough(cred.provider, {
-          path: urlPath, body: bodyObj, cred: cred.token, model: route.realModel,
+        const buildCountReq = (token: string) => rewritePassthrough(cred.provider, {
+          path: urlPath, body: bodyObj, cred: token, model: route.realModel,
           agentHeaders: req.headers,
         });
+        const up = buildCountReq(cred.token);
         if (up) {
           try {
-            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(cred.provider.toLowerCase()) ?? undefined);
+            const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(cred.provider.toLowerCase()) ?? undefined, {
+              // L1: a 401 can be a stale OAuth token — force-refresh and retry once.
+              onAuthRefresh: async () => {
+                const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+                return fresh ? buildCountReq(fresh.token) : null;
+              },
+            });
+            noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
             if (upstreamRes.ok) {
               dlog(`[gateway:${reqId}] count_tokens -> upstream passthrough ${upstreamRes.status}`);
               await pipeUpstreamResponse(upstreamRes, res, () => false);
@@ -492,13 +563,24 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         });
       };
       if (sameWireFamily(sourceFamily, targetFamily)) {
-        const up = rewritePassthrough(targetProvider, {
-          path: urlPath, body, cred: cred.token, model: route.realModel,
+        const buildPassthrough = (token: string) => rewritePassthrough(targetProvider, {
+          path: urlPath, body, cred: token, model: route.realModel,
           agentHeaders: req.headers,
         });
+        const up = buildPassthrough(cred.token);
         if (up) {
           dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
-          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined);
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined, {
+            // L1: a claude-family 401 can be a stale OAuth token — force-refresh
+            // the account credential once and retry with a rebuilt request.
+            onAuthRefresh: targetFamily === 'messages'
+              ? async () => {
+                  const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+                  return fresh ? buildPassthrough(fresh.token) : null;
+                }
+              : undefined,
+          });
+          if (targetFamily === 'messages') noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
           dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
           const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
           if (upstreamRes.ok && errText == null) {
@@ -549,7 +631,16 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
-      const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend);
+      const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend, {
+        // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
+        onAuthRefresh: targetFamily === 'messages'
+          ? async () => {
+              const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+              return fresh ? backend.buildRequest(common, fresh.token) : null;
+            }
+          : undefined,
+      });
+      if (targetFamily === 'messages') noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
 
       const ctx: StreamCtx = {
         id: 'chatcmpl-asx-' + reqId,

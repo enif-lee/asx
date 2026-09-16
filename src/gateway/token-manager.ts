@@ -54,20 +54,21 @@ export class GatewayTokenManager {
         return null;
       }
 
-      // 3. Check expiration and refresh if needed
+      // 3. Check expiration and refresh if needed. forceRefresh skips the expiry
+      // gate — callers use it after an upstream 401 told us the access token is
+      // bad even though the local expiry timestamp still looks valid.
       let token = rawCred;
       try {
         const adapter = getAdapter(provider);
-        if (adapter.isExpired && (await adapter.isExpired(accountName))) {
-          dlog(`[token-manager] ${accountName} is expired, executing single-flight refresh...`);
-          if (adapter.refresh) {
-            const res = await adapter.refresh(accountName);
-            if (res.ok) {
-              const updated = vaultUser
-                ? await readVaultCredential(vaultUser, provider).catch(() => null)
-                : null;
-              if (updated) token = updated;
-            }
+        const expired = adapter.isExpired ? await adapter.isExpired(accountName) : false;
+        if (adapter.refresh && (expired || forceRefresh)) {
+          dlog(`[token-manager] ${accountName} ${expired ? 'is expired' : 'force-refresh requested'}, executing single-flight refresh...`);
+          const res = await adapter.refresh(accountName);
+          if (res.ok) {
+            const updated = vaultUser
+              ? await readVaultCredential(vaultUser, provider).catch(() => null)
+              : null;
+            if (updated) token = updated;
           }
         }
       } catch (e: any) {

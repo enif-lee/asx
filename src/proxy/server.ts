@@ -484,6 +484,13 @@ export type FetchUpstreamOpts = {
    * "The operation was aborted due to timeout".
    */
   ttfbTimeoutMs?: number;
+  /**
+   * One-shot auth-refresh hook for OAuth backends (claude): a 401 can be a stale
+   * access token the local expiry check missed. Called once on the first 401 —
+   * return the rebuilt request (fresh credential baked in) to retry once, or
+   * null/undefined to surface the 401 to the caller.
+   */
+  onAuthRefresh?: () => Promise<{ url: string; headers: Record<string, string>; body: string | Uint8Array } | null | undefined>;
 };
 
 /** Resolve TTFB timeout: explicit opt > env > 120s. */
@@ -533,6 +540,8 @@ export async function fetchUpstreamWithRetry(
   const doFetch = opts.fetchImpl ?? fetch;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const ttfbMs = resolveTtfbTimeoutMs(opts);
+  let req = up;
+  let authRefreshed = false;
   let lastRes: Response | undefined;
   let lastText = '';
   let nextDelay: number | undefined;
@@ -554,11 +563,11 @@ export async function fetchUpstreamWithRetry(
     try {
       // Wires fetch cannot speak (Cursor agent RPC is HTTP/2-only) plug in here.
       res = backend?.executeRequest
-        ? await backend.executeRequest({ url: up.url, headers: up.headers, body: up.body })
-        : await doFetch(up.url, {
+        ? await backend.executeRequest({ url: req.url, headers: req.headers, body: req.body })
+        : await doFetch(req.url, {
             method: 'POST',
-            headers: up.headers,
-            body: up.body as any,
+            headers: req.headers,
+            body: req.body as any,
             signal,
             // Shared keep-alive/h2 dispatcher — reuses provider sockets across turns.
             dispatcher: upstreamDispatcher(),
@@ -589,7 +598,22 @@ export async function fetchUpstreamWithRetry(
     const text = await res.text().catch(() => '');
     lastText = text;
     // Fatal HTTP status — no point retrying (auth failure, bad request, etc.).
-    if (FATAL_STATUS.has(res.status)) return { res, errText: text };
+    if (FATAL_STATUS.has(res.status)) {
+      // One exception: a 401 from an OAuth backend may be a stale access token
+      // the local expiry check missed (clock drift, silent revocation). Offer the
+      // caller a single force-refresh + request rebuild, then surface the 401.
+      if (res.status === 401 && opts.onAuthRefresh && !authRefreshed) {
+        authRefreshed = true;
+        let rebuilt: Awaited<ReturnType<NonNullable<FetchUpstreamOpts['onAuthRefresh']>>> = null;
+        try { rebuilt = await opts.onAuthRefresh(); } catch {}
+        if (rebuilt) {
+          dlog('[asx-proxy] upstream 401 — credential refreshed, retrying once');
+          req = rebuilt;
+          continue;
+        }
+      }
+      return { res, errText: text };
+    }
     const retryable = RETRYABLE_STATUS.has(res.status) || !!backend?.isRetryable?.(res.status, text);
     if (attempt < retries && retryable) {
       const ra = parseRetryAfterMs(res.headers.get('retry-after'));

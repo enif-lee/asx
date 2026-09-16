@@ -8,11 +8,12 @@
 //   SSE: response.output_text.delta {delta}, response.output_text.done {text},
 //        response.output_item.added/done {item:{type:function_call,...}},
 //        response.function_call_arguments.delta {delta}, response.completed.
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
 import { responsesUsage } from '../usage-events.js';
 import { resolveChoice, normalizeDevinEffort } from '../models.js';
 import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
+import { decodeJwtClaims } from '../../utils/jwt.js';
 
 export const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
 
@@ -20,7 +21,14 @@ export function codexAuthFromCred(cred: string): { token: string; account: strin
   try {
     const d = JSON.parse(cred);
     const t = d.tokens || d;
-    return { token: t.access_token || t.id_token || '', account: t.account_id || '' };
+    let account = t.account_id || d.account_id || '';
+    if (!account && t.id_token) {
+      // auth.json often stores no account_id; the id_token carries it as
+      // claims['https://api.openai.com/auth'].chatgpt_account_id (codex jwt_parser).
+      const claims = decodeJwtClaims(t.id_token);
+      account = claims?.['https://api.openai.com/auth']?.chatgpt_account_id || '';
+    }
+    return { token: t.access_token || t.id_token || '', account };
   } catch {
     return { token: cred, account: '' }; // cred was a bare token, not an auth.json
   }
@@ -55,34 +63,114 @@ function responsesContent(parts: CommonPart[] | undefined, fallback: string, ass
   for (const p of parts || []) {
     if (p.type === 'text' && p.text) items.push({ type: textType, text: p.text });
     else if (p.type === 'image') items.push({ type: imgType, image_url: `data:${p.mime};base64,${p.data}` });
-    // thinking parts are Responses-internal reasoning items — dropped on rebuild
+    // thinking parts are Responses-internal reasoning items — rebuilt by reasoningItems()
   }
   if (items.length) return items;
   return [{ type: textType, text: fallback }];
 }
 
-// COMMON messages -> Responses `input` items, preserving tool calls/results so a
-// multi-turn tool session survives the round trip (the "session" the agent replays).
-function messagesToInput(messages: CommonMessage[]): any[] {
+// --- Input item id hygiene (X6) -------------------------------------------------
+// Codex caps input item ids at 64 chars and expects type prefixes
+// (msg/rs/fc/ctc/ctco). Overlong ids are hash-shortened with a deterministic
+// sha256 suffix — mirrors CLIProxyAPI helps.SanitizeCodexInputItemIDs.
+const CODEX_ITEM_ID_LIMIT = 64;
+const CODEX_ITEM_ID_PREFIX: Record<string, string> = {
+  message: 'msg',
+  reasoning: 'rs',
+  function_call: 'fc',
+  custom_tool_call: 'ctc',
+  custom_tool_call_output: 'ctco',
+};
+
+function shortenCodexItemId(id: string): string {
+  const runes = [...id];
+  if (runes.length <= CODEX_ITEM_ID_LIMIT) return id;
+  const suffix = '_' + createHash('sha256').update(id).digest('hex').slice(0, 16);
+  return runes.slice(0, CODEX_ITEM_ID_LIMIT - suffix.length).join('') + suffix;
+}
+
+// `seed` is the stable value the id derives from (call id, encrypted blob, seq).
+function codexItemId(type: string, seed: string): string {
+  const prefix = CODEX_ITEM_ID_PREFIX[type];
+  let id = seed;
+  if (prefix && id && !id.startsWith(prefix)) id = `${prefix}_${id}`;
+  return shortenCodexItemId(id);
+}
+
+// Extract displayable text from a reasoning item's summary/content part arrays
+// ({type:'summary_text'|'reasoning_text', text} or bare strings).
+function reasoningText(parts: any): string {
+  if (!Array.isArray(parts)) return '';
+  return parts.map((s: any) => (typeof s === 'string' ? s : s?.text) || '').filter(Boolean).join('\n');
+}
+
+// thinking parts -> Responses `reasoning` input items. Only same-family replays
+// carry `encrypted_content` (a signature is provider-signed and invalid on any
+// other family — cross-wire thinking stays dropped, as before).
+function reasoningItems(parts: CommonPart[] | undefined, replay: boolean): any[] {
+  if (!replay) return [];
   const out: any[] = [];
+  for (const p of parts || []) {
+    if (p.type !== 'thinking') continue;
+    if (!p.signature && !p.text) continue;
+    const item: any = {
+      type: 'reasoning',
+      id: codexItemId('reasoning', p.signature || p.text || 'reasoning'),
+      summary: p.text ? [{ type: 'summary_text', text: p.text }] : [],
+    };
+    if (p.signature) item.encrypted_content = p.signature;
+    out.push(item);
+  }
+  return out;
+}
+
+// True when the message carries user/assistant-visible content (text/image part or
+// non-empty content string) — a thinking-only assistant turn emits reasoning items
+// and no empty message.
+function hasVisibleContent(m: CommonMessage): boolean {
+  if (m.content) return true;
+  return (m.parts || []).some((p) => (p.type === 'text' && !!p.text) || p.type === 'image');
+}
+
+// COMMON messages -> Responses `input` items, preserving reasoning items, tool
+// calls and results so a multi-turn tool session survives the round trip.
+function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): any[] {
+  const out: any[] = [];
+  let msgSeq = 0;
   for (const m of messages) {
     if (m.role === 'system') continue; // folded into instructions
     if (m.role === 'tool') {
-      out.push({ type: 'function_call_output', call_id: m.toolCallId || '', output: m.content ?? '' });
+      const callId = m.toolCallId || '';
+      // function_call_output has no type prefix upstream — only the 64-char cap.
+      out.push({
+        type: 'function_call_output',
+        ...(callId ? { id: shortenCodexItemId(callId) } : {}),
+        call_id: callId,
+        output: m.content ?? '',
+      });
       continue;
     }
-    if (m.role === 'assistant' && m.toolCalls?.length) {
-      const content = responsesContent(m.parts, m.content, true);
-      if (content.length) out.push({ type: 'message', role: 'assistant', content });
-      for (const tc of m.toolCalls) {
-        out.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments || '{}' });
+    if (m.role === 'assistant') {
+      out.push(...reasoningItems(m.parts, replayReasoning));
+      if (hasVisibleContent(m)) {
+        out.push({ type: 'message', id: `msg_${msgSeq++}`, role: 'assistant', content: responsesContent(m.parts, m.content, true) });
+      }
+      for (const tc of m.toolCalls || []) {
+        out.push({
+          type: 'function_call',
+          id: codexItemId('function_call', tc.id),
+          call_id: tc.id,
+          name: tc.name,
+          arguments: tc.arguments || '{}',
+        });
       }
       continue;
     }
     out.push({
       type: 'message',
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: responsesContent(m.parts, m.content, m.role === 'assistant'),
+      id: `msg_${msgSeq++}`,
+      role: 'user',
+      content: responsesContent(m.parts, m.content, false),
     });
   }
   return out;
@@ -95,7 +183,9 @@ export const codexBackend: BackendAdapter = {
     // Fold any system-role messages (some agents leave them in the array) into instructions.
     const sys = [req.system, ...req.messages.filter((m) => m.role === 'system').map((m) => m.content)]
       .filter(Boolean).join('\n');
-    const input = messagesToInput(req.messages);
+    // Reasoning items replay only same-family: encrypted_content is a signed blob
+    // another provider family could not have produced (and must never receive).
+    const input = messagesToInput(req.messages, req.sourceFamily === 'responses');
     // The agent sends the picked choice id (e.g. "gpt-5.6-sol-high") as the model.
     const choice = resolveChoice('codex', req.model);
     const tools = toResponsesTools(req.tools);
@@ -109,19 +199,21 @@ export const codexBackend: BackendAdapter = {
       tool_choice: req.toolChoice || 'auto',
       parallel_tool_calls: req.parallelToolCalls ?? false,
       reasoning: { effort: req.reasoningEffort || choice.effort || 'low' },
-      include: [],
+      // Ask for signed reasoning blobs so the next turn's input can replay them.
+      include: ['reasoning.encrypted_content'],
     };
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      'OpenAI-Beta': 'responses=experimental',
+      originator: 'codex_cli_rs',
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      session_id: randomUUID(),
+    };
+    if (account) headers['chatgpt-account-id'] = account; // omit, never send ''
     return {
       url: CODEX_URL,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'chatgpt-account-id': account,
-        'OpenAI-Beta': 'responses=experimental',
-        originator: 'codex_cli_rs',
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        session_id: randomUUID(),
-      },
+      headers,
       body: JSON.stringify(body),
     };
   },
@@ -152,7 +244,14 @@ export const codexBackend: BackendAdapter = {
         });
       } else if (j.type === 'response.function_call_arguments.delta' && typeof j.delta === 'string') {
         out.push({ type: 'tool_call_delta', index: j.output_index ?? 0, argsDelta: j.delta });
-      } else if (j.type === 'response.completed') {
+      } else if (j.type === 'response.output_item.done' && j.item?.type === 'reasoning') {
+        // Completed reasoning items carry summary/content parts (+ encrypted_content
+        // with include). Surface the text as thinking; the blob is never signed for
+        // other families, so it is intentionally not attached to the event.
+        const text = reasoningText(j.item.summary) || reasoningText(j.item.content);
+        if (text) out.push({ type: 'thinking_delta', text });
+      } else if (j.type === 'response.completed' || j.type === 'response.incomplete') {
+        // response.incomplete (e.g. max_output_tokens) still ends the stream.
         out.push({ type: 'done', finishReason: 'stop' });
       } else if (j.type === 'response.failed' || j.type === 'error') {
         out.push({ type: 'error', message: j.response?.error?.message || j.message || 'codex error' });
@@ -191,6 +290,21 @@ function responsesInputToMessages(input: any): CommonMessage[] {
         content: typeof it.output === 'string' ? it.output : JSON.stringify(it.output ?? ''),
         toolCallId: it.call_id || it.id || '',
       });
+      continue;
+    }
+    if (it.type === 'reasoning') {
+      // Reasoning items replayed by the agent (the proxy asked for
+      // reasoning.encrypted_content). The blob rides CommonPart.thinking.signature
+      // and only re-emerges on a same-family backend build.
+      const summary = reasoningText(it.summary) || reasoningText(it.content);
+      const enc = typeof it.encrypted_content === 'string' && it.encrypted_content ? it.encrypted_content : undefined;
+      if (summary || enc) {
+        out.push({
+          role: 'assistant',
+          content: '',
+          parts: [{ type: 'thinking', text: summary, ...(enc ? { signature: enc } : {}), ...(summary ? {} : { opaque: true }) }],
+        });
+      }
       continue;
     }
     // Codex uses the `developer` role for instructions; COMMON has no such role, so fold
@@ -353,7 +467,7 @@ export const codexAgent: AgentAdapter = {
   // required fields (slug/display_name/truncation_policy/...). Anything less makes codex fall back
   // to degraded metadata and leaves the `/model` picker empty.
   formatModels(choices) {
-    return { models: choices.map((c, i) => codexModelInfo(c.id, i, { effort: c.effort, efforts: c.efforts })) };
+    return { models: choices.map((c, i) => codexModelInfo(c.id, i, { effort: c.effort, efforts: c.efforts, contextWindow: c.contextWindow })) };
   },
 };
 
@@ -382,7 +496,20 @@ function codexLevelsForEfforts(efforts?: readonly string[]) {
   });
 }
 
-export function codexModelInfo(slug: string, priority = 0, opts: { effort?: string; efforts?: readonly string[]; provider?: string; hidden?: boolean; visibility?: 'list' | 'hide' } = {}) {
+// Per-model context windows observed in Codex's own models_cache.json. Only slugs
+// seen in the real catalog are listed; everything else falls back to the default.
+const CODEX_KNOWN_CONTEXT_WINDOWS: Record<string, number> = {
+  'gpt-5.5': 272000,
+  'gpt-5.6-sol': 272000,
+  'gpt-5.6-terra': 272000,
+  'gpt-5.6-luna': 272000,
+  'gpt-6-astra': 272000,
+  'gpt-reserve': 272000,
+  'codex-auto-review': 272000,
+};
+
+export function codexModelInfo(slug: string, priority = 0, opts: { effort?: string; efforts?: readonly string[]; provider?: string; hidden?: boolean; visibility?: 'list' | 'hide'; contextWindow?: number } = {}) {
+  const contextWindow = opts.contextWindow ?? CODEX_KNOWN_CONTEXT_WINDOWS[slug] ?? 200000;
   const levels = codexLevelsForEfforts(opts.efforts);
   const defaultLevel = opts.effort && levels.some((l) => (normalizeDevinEffort(l.effort) || l.effort) === (normalizeDevinEffort(opts.effort) || opts.effort))
     ? opts.effort
@@ -409,8 +536,8 @@ export function codexModelInfo(slug: string, priority = 0, opts: { effort?: stri
     truncation_policy: { mode: 'tokens', limit: 10000 },
     supports_parallel_tool_calls: true,
     supports_image_detail_original: true,
-    context_window: 200000,
-    max_context_window: 200000,
+    context_window: contextWindow,
+    max_context_window: contextWindow,
     auto_compact_token_limit: null,
     experimental_supported_tools: [],
     input_modalities: ['text', 'image'],

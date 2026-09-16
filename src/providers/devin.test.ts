@@ -100,7 +100,8 @@ describe('devin credentials (vault-only)', () => {
     expect(devinApiKeyFromCred('')).toBe('');
     expect(devinServerUrlFromCred(TOML)).toBe('https://server.codeium.com');
     expect(devinServerUrlFromCred('bare')).toBe('https://server.codeium.com');
-    expect(devinServerUrlFromCred('api_server_url = "https://x.example.com///"')).toBe('https://x.example.com');
+    // Fail-closed allowlist (D6): foreign URLs are rejected, caller falls back to default.
+    expect(devinServerUrlFromCred('api_server_url = "https://x.example.com///"')).toBeUndefined();
   });
 
   it('reads usage from the vault container credential', async () => {

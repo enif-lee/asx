@@ -8,6 +8,7 @@
 //   tool result:    user content:[{type:'tool_result', tool_use_id, content}]
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
+import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
 import { anthropicUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -241,6 +242,100 @@ export const claudeAgent: AgentAdapter = {
 // Claude Code OAuth requires the first system block to be exactly this identity line.
 export const CLAUDE_CODE_ID = "You are Claude Code, Anthropic's official CLI for Claude.";
 
+// Faithful client version for the request fingerprint. The real client sends
+// `User-Agent: claude-cli/<ver> (external, cli)` (openclaude src/utils/http.ts).
+export const CLAUDE_CLI_VERSION = '2.1.223';
+export const CLAUDE_CLI_USER_AGENT = `claude-cli/${CLAUDE_CLI_VERSION} (external, cli)`;
+
+// The real client's billing block embeds a 3-char build fingerprint in
+// cc_version: sha256(salt + msgText[4] + msgText[7] + msgText[20] + version)[:3]
+// (openclaude getAttributionHeader / CLIProxyAPI computeFingerprint).
+const BILLING_FINGERPRINT_SALT = '59cf53e54c78';
+
+/** Text of the first user message — the billing fingerprint's seed material. */
+function firstUserMessageText(messages: any[] | undefined): string {
+  const m = (messages || []).find((x: any) => x?.role === 'user') || (messages || [])[0];
+  const c = m?.content;
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    const t = c.find((b: any) => b?.type === 'text' && typeof b?.text === 'string');
+    if (t) return t.text;
+    const s = c.find((b: any) => typeof b === 'string');
+    if (s) return s;
+  }
+  return '';
+}
+
+export function claudeBillingFingerprint(messageText: string): string {
+  const chars = [...String(messageText || '')]; // code points, matching Go runes
+  const picked = [4, 7, 20].map((i) => (i < chars.length ? chars[i] : '0')).join('');
+  return createHash('sha256').update(BILLING_FINGERPRINT_SALT + picked + CLAUDE_CLI_VERSION).digest('hex').slice(0, 3);
+}
+
+/** `x-anthropic-billing-header: cc_version=<ver>.<fp>; cc_entrypoint=cli;` — the
+ * system block the real client prepends ahead of the identity block. The Bun-side
+ * `cch` attestation field is deliberately omitted (faking it is worse). */
+export function claudeBillingBlockText(messages: any[] | undefined): string {
+  return `x-anthropic-billing-header: cc_version=${CLAUDE_CLI_VERSION}.${claudeBillingFingerprint(firstUserMessageText(messages))}; cc_entrypoint=cli;`;
+}
+
+/** Stable per-account device id (64-hex), seeded by the longest-lived credential bits. */
+export function claudeDeviceId(cred: string): string {
+  let seed = cred;
+  try {
+    const d = JSON.parse(cred);
+    seed = d?.claudeAiOauth?.accountUuid || d?.claudeAiOauth?.account_uuid
+      || d?.claudeAiOauth?.refreshToken || d?.claudeAiOauth?.accessToken
+      || d?.token || cred;
+  } catch { /* opaque token */ }
+  return createHash('sha256').update(`asx:claude:device:${seed}`).digest('hex');
+}
+
+/** account_uuid the OAuth token belongs to (captured at refresh), '' when unknown. */
+export function claudeAccountUuid(cred: string): string {
+  try {
+    const d = JSON.parse(cred);
+    const o = d?.claudeAiOauth || d || {};
+    return String(o.accountUuid || o.account_uuid || o.account?.uuid || '');
+  } catch {
+    return '';
+  }
+}
+
+/** Deterministic uuid (v4-shaped) from a seed. */
+export function claudeUuidFromSeed(seed: string): string {
+  const h = createHash('sha256').update(seed).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Session id pinned to the conversation: the first user message keeps it stable across turns. */
+export function claudeSessionIdForMessages(messages: any[] | undefined): string {
+  const first = (messages || []).find((m: any) => m?.role === 'user') || (messages || [])[0];
+  return claudeUuidFromSeed(`asx:claude:session:${JSON.stringify(first ?? null)}`);
+}
+
+/** metadata.user_id value — a JSON string carrying device/account/session identity. */
+export function claudeMetadataUserId(cred: string, sessionId: string): string {
+  return JSON.stringify({
+    device_id: claudeDeviceId(cred),
+    account_uuid: claudeAccountUuid(cred),
+    session_id: sessionId,
+  });
+}
+
+/** Anthropic 400s when forced tool use is combined with thinking/effort — strip both. */
+export function stripClaudeThinkingForForcedTools(body: any): any {
+  const t = body?.tool_choice?.type;
+  if (t !== 'any' && t !== 'tool') return body;
+  const next = { ...body };
+  delete next.thinking;
+  if (next.output_config && typeof next.output_config === 'object') {
+    next.output_config = { ...next.output_config };
+    delete next.output_config.effort;
+  }
+  return next;
+}
+
 // COMMON parts -> Anthropic content blocks. thinking parts are dropped on this
 // cross-wire path: a replayed thinking block needs its provider signature, which
 // only the same-family passthrough path can preserve.
@@ -329,8 +424,14 @@ export const claudeBackend: BackendAdapter = {
     // Same-family COMMON fallback (passthrough handles the normal case) may replay
     // signed thinking blocks; any other source family must drop them.
     const sameFamily = req.sourceFamily === 'messages';
-    // First system block must be the Claude Code identity; real instructions follow.
-    const system = [{ type: 'text', text: CLAUDE_CODE_ID }];
+    // Session identity: conversation-pinned uuid shared by the header and metadata.
+    const sessionId = claudeSessionIdForMessages(req.messages);
+    // System head mirrors the real client: billing-header block, then the Claude
+    // Code identity (ephemeral cache_control — it's the prompt-cache breakpoint).
+    const system = [
+      { type: 'text', text: claudeBillingBlockText(req.messages) },
+      { type: 'text', text: CLAUDE_CODE_ID, cache_control: { type: 'ephemeral' } },
+    ];
     if (req.system && req.system !== CLAUDE_CODE_ID) system.push({ type: 'text', text: req.system });
     const body: any = {
       model: choice.model,
@@ -338,6 +439,8 @@ export const claudeBackend: BackendAdapter = {
       messages: commonToAnthMessages(req.messages, sameFamily),
       stream: true,
       max_tokens: req.maxTokens || 8192,
+      // The API expects subscriber clients to send this identity triple.
+      metadata: { user_id: claudeMetadataUserId(cred, sessionId) },
     };
     // Extended thinking: a cross-provider agent (codex/grok) cannot store Anthropic
     // thinking blocks + signatures, and replaying a tool-use turn without them is a hard
@@ -373,6 +476,8 @@ export const claudeBackend: BackendAdapter = {
       const tc = anthToolChoice(req.toolChoice) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
       if (tc) body.tool_choice = req.parallelToolCalls === false ? { ...tc, disable_parallel_tool_use: true } : tc;
     }
+    // Anthropic 400s when thinking is combined with forced tool use (any/tool).
+    if (body.tool_choice?.type === 'any' || body.tool_choice?.type === 'tool') delete body.thinking;
     return {
       // OAuth subscription inference (verified): Bearer token + claude-code beta, ?beta=true.
       url: `${CLAUDE_API_BASE}/v1/messages?beta=true`,
@@ -382,7 +487,9 @@ export const claudeBackend: BackendAdapter = {
         'anthropic-version': '2023-06-01',
         'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
         'anthropic-dangerous-direct-browser-access': 'true',
-        'User-Agent': 'claude-code/2.1.69',
+        'User-Agent': CLAUDE_CLI_USER_AGENT,
+        'x-app': 'cli',
+        'x-claude-code-session-id': sessionId,
       },
       body: JSON.stringify(body),
     };

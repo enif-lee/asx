@@ -29,6 +29,7 @@ import {
   concat,
   cursorAgentBaseUrl,
   cursorRunHeaders,
+  CursorBlobStore,
   CursorRun,
   CursorRunParser,
   parseCursorModelRef,
@@ -139,8 +140,8 @@ export interface CursorConv {
   conversationId: string;
   /** Latest conversation_checkpoint_update payload (raw bytes). */
   state: Uint8Array | null;
-  /** KV blob store shared by all runs of this conversation. */
-  blobs: Map<string, Uint8Array>;
+  /** KV blob store shared by all runs of this conversation (bounded LRU — C1). */
+  blobs: CursorBlobStore;
   /** Open run awaiting MCP tool results, if any. */
   run: CursorRun | null;
   /** How many transcript messages were already delivered upstream. */
@@ -206,7 +207,7 @@ function conversationFor(key: string, req: CommonRequest): { conv: CursorConv; t
     conv = {
       conversationId: randomUUID(),
       state: null,
-      blobs: new Map(),
+      blobs: new CursorBlobStore(),
       run: null,
       consumedCount: 0,
       consumedHash: '',
@@ -374,7 +375,7 @@ export const cursorBackend = {
     const conv = plan?.conv;
     const deps = conv
       ? { blobs: conv.blobs, onCheckpoint: (s: Uint8Array) => { conv.state = s; } }
-      : { blobs: new Map<string, Uint8Array>() };
+      : { blobs: new CursorBlobStore() };
     const { run, res } = await CursorRun.start({ url: req.url, headers: req.headers, body }, deps, { onLog });
     if (conv) conv.run = run;
     plan?.commit();

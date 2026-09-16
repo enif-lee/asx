@@ -52,11 +52,19 @@ export function devinApiKeyFromCred(cred?: string | null): string {
   return (parseDevinCredentialsToml(raw).windsurf_api_key || '').trim();
 }
 
-/** API server pinned by the credential file (enterprise may differ). */
-export function devinServerUrlFromCred(cred?: string | null): string {
+/**
+ * API server pinned by the credential file — fail-closed allowlist.
+ * The session key must never be sent to a foreign host: only
+ * https://server.codeium.com is honored; anything else (enterprise overrides,
+ * tampered credential files) falls back to undefined so callers use the
+ * default (quotio's fail-closed model — credential exfil guard).
+ */
+export function devinServerUrlFromCred(cred?: string | null): string | undefined {
   const raw = (cred || '').trim();
   const url = raw.includes('=') ? (parseDevinCredentialsToml(raw).api_server_url || '').trim() : '';
-  return (url || DEVIN_DEFAULT_SERVER).replace(/\/+$/, '');
+  if (!url) return DEVIN_DEFAULT_SERVER;
+  const normalized = url.replace(/\/+$/, '');
+  return normalized === DEVIN_DEFAULT_SERVER ? normalized : undefined;
 }
 
 export interface DevinQuotaWindow {

@@ -13,6 +13,7 @@ import {
   concat,
   cursorAgentBaseUrl,
   cursorRunHeaders,
+  CursorBlobStore,
   CursorRunParser,
   decodeFields,
   decodeProtobufValue,
@@ -274,6 +275,43 @@ describe('cursor bidi handshake', () => {
     const [missReply] = buildKvReplies(miss, store);
     const missInner = fieldBytes(fieldBytes(splitFrames(missReply).frames[0].payload, 3)[0], 2)[0];
     expect(missInner).toHaveLength(0);
+  });
+
+  it('bounded blob store evicts oldest entries over the byte cap', () => {
+    const store = new CursorBlobStore(10, 100);
+    store.set('a', new Uint8Array(4));
+    store.set('b', new Uint8Array(4));
+    store.set('c', new Uint8Array(4)); // 12B > 10B cap -> 'a' evicted
+    expect(store.has('a')).toBe(false);
+    expect([...store.keys()]).toEqual(['b', 'c']);
+    expect(store.totalBytes).toBe(8);
+  });
+
+  it('bounded blob store evicts by count and refreshes recency on get', () => {
+    const store = new CursorBlobStore(1_000_000, 2);
+    store.set('a', new Uint8Array(1));
+    store.set('b', new Uint8Array(1));
+    expect(store.get('a')).toBeDefined(); // touch: 'b' is now oldest
+    store.set('c', new Uint8Array(1));
+    expect(store.has('b')).toBe(false);
+    expect(store.has('a')).toBe(true);
+    expect(store.has('c')).toBe(true);
+  });
+
+  it('bounded blob store accounts for replaces, deletes, and oversized blobs', () => {
+    const store = new CursorBlobStore(8, 100);
+    store.set('a', new Uint8Array(6));
+    store.set('a', new Uint8Array(4)); // replace: 4B, not 10B
+    expect(store.totalBytes).toBe(4);
+    store.set('big', new Uint8Array(9)); // alone over the cap: not stored
+    expect(store.has('big')).toBe(false);
+    expect(store.has('a')).toBe(true);
+    store.delete('a');
+    expect(store.totalBytes).toBe(0);
+    store.set('x', new Uint8Array(3));
+    store.clear();
+    expect(store.totalBytes).toBe(0);
+    expect(store.size).toBe(0);
   });
 
   it('captures exec MCP calls for the update stream', () => {

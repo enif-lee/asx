@@ -233,7 +233,8 @@ export const claudeCodeAdapter: ProviderAdapter = {
     if (!o?.refreshToken) return { ok: false, message: 'no refresh token stored', needsRelogin: true };
     let res: Response;
     try {
-      res = await fetch('https://console.anthropic.com/v1/oauth/token', {
+      // Current OAuth token endpoint (openclaude getOauthConfig().TOKEN_URL).
+      res = await fetch('https://platform.claude.com/v1/oauth/token', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: o.refreshToken, client_id: CLAUDE_OAUTH_CLIENT_ID }),
@@ -249,7 +250,19 @@ export const claudeCodeAdapter: ProviderAdapter = {
       return { ok: false, message: `refresh failed (HTTP ${res.status}: ${errMsg})`, retryAfter: res.headers.get('retry-after') };
     }
     const j: any = await res.json();
-    const updated = { claudeAiOauth: { ...o, accessToken: j.access_token, refreshToken: j.refresh_token || o.refreshToken, expiresAt: Date.now() + (j.expires_in || 0) * 1000 } };
+    const updated = {
+      claudeAiOauth: {
+        ...o,
+        accessToken: j.access_token,
+        refreshToken: j.refresh_token || o.refreshToken,
+        expiresAt: Date.now() + (j.expires_in || 0) * 1000,
+        // Account/org identity from the token response — feeds metadata.user_id
+        // synthesis on inference calls (adapters/claude.ts claudeAccountUuid).
+        ...(j.account?.uuid || j.account_uuid ? { accountUuid: j.account?.uuid || j.account_uuid } : {}),
+        ...(j.organization ? { organization: j.organization } : {}),
+        ...(j.organization?.uuid || j.organization_uuid ? { organizationUuid: j.organization?.uuid || j.organization_uuid } : {}),
+      },
+    };
     const newRaw = JSON.stringify(updated);
     if (!vaultUser) return { ok: false, message: 'no vault user for this account', needsRelogin: true };
     // The container owns this login: the rotated credential lives there.

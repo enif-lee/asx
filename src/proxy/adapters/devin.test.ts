@@ -1,11 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { pickAgent, pickBackend } from './index.js';
 import { grokBackend } from './grok.js';
 import {
+  DEVIN_FINGERPRINT_HEX_LEN,
+  decodeDevinSignature,
   devinBackend,
   devinMessagesFromCommon,
+  devinSessionId,
   devinToolsFromCommon,
   encodeDevinChatRequest,
+  resetDevinSessionTurnIndex,
+  sanitizeDevinToolsForRetry,
+  scrubDevinScreenedText,
 } from './devin.js';
 import { devinAgent } from './devin-agent.js';
 import { DEVIN_CHAT_PATH } from '../../providers/devin.js';
@@ -13,6 +19,7 @@ import type { CommonRequest } from '../types.js';
 import {
   decodeFields,
   encodeField,
+  fieldBytes,
   fieldString,
   fieldVarint,
   frameMessage,
@@ -40,6 +47,38 @@ function topStrings(payload: Uint8Array, num: number): string[] {
   return decodeFields(payload)
     .filter((f) => f.field === num && f.wire === 2)
     .map((f) => new TextDecoder().decode(f.value as Uint8Array));
+}
+
+/** First submessage at top-level field `num` (request f1 metadata, f15 session). */
+function topMsg(payload: Uint8Array, num: number): Uint8Array {
+  return decodeFields(payload).find((f) => f.field === num && f.wire === 2)!.value as Uint8Array;
+}
+
+/** A Connect trailer frame carrying a JSON error payload. */
+function trailerFrame(code: string, message: string): Uint8Array {
+  const payload = new TextEncoder().encode(JSON.stringify({ error: { code, message } }));
+  const header = new Uint8Array(5);
+  header[0] = 0x02;
+  header[1] = (payload.length >>> 24) & 0xff;
+  header[2] = (payload.length >>> 16) & 0xff;
+  header[3] = (payload.length >>> 8) & 0xff;
+  header[4] = payload.length & 0xff;
+  return new Uint8Array([...header, ...payload]);
+}
+
+/** A clean Connect end trailer (`{}`). */
+function cleanTrailerFrame(): Uint8Array {
+  const header = new Uint8Array(5);
+  header[0] = 0x02;
+  header[4] = 2;
+  return new Uint8Array([...header, 0x7b, 0x7d]);
+}
+
+function streamResponse(body: Uint8Array, status = 200): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({ start(c) { c.enqueue(body); c.close(); } }),
+    { status },
+  );
 }
 
 describe('pickBackend grok + devin', () => {
@@ -270,5 +309,269 @@ describe('pickBackend grok + devin', () => {
     const msgs = decodeFields(bytes).filter((f) => f.field === 3 && f.wire === 2);
     expect(msgs).toHaveLength(1);
     expect(fieldString(msgs[0].value as Uint8Array, 3)).toBe('hi');
+  });
+
+  it('sends the devin-cli wire fingerprint headers (D1)', () => {
+    const built = devinBackend.buildRequest(devinReq, TOML);
+    expect(built.headers.Authorization).toBe('Basic devin-session-test-key-devin-session-test-key');
+    expect(built.headers.Accept).toBe('*/*');
+    expect(built.headers['Sentry-Trace']).toMatch(/^[0-9a-f]{32}-[0-9a-f]{16}-1$/);
+    expect(built.headers['User-Agent']).toBeUndefined();
+    expect(Object.keys(built.headers).some((h) => h.toLowerCase() === 'user-agent')).toBe(false);
+    // A fresh trace id per request.
+    const again = devinBackend.buildRequest(devinReq, TOML);
+    expect(again.headers['Sentry-Trace']).not.toBe(built.headers['Sentry-Trace']);
+  });
+
+  it('embeds a stable 732-hex device fingerprint in metadata f31 (D2)', () => {
+    const req = (built: { body: string | Uint8Array }) => (built.body as Uint8Array).slice(5);
+    const a = devinBackend.buildRequest(devinReq, TOML);
+    const meta = topMsg(req(a), 1);
+    const fp = fieldString(meta, 31)!;
+    expect(fp).toMatch(/^[0-9a-f]+$/);
+    expect(fp).toHaveLength(DEVIN_FINGERPRINT_HEX_LEN);
+    expect(fieldString(meta, 1)).toBe('devin-cli');
+    expect(fieldString(meta, 2)).toBe('3000.10.21');
+    expect(fieldString(meta, 7)).toBe('3000.10.21');
+    expect(fieldString(meta, 4)).toBe('en');
+    expect(fieldString(meta, 5)).toBe(process.platform === 'win32' ? 'windows' : process.platform);
+    expect(fieldString(meta, 12)).toBe('chisel');
+    expect(fieldString(meta, 28)).toBe('chisel');
+    // Per-credential stable: same key → same device; other key → other device.
+    const b = devinBackend.buildRequest({ ...devinReq, messages: [{ role: 'user', content: 'other' }] }, TOML);
+    expect(fieldString(topMsg(req(b), 1), 31)).toBe(fp);
+    const c = devinBackend.buildRequest(devinReq, 'windsurf_api_key = "another-key"');
+    expect(fieldString(topMsg(req(c), 1), 31)).not.toBe(fp);
+  });
+
+  it('counts per-session turns on f15.2 and marks user-turn boundaries with f15.4=14 (D3)', () => {
+    const req: CommonRequest = {
+      model: 'swe-2',
+      messages: [{ role: 'user', content: 'turn-counter-test unique seed' }],
+      stream: true,
+    };
+    const session = devinSessionId(req, 'swe-2-medium');
+    resetDevinSessionTurnIndex(session);
+    const f15a = topMsg(encodeDevinChatRequest(req, 'k', 'swe-2-medium'), 15);
+    expect(fieldString(f15a, 1)).toBe(session);
+    expect(fieldVarint(f15a, 2)).toBeUndefined(); // first request: 0 is omitted
+    expect(fieldVarint(f15a, 3)).toBe(4);
+    expect(fieldVarint(f15a, 4)).toBe(14); // ends on a user turn
+    const second: CommonRequest = {
+      ...req,
+      messages: [
+        { role: 'user', content: 'turn-counter-test unique seed' },
+        { role: 'assistant', content: 'ack' },
+        { role: 'user', content: 'next' },
+      ],
+    };
+    const f15b = topMsg(encodeDevinChatRequest(second, 'k', 'swe-2-medium'), 15);
+    expect(fieldVarint(f15b, 2)).toBe(1);
+    expect(fieldVarint(f15b, 4)).toBe(14);
+    // A different conversation keeps its own counter.
+    const other = topMsg(encodeDevinChatRequest(
+      { model: 'swe-2', messages: [{ role: 'user', content: 'another session' }], stream: true },
+      'k', 'swe-2-medium',
+    ), 15);
+    expect(fieldVarint(other, 2)).toBeUndefined();
+  });
+
+  it('scrubs apply_patch tool-doc triggers and billing-header lines (D4)', () => {
+    expect(scrubDevinScreenedText('Input type is FREEFORM text')).toBe('Input type is free-form text');
+    expect(scrubDevinScreenedText('Apply edits. Do not wrap the patch in JSON. Done.'))
+      .toBe('Apply edits. pass the patch text directly as the tool input. Done.');
+    expect(scrubDevinScreenedText('line one\nx-anthropic-billing-header: cc_version=1.2; cc_entrypoint=cli;\nline two'))
+      .toBe('line one\nline two');
+  });
+
+  it('parses response f7 usage into COMMON usage events (D7)', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const usage = Buffer.concat([
+      encodeField(2, 0, 120),  // prompt
+      encodeField(4, 0, 30),   // extra prompt context (additive)
+      encodeField(3, 0, 42),   // completion
+      encodeField(5, 0, 50),   // cached
+    ]);
+    const evs = [
+      ...parser.push(frameMessage(Buffer.concat([encodeField(3, 2, 'PONG'), encodeField(7, 2, usage)]))),
+      ...parser.flush(),
+    ];
+    expect(evs.filter((e) => e.type === 'usage')).toEqual([
+      { type: 'usage', usage: { input: 150, output: 42, cached: 50 } },
+    ]);
+  });
+
+  it('parses f28 Token Usage dimension groups into usage events (D7)', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const metric = (key: string, val: number) =>
+      Buffer.concat([encodeField(5, 2, key), encodeField(4, 2, encodeField(2, 5, val))]);
+    const group = Buffer.concat([
+      encodeField(1, 2, 'Token Usage'),
+      encodeField(2, 2, metric('input_tokens', 321)),
+      encodeField(2, 2, metric('output_tokens', 77)),
+      encodeField(2, 2, metric('cached_input_tokens', 11)),
+    ]);
+    const evs = [...parser.push(frameMessage(encodeField(28, 2, group))), ...parser.flush()];
+    expect(evs.filter((e) => e.type === 'usage')).toEqual([
+      { type: 'usage', usage: { input: 321, output: 77, cached: 11 } },
+    ]);
+    // A non-usage group yields nothing.
+    const other = parser.push(frameMessage(encodeField(28, 2, encodeField(1, 2, 'Latency'))));
+    expect(other.filter((e) => e.type === 'usage')).toHaveLength(0);
+  });
+
+  it('captures response signature f10/f21 and replays it on prompts f11/f12/f18 (D8)', () => {
+    const parser = devinBackend.createBinaryParser!();
+    const sig = new TextEncoder().encode('sealed-signature-bytes');
+    const payload = Buffer.concat([
+      encodeField(9, 2, 'reasoning'),
+      encodeField(10, 2, sig),
+      encodeField(21, 2, 'sealed.v1'),
+      encodeField(3, 2, 'answer'),
+    ]);
+    const evs = [...parser.push(frameMessage(payload)), ...parser.flush()];
+    const sigEv = evs.find((e) => e.type === 'thinking_delta' && e.signature) as any;
+    expect(sigEv.signature.startsWith('dv1.')).toBe(true);
+    const decoded = decodeDevinSignature(sigEv.signature)!;
+    expect(decoded.signatureType).toBe('sealed.v1');
+    expect(Buffer.from(decoded.signature).toString()).toBe('sealed-signature-bytes');
+
+    // Replay: a continuing conversation carrying the signature round-trips it.
+    const msgs = devinMessagesFromCommon({
+      model: 'm',
+      stream: true,
+      messages: [
+        { role: 'user', content: 'sig-test seed' },
+        {
+          role: 'assistant',
+          content: 'answer',
+          parts: [
+            { type: 'thinking', text: 'reasoning', signature: sigEv.signature },
+            { type: 'text', text: 'answer' },
+          ],
+        },
+        { role: 'user', content: 'continue' },
+      ],
+    });
+    expect(msgs[1].thinking).toBe('reasoning');
+    const bytes = encodeDevinChatRequest(
+      { model: 'swe-2', stream: true, messages: [
+        { role: 'user', content: 'sig-test seed' },
+        {
+          role: 'assistant', content: 'answer',
+          parts: [
+            { type: 'thinking', text: 'reasoning', signature: sigEv.signature },
+            { type: 'text', text: 'answer' },
+          ],
+        },
+        { role: 'user', content: 'continue' },
+      ] },
+      'k', 'swe-2-medium',
+    );
+    const promptMsgs = decodeFields(bytes).filter((f) => f.field === 3 && f.wire === 2);
+    const assistant = promptMsgs[1].value as Uint8Array;
+    expect(fieldString(assistant, 11)).toBe('reasoning');
+    expect(Buffer.from(fieldBytes(assistant, 12)[0]).toString()).toBe('sealed-signature-bytes');
+    expect(fieldString(assistant, 18)).toBe('sealed.v1');
+  });
+
+  it('encodes prompt images as f10 {1 base64, 2 mime} on the message (D10)', () => {
+    const bytes = encodeDevinChatRequest(
+      {
+        model: 'swe-2', stream: true,
+        messages: [{
+          role: 'user', content: 'what is this',
+          parts: [
+            { type: 'text', text: 'what is this' },
+            { type: 'image', mime: 'image/png', data: 'aGVsbG8=' },
+          ],
+        }],
+      },
+      'k', 'swe-2-medium',
+    );
+    const msg = decodeFields(bytes).find((f) => f.field === 3 && f.wire === 2)!.value as Uint8Array;
+    expect(fieldString(msg, 3)).toBe('what is this');
+    const img = fieldBytes(msg, 10)[0];
+    expect(fieldString(img, 1)).toBe('aGVsbG8=');
+    expect(fieldString(img, 2)).toBe('image/png');
+  });
+
+  it('strips tool descriptions into the system preamble on sanitized retry (D4)', () => {
+    const built = devinBackend.buildRequest({
+      model: 'swe-2', system: 'be brief', stream: true,
+      messages: [{ role: 'user', content: 'sanitize-retry seed' }],
+      tools: [
+        { name: 'read_file', description: 'Read a file', parameters: { type: 'object' } },
+        { name: 'exec_command', description: 'Runs a command in a PTY, badly', parameters: { type: 'object' } },
+      ],
+    }, TOML);
+    const retry = sanitizeDevinToolsForRetry(built.body as Uint8Array)!;
+    expect(retry[0]).toBe(0x00);
+    const proto = retry.slice(5);
+    for (const t of decodeFields(proto).filter((f) => f.field === 10 && f.wire === 2)) {
+      const inner = t.value as Uint8Array;
+      expect(fieldString(inner, 2)).toBeUndefined(); // description stripped
+      expect(fieldString(inner, 1)).toBeTruthy();    // name kept
+      expect(fieldString(inner, 3)).toBeTruthy();    // parameters kept
+    }
+    const sys = topStrings(proto, 2)[0];
+    expect(sys).toContain('be brief');
+    expect(sys).toContain('read_file: Read a file');
+    // No tools → nothing to sanitize.
+    const noTools = devinBackend.buildRequest(devinReq, TOML);
+    expect(sanitizeDevinToolsForRetry(noTools.body as Uint8Array)).toBeUndefined();
+  });
+
+  it('executeRequest retries once with sanitized tools on a screen-rejection trailer (D4)', async () => {
+    const calls: Uint8Array[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url: any, init: any) => {
+      calls.push(new Uint8Array(init.body));
+      if (calls.length === 1) {
+        return streamResponse(trailerFrame('permission_denied', 'Unable to process request due to an MCP configuration issue.'));
+      }
+      return streamResponse(new Uint8Array(Buffer.concat([
+        frameMessage(encodeField(3, 2, 'PONG')),
+        cleanTrailerFrame(),
+      ])));
+    });
+    try {
+      const built = devinBackend.buildRequest({
+        model: 'swe-2', system: 'sys', stream: true,
+        messages: [{ role: 'user', content: 'exec-retry seed' }],
+        tools: [{ name: 'read_file', description: 'Read a file', parameters: { type: 'object' } }],
+      }, TOML);
+      const res = await devinBackend.executeRequest!({ url: built.url, headers: built.headers, body: built.body });
+      expect(calls).toHaveLength(2);
+      const retryProto = calls[1].slice(5);
+      const tools = decodeFields(retryProto).filter((f) => f.field === 10 && f.wire === 2);
+      expect(tools).toHaveLength(1);
+      expect(fieldString(tools[0].value as Uint8Array, 2)).toBeUndefined();
+      expect(topStrings(retryProto, 2)[0]).toContain('read_file: Read a file');
+      // The retried response streams through untouched.
+      const body = new Uint8Array(await res.arrayBuffer());
+      const parser = devinBackend.createBinaryParser!();
+      const evs = [...parser.push(body), ...parser.flush()];
+      expect(evs).toContainEqual({ type: 'text', text: 'PONG' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('executeRequest passes a normal stream through without retrying (D4)', async () => {
+    const calls: Uint8Array[] = [];
+    const payload = Buffer.concat([frameMessage(encodeField(3, 2, 'PONG'))]);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url: any, init: any) => {
+      calls.push(new Uint8Array(init.body));
+      return streamResponse(payload);
+    });
+    try {
+      const built = devinBackend.buildRequest(devinReq, TOML);
+      const res = await devinBackend.executeRequest!({ url: built.url, headers: built.headers, body: built.body });
+      expect(calls).toHaveLength(1);
+      const body = new Uint8Array(await res.arrayBuffer());
+      expect(Buffer.from(body).equals(payload)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

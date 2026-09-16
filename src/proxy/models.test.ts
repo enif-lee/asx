@@ -246,6 +246,17 @@ describe('grokModelsToChoices', () => {
     expect(restoreDevinWireModel('glm-5-2', 'low')).toBe('glm-5-2');
     expect(restoreDevinWireModel('opus-4-7-review', 'high')).toBe('opus-4-7-review');
   });
+
+  it('maps Devin private enum aliases onto MODEL_* wire ids', () => {
+    // CPA specialDevinAliases — private enums opaque to variant resolution.
+    expect(restoreDevinWireModel('claude-sonnet-4-5')).toBe('MODEL_PRIVATE_2');
+    expect(restoreDevinWireModel('claude-sonnet-4-5', 'none')).toBe('MODEL_PRIVATE_2');
+    expect(restoreDevinWireModel('claude-sonnet-4-5', 'high')).toBe('MODEL_PRIVATE_3');
+    expect(restoreDevinWireModel('claude-sonnet-4-5-high')).toBe('MODEL_PRIVATE_3');
+    expect(restoreDevinWireModel('claude-sonnet-4-5-20241022')).toBe('MODEL_PRIVATE_2');
+    expect(restoreDevinWireModel('claude-haiku-4-5')).toBe('MODEL_PRIVATE_11');
+    expect(restoreDevinWireModel('gpt-4-1')).toBe('MODEL_CHAT_GPT_4_1_2025_04_14');
+  });
 });
 
 describe('Z.AI model ranking (flagship first)', () => {

@@ -20,6 +20,7 @@ import { devinApiKeyFromCred, devinServerUrlFromCred, fetchDevinModels as fetchD
 import { splitCursorVariant } from './adapters/cursor-proto.js';
 import { providerFetch } from './http-transport.js';
 import { dlog } from '../utils/log.js';
+import { decodeJwtClaims } from '../utils/jwt.js';
 import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants } from './model-id.js';
 
 export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants };
@@ -30,6 +31,7 @@ export interface BackendChoice {
   effort?: string;   // default effort when the request does not send one
   name?: string;     // optional human label from the provider catalog
   efforts?: readonly string[]; // effort levels the model actually accepts (picker gating)
+  contextWindow?: number;      // catalog-provided token window when known
 }
 
 function isEffortAlias(c: BackendChoice): boolean {
@@ -57,6 +59,7 @@ export function uniquePickerChoices(list: BackendChoice[]): BackendChoice[] {
         model: upstream,
         ...(c.name ? { name: c.name } : {}),
         ...(c.efforts ? { efforts: c.efforts } : {}),
+        ...(c.contextWindow ? { contextWindow: c.contextWindow } : {}),
       });
     } else {
       out.push({
@@ -65,6 +68,7 @@ export function uniquePickerChoices(list: BackendChoice[]): BackendChoice[] {
         ...(c.effort ? { effort: c.effort } : {}),
         ...(c.name ? { name: c.name } : {}),
         ...(c.efforts ? { efforts: c.efforts } : {}),
+        ...(c.contextWindow ? { contextWindow: c.contextWindow } : {}),
       });
     }
   }
@@ -647,8 +651,13 @@ function codexAuthFromCred(cred: string | undefined): { token: string; account?:
     const t = d.tokens || d;
     const token = t.access_token || t.id_token;
     if (typeof token !== 'string' || !token) return null;
-    const account = t.account_id || d.account_id;
-    return { token, account: typeof account === 'string' ? account : undefined };
+    let account = t.account_id || d.account_id;
+    if (typeof account !== 'string' || !account) {
+      // Fall back to the JWT claim — mirrors adapters/codex.ts codexAuthFromCred.
+      const claims = decodeJwtClaims(t.id_token);
+      account = claims?.['https://api.openai.com/auth']?.chatgpt_account_id;
+    }
+    return { token, account: typeof account === 'string' && account ? account : undefined };
   } catch {
     return cred.trim() ? { token: cred.trim() } : null;
   }
@@ -676,7 +685,8 @@ export function codexModelsToChoices(data: any): BackendChoice[] {
       : typeof m?.model === 'string' && m.model ? m.model
       : null;
     if (!id) continue;
-    out.push({ id, model: id });
+    const cw = typeof m?.context_window === 'number' && m.context_window > 0 ? m.context_window : undefined;
+    out.push(cw ? { id, model: id, contextWindow: cw } : { id, model: id });
   }
   return uniquePickerChoices(out);
 }

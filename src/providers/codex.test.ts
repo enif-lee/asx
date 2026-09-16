@@ -168,6 +168,51 @@ describe('codex window labels (from limit_window_seconds)', () => {
     expect(mapCodexQuotas({ rate_limit: { primary_window: null, secondary_window: null } })).toEqual([]);
   });
 
+  it('maps additional_rate_limits and credits balance into quota rows', () => {
+    const resetAt = 1_789_807_385;
+    const qs = mapCodexQuotas({
+      rate_limit: {
+        primary_window: { used_percent: 22, limit_window_seconds: 604800, reset_at: resetAt },
+        secondary_window: null,
+      },
+      additional_rate_limits: [
+        {
+          limit_name: 'GPT-5.3-Codex-Spark',
+          metered_feature: 'spark',
+          rate_limit: {
+            primary_window: { used_percent: 55, limit_window_seconds: 18000, reset_at: resetAt },
+            secondary_window: { used_percent: 9, limit_window_seconds: 604800, reset_at: resetAt },
+          },
+        },
+        { limit_name: 'no-windows', rate_limit: {} }, // tolerated, produces nothing
+      ],
+      credits: { has_credits: true, balance: 12.5 },
+    });
+    expect(qs).toHaveLength(4);
+    expect(qs[0]).toMatchObject({ label: '7d', used: 22, limit: 100 });
+    expect(qs[1]).toMatchObject({ label: 'GPT-5.3-Codex-Spark 5h', used: 55, limit: 100 });
+    expect(qs[1].resetsAt).toBe(new Date(resetAt * 1000).toISOString());
+    expect(qs[2]).toMatchObject({ label: 'GPT-5.3-Codex-Spark 7d', used: 9, limit: 100 });
+    // Credits balance rides the label as remaining dollars; used stays 0 so the
+    // row never reads as an exhausted quota.
+    expect(qs[3]).toMatchObject({ label: 'credits $12.50', used: 0, limit: 100 });
+  });
+
+  it('tolerates object-form additional_rate_limits and missing credit fields', () => {
+    const qs = mapCodexQuotas({
+      additional_rate_limits: {
+        'code-review': { primary_window: { used_percent: 40, limit_window_seconds: 86400, reset_after_seconds: 3600 } },
+      },
+      credits: { has_credits: false },
+    });
+    expect(qs).toHaveLength(2);
+    expect(qs[0]).toMatchObject({ label: 'code-review 1d', used: 40, limit: 100 });
+    expect(qs[1]).toMatchObject({ label: 'credits $0.00', used: 0 });
+    // No additional/credits at all — unchanged behavior.
+    expect(mapCodexQuotas({ rate_limit: {} })).toEqual([]);
+    expect(mapCodexQuotas({})).toEqual([]);
+  });
+
   it('exposes structured quotas from the live endpoint', async () => {
     state.vaultRead = state.stored;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({

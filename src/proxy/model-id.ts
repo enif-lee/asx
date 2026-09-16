@@ -118,6 +118,16 @@ const DEVIN_FAMILY_EFFORTS: Record<string, readonly string[]> = {
 
 const DEVIN_EFFORT_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
 
+/**
+ * Private upstream enum aliases that cannot be inferred from catalog ids
+ * (CPA devin_models.go specialDevinAliases). `claude-sonnet-4-5` splits by
+ * effort: thinking requested → MODEL_PRIVATE_3, otherwise MODEL_PRIVATE_2.
+ */
+const DEVIN_PRIVATE_ALIASES: Record<string, string> = {
+  'claude-haiku-4-5': 'MODEL_PRIVATE_11',
+  'gpt-4-1': 'MODEL_CHAT_GPT_4_1_2025_04_14',
+};
+
 /** Effort variants a Devin picker base accepts, or undefined when it is sent verbatim. */
 export function devinEffortVariants(base: string): readonly string[] | undefined {
   return DEVIN_FAMILY_EFFORTS[stripEffortRouting(devinWireModelId(base))];
@@ -174,6 +184,15 @@ export function restoreDevinWireModel(id: string, effort?: string): string {
   const base = stripEffortRouting(wired);
   const current = wired !== base ? splitEffortSuffix(wired).effort : undefined;
   const want = normalizeDevinEffort(effort || peeled.effort);
+  // Private enum aliases (MODEL_PRIVATE_*) — checked on the canonical base
+  // before any variant logic; these ids are opaque to the wire.
+  const canonicalBase = base.toLowerCase().replace(/\./g, '-');
+  if (DEVIN_PRIVATE_ALIASES[canonicalBase]) return DEVIN_PRIVATE_ALIASES[canonicalBase];
+  if (canonicalBase === 'claude-sonnet-4-5' || canonicalBase.includes('sonnet-4-5')) {
+    // CPA: thinking/effort requested → PRIVATE_3, bare/none → PRIVATE_2.
+    const rawEffort = (effort || peeled.effort || '').toLowerCase();
+    return rawEffort && rawEffort !== 'none' ? 'MODEL_PRIVATE_3' : 'MODEL_PRIVATE_2';
+  }
   const familyUsesVariants = wired !== base || !!DEVIN_FAMILY_EFFORTS[base];
   if (!familyUsesVariants) return wired;
   const snapped = snapDevinEffort(base, want, current);

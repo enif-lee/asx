@@ -125,7 +125,8 @@ export interface AgentAdapter {
   formatResponse(resp: CommonResponse, req: CommonRequest): any;
   // GET /models body in this agent's wire format (drives its `/model` picker). Each choice is
   // a backend model the proxy exposes; the agent frames it however its CLI expects.
-  formatModels(choices: Array<{ id: string; model: string; effort?: string; efforts?: readonly string[] }>): any;
+  // contextWindow is catalog-provided when known (per-model token window).
+  formatModels(choices: Array<{ id: string; model: string; effort?: string; efforts?: readonly string[]; contextWindow?: number }>): any;
 }
 
 // Provider acting as the BACKEND (the real upstream the proxy calls).

@@ -24,6 +24,9 @@ export function cursorTokenFromCred(cred?: string | null): string {
 export const CURSOR_USAGE_URL = 'https://cursor.com/api/usage-summary';
 export const CURSOR_LOGIN_HINT = 'run: cursor-agent login (or asx login cursor)';
 export const CURSOR_DEFAULT_ENDPOINT = 'https://api2.cursor.sh';
+/** Connect-JSON dashboard RPC used as a second quota source (quotio pattern). */
+export const CURSOR_PERIOD_USAGE_PATH = '/aiserver.v1.DashboardService/GetCurrentPeriodUsage';
+export const CURSOR_PERIOD_USAGE_URL = `${CURSOR_DEFAULT_ENDPOINT}${CURSOR_PERIOD_USAGE_PATH}`;
 
 export interface CursorSession {
   cookie: string;
@@ -137,6 +140,55 @@ export function formatCursorUsageSummary(snap: CursorUsageSnapshot, nowMs = Date
   return lines.join('\n');
 }
 
+/** Normalize a date field to an ISO string: RFC3339 string, unix s/ms, or proto Timestamp {seconds}. */
+function cursorDateString(v: unknown): string | undefined {
+  if (typeof v === 'string') {
+    if (!v) return undefined;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+  }
+  let seconds = NaN;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    seconds = v >= 100_000_000_000 ? v / 1000 : v;
+  } else if (v && typeof v === 'object') {
+    // Connect-JSON renders int64 as a string: Number() covers both forms.
+    seconds = Number((v as any).seconds);
+  }
+  if (!Number.isFinite(seconds)) return undefined;
+  try {
+    return new Date(seconds * 1000).toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Best-effort parser for DashboardService/GetCurrentPeriodUsage (Connect-JSON):
+ *   {enabled, planUsage{totalPercentUsed, autoPercentUsed, apiPercentUsed},
+ *    billingCycleEnd, billingCycleStart, membershipType?}
+ * camelCase and snake_case tolerated; returns null when no usable quota fields
+ * exist (mirrors quotio's cursor_windows: enabled=false or missing planUsage).
+ */
+export function parseCursorPeriodUsage(body: any): CursorUsageSnapshot | null {
+  if (!body || typeof body !== 'object') return null;
+  if (body.enabled === false || body.is_enabled === false) return null;
+  const plan = body.planUsage || body.plan_usage || null;
+  const totalPct = clampPct(plan?.totalPercentUsed ?? plan?.total_percent_used);
+  const autoPct = clampPct(plan?.autoPercentUsed ?? plan?.auto_percent_used);
+  const apiPct = clampPct(plan?.apiPercentUsed ?? plan?.api_percent_used);
+  if (totalPct == null && autoPct == null && apiPct == null) return null;
+  const planType = typeof body?.membershipType === 'string' && body.membershipType ? body.membershipType
+    : typeof body?.membership_type === 'string' && body.membership_type ? body.membership_type : undefined;
+  return {
+    planType,
+    isUnlimited: body?.isUnlimited === true || body?.is_unlimited === true,
+    totalPct, autoPct, apiPct,
+    onDemandDollars: null,
+    billingCycleEnd: cursorDateString(body?.billingCycleEnd ?? body?.billing_cycle_end),
+    billingCycleStart: cursorDateString(body?.billingCycleStart ?? body?.billing_cycle_start),
+  };
+}
+
 async function fetchCursorUsageSummary(cookie: string, usageUrl = CURSOR_USAGE_URL): Promise<Response> {
   return fetch(usageUrl, {
     headers: {
@@ -144,6 +196,22 @@ async function fetchCursorUsageSummary(cookie: string, usageUrl = CURSOR_USAGE_U
       Accept: 'application/json',
       'User-Agent': cursorUserAgent(),
     },
+  });
+}
+
+/** Native dashboard quota RPC — Connect-JSON POST `{}` with bearer auth. */
+async function fetchCursorPeriodUsage(token: string, usageUrl?: string): Promise<Response> {
+  const base = (process.env.CURSOR_API_ENDPOINT || CURSOR_DEFAULT_ENDPOINT).replace(/\/+$/, '');
+  return fetch(usageUrl || `${base}${CURSOR_PERIOD_USAGE_PATH}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'User-Agent': cursorUserAgent(),
+    },
+    body: '{}',
   });
 }
 
@@ -205,27 +273,34 @@ export const cursorAdapter: ProviderAdapter = {
     const token = await resolveCursorSessionToken(accountName);
     if (!token) return [];
     const session = cursorSessionFromToken(token);
-    if (!session) return [];
-    if (session.exp > 0 && session.exp * 1000 <= Date.now()) return [];
-    let body: any = null;
-    try {
-      const res = await fetchCursorUsageSummary(session.cookie);
-      if (!res.ok) return [];
-      body = await res.json().catch(() => null);
-    } catch {
-      return [];
-    }
-    if (!body) return [];
-    const snap = parseCursorUsageSummary(body);
-    // Mirror text order: total, auto, api.
+    const sessionLive = !!session && !(session.exp > 0 && session.exp * 1000 <= Date.now());
+
+    // C2: two quota sources, merged (quotio oauth_editors.rs pattern):
+    //   - cursor.com/api/usage-summary  (web; WorkosCursorSessionToken cookie)
+    //   - api2 GetCurrentPeriodUsage    (native Connect-JSON; bearer token)
+    // They run concurrently and are independent — a partial failure still
+    // yields the other endpoint's rows; labels missing from one snapshot are
+    // filled in from the other.
+    const readJson = (p: Promise<Response>) =>
+      p.then((r) => (r.ok ? r.json().catch(() => null) : null)).catch(() => null);
+    const [summaryBody, periodBody] = await Promise.all([
+      sessionLive ? readJson(fetchCursorUsageSummary(session!.cookie)) : Promise.resolve(null),
+      readJson(fetchCursorPeriodUsage(token)),
+    ]);
+    const summary = summaryBody ? parseCursorUsageSummary(summaryBody) : null;
+    const period = parseCursorPeriodUsage(periodBody);
+    if (!summary && !period) return [];
+    const resetsAt = summary?.billingCycleEnd || period?.billingCycleEnd;
+    const windowStart = summary?.billingCycleStart || period?.billingCycleStart;
+    // Mirror text order: total, auto, api. Summary is primary; period fills gaps.
     const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
-    const push = (label: string, pct: number | null) => {
+    const push = (label: string, pct: number | null | undefined) => {
       if (pct == null) return;
-      out.push({ label, used: pct, limit: 100, resetsAt: snap.billingCycleEnd, windowStart: snap.billingCycleStart });
+      out.push({ label, used: pct, limit: 100, resetsAt, windowStart });
     };
-    push('total', snap.totalPct);
-    push('auto', snap.autoPct);
-    push('api', snap.apiPct);
+    push('total', summary?.totalPct ?? period?.totalPct);
+    push('auto', summary?.autoPct ?? period?.autoPct);
+    push('api', summary?.apiPct ?? period?.apiPct);
     return out;
   },
 

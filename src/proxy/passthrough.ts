@@ -12,7 +12,16 @@ import type { CommonUsage } from './types.js';
 import { anthropicUsage, chatUsage, geminiUsage, responsesUsage } from './usage-events.js';
 import { wireFamilyForProvider } from './wire-family.js';
 import { canonicalModelProvider, resolveChoice } from './models.js';
-import { CLAUDE_API_BASE, CLAUDE_CODE_ID, claudeTokenFromCred } from './adapters/claude.js';
+import {
+  CLAUDE_API_BASE,
+  CLAUDE_CLI_USER_AGENT,
+  CLAUDE_CODE_ID,
+  claudeBillingBlockText,
+  claudeMetadataUserId,
+  claudeSessionIdForMessages,
+  claudeTokenFromCred,
+  stripClaudeThinkingForForcedTools,
+} from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
 import { grokUpstream } from './adapters/grok.js';
@@ -65,6 +74,20 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
   const agentBeta = String(agentHeaders?.['anthropic-beta'] || '')
     .split(',').map((s) => s.trim()).filter(Boolean);
   const beta = [...new Set(['claude-code-20250219', 'oauth-2025-04-20', ...agentBeta])].join(',');
+  // Forward the client-fingerprint headers a real Claude Code sends (openclaude
+  // client.ts: x-app, X-Claude-Code-Session-Id, x-stainless-*, x-client-request-id).
+  const fwd: Record<string, string> = {};
+  for (const [k, v] of Object.entries(agentHeaders || {})) {
+    if (typeof v !== 'string') continue;
+    const lk = k.toLowerCase();
+    if (lk === 'x-app' || lk === 'x-claude-code-session-id' || lk === 'x-client-request-id' || lk.startsWith('x-stainless-')) {
+      fwd[lk] = v;
+    }
+  }
+  // The session id in metadata.user_id must match the header the real client sends.
+  const sessionId = fwd['x-claude-code-session-id'] || claudeSessionIdForMessages(body?.messages);
+  fwd['x-claude-code-session-id'] = sessionId;
+  const rewritten = stripClaudeThinkingForForcedTools(withClaudeCodeIdentity(body, cred, sessionId));
   return {
     url,
     headers: {
@@ -73,45 +96,83 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
       'anthropic-version': String(agentHeaders?.['anthropic-version'] || '2023-06-01'),
       'anthropic-beta': beta,
       'anthropic-dangerous-direct-browser-access': 'true',
-      'User-Agent': String(agentHeaders?.['user-agent'] || 'claude-code/2.1.69'),
+      'User-Agent': String(agentHeaders?.['user-agent'] || CLAUDE_CLI_USER_AGENT),
+      ...fwd,
     },
-    body: JSON.stringify({ ...withClaudeCodeIdentity(body), model }),
+    body: JSON.stringify({ ...rewritten, model }),
   };
 }
 
-/** Claude Code OAuth rate-limits / 429s requests that omit the identity system block. */
-function withClaudeCodeIdentity(body: any): any {
-  const block = { type: 'text', text: CLAUDE_CODE_ID };
+/**
+ * Claude Code OAuth rate-limits / 429s requests that omit the identity system block.
+ * The head mirrors the real client (openclaude constants/system.ts): an
+ * x-anthropic-billing-header block first, then the identity text block carrying
+ * cache_control:ephemeral (the prompt-cache breakpoint). metadata.user_id gets a
+ * synthesized {device_id, account_uuid, session_id} JSON string unless the caller
+ * already sent one.
+ */
+function withClaudeCodeIdentity(body: any, cred: string, sessionId: string): any {
   const sys = body?.system;
-  if (typeof sys === 'string') {
-    if (sys.includes('Claude Code')) return body;
-    return { ...body, system: [block, { type: 'text', text: sys }] };
+  const blocks: any[] = typeof sys === 'string'
+    ? (sys ? [{ type: 'text', text: sys }] : [])
+    : Array.isArray(sys) ? [...sys] : [];
+  const texts = blocks.map((b: any) => (typeof b === 'string' ? b : b?.text || ''));
+  const head: any[] = [];
+  if (!texts.some((t: string) => String(t).startsWith('x-anthropic-billing-header'))) {
+    head.push({ type: 'text', text: claudeBillingBlockText(body?.messages) });
   }
-  if (Array.isArray(sys)) {
-    const texts = sys.map((b: any) => (typeof b === 'string' ? b : b?.text || ''));
-    if (texts.some((t: string) => String(t).includes('Claude Code'))) return body;
-    return { ...body, system: [block, ...sys] };
+  if (!texts.some((t: string) => String(t).includes('Claude Code'))) {
+    head.push({ type: 'text', text: CLAUDE_CODE_ID, cache_control: { type: 'ephemeral' } });
   }
-  return { ...body, system: [block] };
+  const next: any = { ...body, system: [...head, ...blocks] };
+  const meta = next.metadata && typeof next.metadata === 'object' ? next.metadata : {};
+  if (!meta.user_id) next.metadata = { ...meta, user_id: claudeMetadataUserId(cred, sessionId) };
+  return next;
 }
 
 // --- ChatGPT Responses --------------------------------------------------------
+// Turn/session continuity headers Codex CLI sends and the upstream honors
+// (mirrors CLIProxyAPI applyCodexHeadersFromSources). Forwarded only when the
+// agent sent a non-empty value.
+const CODEX_FORWARD_HEADERS = [
+  'conversation_id',
+  'x-codex-turn-state',
+  'x-codex-turn-metadata',
+  'x-codex-beta-features',
+  'version',
+  'x-client-request-id',
+  'x-responsesapi-include-timing-metrics',
+] as const;
+
 function rewriteCodex({ body, cred, model, agentHeaders }: RewriteInput): PassthroughRequest | undefined {
   // ChatGPT Codex only streams. Non-stream clients fall back to COMMON (forces
   // stream:true upstream and accumulates a JSON response).
   if (body?.stream === false) return undefined;
   const { token, account } = codexAuthFromCred(cred);
+  const fwd = (name: string): string | undefined => {
+    const v = agentHeaders?.[name];
+    const s = Array.isArray(v) ? v[0] : v;
+    return s ? String(s) : undefined;
+  };
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'OpenAI-Beta': 'responses=experimental',
+    originator: fwd('originator') || 'codex_cli_rs',
+    'content-type': 'application/json',
+    accept: fwd('accept') || 'text/event-stream',
+    session_id: fwd('session_id') || randomUUID(),
+  };
+  // Agent's account header wins, else the credential's account; omitted entirely
+  // when neither exists (an empty '' account id is worse than absent).
+  const accountId = fwd('chatgpt-account-id') || account;
+  if (accountId) headers['chatgpt-account-id'] = accountId;
+  for (const name of CODEX_FORWARD_HEADERS) {
+    const v = fwd(name);
+    if (v) headers[name] = v;
+  }
   return {
     url: CODEX_URL,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'chatgpt-account-id': account,
-      'OpenAI-Beta': 'responses=experimental',
-      originator: String(agentHeaders?.['originator'] || 'codex_cli_rs'),
-      'content-type': 'application/json',
-      accept: String(agentHeaders?.['accept'] || 'text/event-stream'),
-      session_id: String(agentHeaders?.['session_id'] || randomUUID()),
-    },
+    headers,
     // Subscription endpoint requires store:false + stream:true.
     body: JSON.stringify({ ...body, model, store: false, stream: true }),
   };

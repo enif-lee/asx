@@ -26,19 +26,21 @@ function codexWindowElapsed(w: any, nowMs: number): number | null {
 }
 
 // Structured quotas for the dashboard: primary then secondary (mirrors text
-// order), with real windowStart derived from limit_window_seconds.
+// order), with real windowStart derived from limit_window_seconds. Also maps
+// per-feature buckets (additional_rate_limits — code-review, spark, ...) and the
+// extra-usage credits balance.
 export function mapCodexQuotas(payload: any): Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> {
   const rl = payload?.rate_limit || payload?.rate_limits || {};
   const primary = rl.primary_window || rl.primary;
   const secondary = rl.secondary_window || rl.secondary;
   const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
-  const push = (w: any, fallback: string) => {
+  const push = (w: any, fallback: string, namePrefix?: string) => {
     if (!w || typeof w.used_percent !== 'number') return;
     const nowMs = Date.now();
     const endMs = codexWindowEndMs(w, nowMs);
     const secs = typeof w.limit_window_seconds === 'number' ? w.limit_window_seconds : null;
     out.push({
-      label: codexWindowLabel(w, fallback),
+      label: [namePrefix, codexWindowLabel(w, fallback)].filter(Boolean).join(' '),
       used: w.used_percent,
       limit: 100,
       resetsAt: endMs ? new Date(endMs).toISOString() : undefined,
@@ -47,6 +49,40 @@ export function mapCodexQuotas(payload: any): Array<{ label?: string; used: numb
   };
   push(primary, '5h');
   push(secondary, '7d');
+
+  // Per-feature rate buckets: /wham/usage returns an array of
+  // {limit_name, metered_feature, rate_limit:{primary_window, secondary_window}};
+  // the websocket quota event uses the equivalent object keyed by name.
+  const additional = payload?.additional_rate_limits;
+  const buckets: Array<{ name: string; rl: any }> = [];
+  if (Array.isArray(additional)) {
+    for (const a of additional) {
+      const aRl = a?.rate_limit || a?.rateLimit;
+      const name = a?.limit_name || a?.limitName || a?.metered_feature || a?.meteredFeature;
+      if (aRl && name) buckets.push({ name: String(name), rl: aRl });
+    }
+  } else if (additional && typeof additional === 'object') {
+    for (const [name, v] of Object.entries<any>(additional)) {
+      const aRl = v?.rate_limit || v?.rateLimit || v;
+      if (aRl && typeof aRl === 'object') buckets.push({ name, rl: aRl });
+    }
+  }
+  for (const { name, rl: aRl } of buckets) {
+    push(aRl.primary_window || aRl.primary, name, name);
+    push(aRl.secondary_window || aRl.secondary, name, name);
+  }
+
+  // Extra-usage credits: balance is remaining dollars, not a depleting window —
+  // carried on the label with a 0% bar so the amount is visible but never
+  // reads as an exhausted quota.
+  const credits = payload?.credits;
+  const balance = typeof credits?.balance === 'number' ? credits.balance
+    : typeof credits?.balance === 'string' && credits.balance !== '' ? Number(credits.balance)
+    : credits?.has_credits === false ? 0
+    : null;
+  if (balance != null && Number.isFinite(balance)) {
+    out.push({ label: `credits $${balance.toFixed(2)}`, used: 0, limit: 100 });
+  }
   return out;
 }
 

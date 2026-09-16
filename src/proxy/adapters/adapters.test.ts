@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { grokAgent, grokBackend } from './grok.js';
-import { codexAgent, codexBackend } from './codex.js';
+import { codexAgent, codexBackend, codexModelInfo } from './codex.js';
 import { claudeAgent, claudeBackend, claudeRequestEffort } from './claude.js';
 import { zaiBackend, isZaiOverload } from './zai.js';
 import { clearRemoteModelCache, refreshBackendChoices } from '../models.js';
@@ -154,6 +154,126 @@ describe('codex backend (Responses wire)', () => {
     const { headers } = codexBackend.buildRequest({ model: 'x', messages: [], stream: true } as any, 'bare-token');
     expect(headers.Authorization).toBe('Bearer bare-token');
   });
+
+  it('requests encrypted reasoning content and omits the account header when none exists', () => {
+    const { body, headers } = codexBackend.buildRequest(
+      { model: 'gpt-5.5', messages: [], stream: true } as any,
+      JSON.stringify({ tokens: { access_token: 't' } }),
+    );
+    expect(JSON.parse(body).include).toEqual(['reasoning.encrypted_content']);
+    expect('chatgpt-account-id' in headers).toBe(false);
+    const withAccount = codexBackend.buildRequest(
+      { model: 'gpt-5.5', messages: [], stream: true } as any,
+      JSON.stringify({ tokens: { access_token: 't', account_id: 'a-1' } }),
+    );
+    expect(withAccount.headers['chatgpt-account-id']).toBe('a-1');
+  });
+
+  it('falls back to the id_token chatgpt_account_id claim when no account_id is stored', () => {
+    const idToken = `x.${Buffer.from(JSON.stringify({
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-jwt' },
+    })).toString('base64url')}.y`;
+    const { headers } = codexBackend.buildRequest(
+      { model: 'gpt-5.5', messages: [], stream: true } as any,
+      JSON.stringify({ tokens: { access_token: 't', id_token: idToken } }),
+    );
+    expect(headers['chatgpt-account-id']).toBe('acct-jwt');
+    // A stored account_id still wins over the JWT claim.
+    const stored = codexBackend.buildRequest(
+      { model: 'gpt-5.5', messages: [], stream: true } as any,
+      JSON.stringify({ tokens: { access_token: 't', id_token: idToken, account_id: 'acct-stored' } }),
+    );
+    expect(stored.headers['chatgpt-account-id']).toBe('acct-stored');
+  });
+
+  it('round-trips reasoning items with encrypted_content on same-family rebuilds', () => {
+    const parsed = codexAgent.parseRequest('/v1/responses', {
+      model: 'gpt-5.5',
+      stream: true,
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] },
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thinking' }], encrypted_content: 'ENC_BLOB' },
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] },
+      ],
+    });
+    // The reasoning item becomes a thinking part carrying the encrypted blob.
+    expect(parsed.messages[1]).toMatchObject({
+      role: 'assistant',
+      parts: [{ type: 'thinking', text: 'thinking', signature: 'ENC_BLOB' }],
+    });
+    const { body } = codexBackend.buildRequest(
+      { ...parsed, sourceFamily: 'responses' } as any,
+      JSON.stringify({ tokens: { access_token: 't' } }),
+    );
+    const input = JSON.parse(body).input;
+    expect(input.map((i: any) => i.type)).toEqual(['message', 'reasoning', 'message', 'message']);
+    const reasoning = input[1];
+    expect(reasoning.encrypted_content).toBe('ENC_BLOB');
+    expect(reasoning.summary).toEqual([{ type: 'summary_text', text: 'thinking' }]);
+    expect(reasoning.id).toMatch(/^rs_/);
+    // The thinking-only turn produced no empty assistant message.
+    expect(input.some((i: any) => i.type === 'message' && JSON.stringify(i.content).includes('thinking'))).toBe(false);
+  });
+
+  it('never replays reasoning blobs for cross-family sources', () => {
+    const msgs = [{
+      role: 'assistant' as const, content: '',
+      parts: [{ type: 'thinking' as const, text: 't', signature: 'FOREIGN_SIG' }],
+    }];
+    const b = JSON.parse(codexBackend.buildRequest(
+      { model: 'gpt-5.5', messages: msgs, stream: true, sourceFamily: 'messages' } as any, '{}',
+    ).body);
+    expect(JSON.stringify(b.input)).not.toContain('FOREIGN_SIG');
+    expect(b.input.every((i: any) => i.type !== 'reasoning')).toBe(true);
+    expect(b.input).toHaveLength(0); // thinking-only turn collapses to nothing
+  });
+
+  it('treats response.incomplete as done and surfaces completed reasoning items as thinking', () => {
+    const evs = codexBackend.parseStreamChunk([
+      'data: {"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"thought"}],"encrypted_content":"ENC"}}',
+      'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}',
+    ].join('\n'));
+    expect(evs).toEqual([
+      { type: 'thinking_delta', text: 'thought' },
+      { type: 'done', finishReason: 'stop' },
+    ]);
+    // Non-reasoning non-function items are ignored without breaking the stream.
+    const others = codexBackend.parseStreamChunk(
+      'data: {"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1"}}\ndata: {"type":"response.completed"}',
+    );
+    expect(others).toEqual([{ type: 'done', finishReason: 'stop' }]);
+  });
+
+  it('prefixes generated input item ids by type and hash-shortens them to 64 chars', () => {
+    const longCall = 'call-' + 'x'.repeat(80);
+    const { body } = codexBackend.buildRequest({
+      model: 'gpt-5.5', stream: true,
+      messages: [
+        { role: 'assistant', content: '', toolCalls: [{ id: longCall, name: 't', arguments: '{}' }] },
+        { role: 'tool', content: 'ok', toolCallId: longCall },
+        { role: 'user', content: 'go' },
+      ],
+    } as any, '{}');
+    const input = JSON.parse(body).input;
+    const fc = input.find((i: any) => i.type === 'function_call');
+    expect(fc.id).toMatch(/^fc_/);
+    expect([...fc.id].length).toBeLessThanOrEqual(64);
+    expect(fc.call_id).toBe(longCall); // call_id correlation is never shortened
+    const fco = input.find((i: any) => i.type === 'function_call_output');
+    expect([...fco.id].length).toBeLessThanOrEqual(64);
+    expect(fco.call_id).toBe(longCall);
+    const msg = input.find((i: any) => i.type === 'message');
+    expect(msg.id).toMatch(/^msg_/);
+    const short = codexBackend.buildRequest({
+      model: 'gpt-5.5', stream: true,
+      messages: [
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call_1', name: 't', arguments: '{}' }] },
+      ],
+    } as any, '{}');
+    expect(JSON.parse(short.body).input[0].id).toBe('fc_call_1');
+  });
+
   it('parseStreamChunk pulls text delta and done', () => {
     const evs = codexBackend.parseStreamChunk('data: {"type":"response.output_text.delta","delta":"hi"}\ndata: {"type":"response.completed"}');
     expect(evs).toEqual([{ type: 'text', text: 'hi' }, { type: 'done', finishReason: 'stop' }]);
@@ -167,6 +287,17 @@ describe('codex agent (Responses wire out)', () => {
     expect(out).toContain('response.output_item.added');
     expect(out).toContain('response.completed');
   });
+
+  it('codexModelInfo uses catalog-known windows, an explicit option, or the 200k default', () => {
+    expect(codexModelInfo('gpt-5.6-sol').context_window).toBe(272000);
+    expect(codexModelInfo('gpt-5.6-sol').max_context_window).toBe(272000);
+    expect(codexModelInfo('unlisted-model').context_window).toBe(200000);
+    const custom = codexModelInfo('unlisted-model', 0, { contextWindow: 131072 });
+    expect(custom.context_window).toBe(131072);
+    // formatModels passes a catalog-provided window through.
+    const listed = codexAgent.formatModels([{ id: 'x', model: 'x', contextWindow: 50000 }]);
+    expect(listed.models[0].context_window).toBe(50000);
+  });
 });
 
 describe('claude backend (Messages wire)', () => {
@@ -176,7 +307,9 @@ describe('claude backend (Messages wire)', () => {
       JSON.stringify({ claudeAiOauth: { accessToken: 'tok' } }),
     );
     const b = JSON.parse(body);
-    expect(b.system[0].text).toContain('Claude Code');
+    expect(b.system[0].text).toContain('x-anthropic-billing-header');
+    expect(b.system[1].text).toContain('Claude Code');
+    expect(b.system[1].cache_control).toEqual({ type: 'ephemeral' });
     expect(headers.authorization).toBe('Bearer tok');
     expect(url).toContain('beta=true');
   });

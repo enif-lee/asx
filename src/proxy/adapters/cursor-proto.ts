@@ -963,6 +963,80 @@ export function stripConversationStateForSend(state: Uint8Array): Uint8Array {
   return concat(...out);
 }
 
+// --- bounded KV blob store ----------------------------------------------------
+// The server's kv_server_message exchange lets it push blobs (set_blob) it
+// fetches back later (get_blob) — turn history lives there. An unbounded Map
+// would grow for the life of a conversation; this caps total bytes and entry
+// count, evicting least-recently-used entries (Map order = insertion order;
+// a get re-inserts the key to mark it hot). Evicted blobs simply answer a
+// miss — the same as a blob the server never set.
+
+export const CURSOR_BLOB_MAX_BYTES = 8 * 1024 * 1024;
+export const CURSOR_BLOB_MAX_COUNT = 256;
+
+/**
+ * Drop-in Map replacement for a conversation's KV blob store. `set` enforces
+ * the caps (oldest-first eviction; a single oversized blob is not stored) and
+ * `get` refreshes recency. Safe anywhere a `Map<string, Uint8Array>` is used.
+ */
+export class CursorBlobStore extends Map<string, Uint8Array> {
+  private bytes = 0;
+
+  constructor(
+    private readonly maxBytes: number = CURSOR_BLOB_MAX_BYTES,
+    private readonly maxCount: number = CURSOR_BLOB_MAX_COUNT,
+  ) {
+    super();
+  }
+
+  /** Total payload bytes currently held. */
+  get totalBytes(): number {
+    return this.bytes;
+  }
+
+  override get(key: string): Uint8Array | undefined {
+    const v = super.get(key);
+    if (v !== undefined) {
+      // LRU touch: move to the newest end of the iteration order.
+      super.delete(key);
+      super.set(key, v);
+    }
+    return v;
+  }
+
+  override set(key: string, value: Uint8Array): this {
+    const old = super.get(key);
+    if (old !== undefined) this.bytes -= old.length;
+    super.delete(key);
+    // A blob that alone exceeds the byte cap is never stored — a later get
+    // answers a miss, same as a blob the server never set. Checking first
+    // avoids evicting healthy entries for a blob that cannot fit anyway.
+    if (value.length > this.maxBytes) return this;
+    super.set(key, value);
+    this.bytes += value.length;
+    while (this.size > this.maxCount || this.bytes > this.maxBytes) {
+      const oldest = super.keys().next().value;
+      if (oldest === undefined) break;
+      const evicted = super.get(oldest);
+      super.delete(oldest);
+      this.bytes -= evicted?.length ?? 0;
+    }
+    return this;
+  }
+
+  override delete(key: string): boolean {
+    const v = super.get(key);
+    const ok = super.delete(key);
+    if (ok) this.bytes -= v?.length ?? 0;
+    return ok;
+  }
+
+  override clear(): void {
+    super.clear();
+    this.bytes = 0;
+  }
+}
+
 /** Build KV replies for one kv_server_message. Stateless per turn: an in-memory
  * blob map answers gets; sets are acked (and cached for later gets in the turn). */
 export function buildKvReplies(
