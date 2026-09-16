@@ -458,3 +458,66 @@ describe('grok/zai backend tools (chat completions)', () => {
     expect(evs).toContainEqual({ type: 'tool_call_delta', index: 0, id: 'call_1', name: 'get_weather', argsDelta: '{}' });
   });
 });
+
+describe('codex custom (freeform) tools', () => {
+  const CUSTOM_TOOL = { type: 'custom', name: 'apply_patch', description: 'Apply a patch' };
+
+  it('parses custom tools into an {input: string} schema flagged codex_custom', () => {
+    const r = codexAgent.parseRequest('/responses', {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+      tools: [CUSTOM_TOOL],
+    });
+    expect(r.tools).toHaveLength(1);
+    expect(r.tools![0]).toMatchObject({
+      name: 'apply_patch',
+      native: { kind: 'codex_custom', raw: CUSTOM_TOOL },
+    });
+    expect(r.tools![0].parameters).toEqual({
+      type: 'object',
+      properties: { input: { type: 'string' } },
+      required: ['input'],
+      additionalProperties: false,
+    });
+  });
+
+  it('emits custom_tool_call stream items when ctx.customTools matches', () => {
+    const c = ctx();
+    c.customTools = new Set(['apply_patch']);
+    const call: CommonEvent = { type: 'tool_call', id: 'call_9', name: 'apply_patch', arguments: '{"input":"*** Begin Patch\\n*** End Patch"}' };
+    const out = [call, { type: 'done' } as CommonEvent].map((e) => codexAgent.formatStreamChunk(e, c)).join('');
+    const evs = sseObjects(out);
+    const done = evs.find((o) => o.type === 'response.output_item.done' && o.item?.type === 'custom_tool_call');
+    expect(done.item).toMatchObject({ call_id: 'call_9', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' });
+    expect(evs.some((o) => o.type === 'response.custom_tool_call_input.delta')).toBe(true);
+    expect(evs.some((o) => o.type === 'response.function_call_arguments.delta')).toBe(false);
+  });
+
+  it('replays custom_tool_call/custom_tool_call_output history as {input} JSON', () => {
+    const r = codexAgent.parseRequest('/responses', {
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'patch it' }] },
+        { type: 'custom_tool_call', call_id: 'call_9', name: 'apply_patch', input: '*** Begin Patch' },
+        { type: 'custom_tool_call_output', call_id: 'call_9', output: 'patched' },
+      ],
+    });
+    expect(r.messages).toEqual([
+      { role: 'user', content: 'patch it' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'call_9', name: 'apply_patch', arguments: '{"input":"*** Begin Patch"}' }] },
+      { role: 'tool', content: 'patched', toolCallId: 'call_9' },
+    ]);
+  });
+
+  it('emits custom_tool_call items in non-stream formatResponse', () => {
+    const r = codexAgent.parseRequest('/responses', {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
+      tools: [CUSTOM_TOOL],
+    });
+    const resp = codexAgent.formatResponse(
+      { text: '', toolCalls: [{ id: 'call_9', name: 'apply_patch', arguments: '{"input":"raw patch text"}' }] },
+      r as any,
+    );
+    expect(resp.output).toContainEqual({
+      id: 'ctc_call_9', type: 'custom_tool_call', call_id: 'call_9', name: 'apply_patch', input: 'raw patch text',
+    });
+  });
+});

@@ -177,6 +177,7 @@ export interface StreamCtx {
   thinkingIndex?: number;    // output index reserved for the open thinking block
   thinkingAcc?: string;      // accumulated thinking text (for final framing)
   toolNamespaces?: string[]; // from CommonRequest — split `${ns}__${name}` back into namespaced calls
+  customTools?: Set<string>; // tool names declared as codex custom/freeform — emit custom_tool_call
 }
 
 export interface ProxyStartOptions {

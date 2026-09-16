@@ -916,6 +916,90 @@ export function buildSubagentErrorFrame(execMsg: Uint8Array, message: string): U
   return frameMessage(encMsg(2, execReply), false);
 }
 
+/**
+ * exec_server_message op field -> human-readable name (agent.v1.ExecServerMessage
+ * oneof, extracted from the 2026.09.10 cursor-agent bundle). Fields 1/15/19/39/
+ * 55/57 are envelope metadata, not ops.
+ */
+const EXEC_OP_NAME: Record<number, string> = {
+  2: 'shell', 3: 'write_file', 4: 'delete_file', 5: 'grep', 7: 'read_file', 8: 'ls',
+  9: 'diagnostics', 14: 'shell_stream', 16: 'background_shell', 17: 'list_mcp_resources',
+  18: 'read_mcp_resource', 20: 'fetch', 21: 'record_screen', 22: 'computer_use',
+  23: 'write_shell_stdin', 27: 'execute_hook', 28: 'subagent', 29: 'redacted_read',
+  30: 'force_background_shell', 31: 'force_background_subagent', 36: 'mcp_state',
+  37: 'subagent_await', 38: 'smart_mode_classifier', 40: 'canvas_diagnostics',
+  41: 'shell_allowlist_precheck', 42: 'mcp_allowlist_precheck', 43: 'web_fetch_allowlist_precheck',
+  44: 'git_diff', 45: 'pi_read', 46: 'pi_bash', 47: 'pi_edit', 48: 'pi_write',
+  49: 'pi_grep', 50: 'pi_find', 51: 'pi_ls', 52: 'mini_swe_bash', 53: 'conversation_search',
+  54: 'agent_store_conflict', 56: 'adopt',
+};
+
+/** exec envelope fields that are not tool ops (id/exec_id/span_context/etc.). */
+const EXEC_META_FIELDS = new Set([1, 15, 19, 39, 55, 57]);
+
+/**
+ * op field -> [resultField, variantField, reasonFields].
+ * Each exec result is a oneof {success, error|failure, rejected, ...}; we reply
+ * `rejected` where the schema has it (the CLI's own "client refused to run"
+ * signal) and `error` otherwise. reasonFields lists where the message string
+ * lands inside the variant message.
+ */
+const EXEC_OP_DECLINE: Record<number, [number, number, number[]]> = {
+  2: [2, 4, [3]],        // shell_result -> rejected{3: reason}
+  3: [3, 6, [2]],        // write_result -> rejected{2: reason}
+  4: [4, 6, [2]],        // delete_result -> rejected{2: reason}
+  5: [5, 2, [1]],        // grep_result -> error{1: error}
+  7: [7, 3, [2]],        // read_result -> rejected{2: reason}
+  8: [8, 3, [2]],        // ls_result -> rejected{2: reason}
+  9: [9, 3, [2]],        // diagnostics_result -> rejected{2: reason}
+  17: [17, 3, [1]],      // list_mcp_resources -> rejected{1: reason}
+  18: [18, 3, [1]],      // read_mcp_resource -> rejected{1: reason}
+  20: [20, 2, [2]],      // fetch_result -> error{2: error}
+  22: [22, 2, [1]],      // computer_use_result -> error{1: error}
+  23: [23, 2, [1]],      // write_shell_stdin_result -> error{1: error}
+  29: [29, 3, [2]],      // redacted_read_result -> rejected{2: reason}
+  36: [36, 3, [1]],      // mcp_state -> rejected{1: reason}
+  37: [37, 4, [1]],      // subagent_await -> error{1: error}
+  53: [53, 2, [1]],      // conversation_search -> error{1: error}
+  56: [56, 5, [1]],      // adopt -> error{1: error}
+  // pi_* ops: server fields 45-51 -> client results 46-52 (offset by one).
+  45: [46, 2, [1, 2]], 46: [47, 2, [1, 2]], 47: [48, 2, [1, 2]], 48: [49, 2, [1, 2]],
+  49: [50, 2, [1, 2]], 50: [51, 2, [1, 2]], 51: [52, 2, [1, 2]],
+  52: [55, 2, [1, 2]],   // mini_swe bash -> field 55
+};
+
+/** First tool-op field of an exec message (envelope fields excluded). */
+export function execOpField(execMsg: Uint8Array): number | null {
+  try {
+    for (const f of decodeFields(execMsg)) {
+      if (!EXEC_META_FIELDS.has(f.field) && f.wire === 2) return f.field;
+    }
+  } catch { /* noop */ }
+  return null;
+}
+
+/**
+ * Decline a native exec op the proxy cannot execute: answer with the op's typed
+ * rejected/error result on the same stream so the run continues (the model
+ * falls back to a declared MCP tool or a text answer) instead of ending the
+ * turn. Ops not in the table get a generic result{2: error{1,2: msg}} — nearly
+ * every Result oneof keeps `error` at field 2.
+ */
+export function buildExecDeclineFrame(execMsg: Uint8Array, message: string): Uint8Array | null {
+  const opField = execOpField(execMsg);
+  if (opField === null) return null;
+  const [resultField, variantField, reasonFields] = EXEC_OP_DECLINE[opField] || [opField, 2, [1, 2]];
+  const inner = concat(...reasonFields.map((n) => encStr(n, message)));
+  const msgId = fieldVarint(execMsg, 1);
+  const execId = fieldString(execMsg, 15);
+  const execReply = concat(
+    ...(msgId !== undefined ? [encVar(1, msgId)] : []),
+    ...(execId ? [encStr(15, execId)] : []),
+    encMsg(resultField, encMsg(variantField, inner)),
+  );
+  return frameMessage(encMsg(2, execReply), false); // AgentClientMessage{2: exec_client_message}
+}
+
 /** AgentClientMessage{4: conversation_action{1: user_message_action{1: user_message}}} — the CLI's mid-run user-message channel. */
 export function buildConversationActionFrame(text: string, hasTools: boolean): Uint8Array {
   const action = encMsg(1, encMsg(1, encodeUserMessage(text, hasTools))); // ConversationAction{1: user_message_action{1: user_message}}
@@ -1114,6 +1198,8 @@ export class CursorRun {
   private queuedBytes = 0;
   /** MCP calls emitted downstream and still awaiting their result. */
   readonly pendingCalls = new Map<string, CapturedMcpCall>();
+  /** Native exec ops declined so far this run — caps the retry loop. */
+  private declinedOps = 0;
   /** Every call id already shown downstream — filters transcript echoes. */
   private emittedCalls = new Set<string>();
   /** True once the h2 stream has ended (turn_ended / error / abort). */
@@ -1388,16 +1474,24 @@ export class CursorRun {
         this.emit(synthTextFrame('\n[cursor] subagent execution is not available through the proxy; continuing inline.\n'));
         continue;
       }
-      // 4. Anything else the proxy cannot execute: end the turn with a note
-      // instead of stalling (the server would wait for a reply forever).
-      const kinds: string[] = [];
-      try {
-        for (const f of decodeFields(exec)) {
-          if (f.field !== 1 && f.field !== 15 && f.field !== 39) kinds.push(String(f.field));
-        }
-      } catch { /* noop */ }
-      this.log(`[cursor-bidi] unhandled exec message (fields ${kinds.join(',') || '?'}), ending turn`);
-      this.emit(synthTextFrame(`\n[cursor] model requested an exec operation (${kinds.join(',') || 'unknown'}) the proxy cannot run; ending turn.\n`));
+      // 4. Native exec op the proxy cannot run (read_file, shell, ...): decline
+      // it with the op's typed rejected/error result on the same stream — the
+      // CLI's own "client refused" signal — so the run continues and the model
+      // falls back to a declared MCP tool or a text answer.
+      const opField = execOpField(exec);
+      const opName = opField !== null ? (EXEC_OP_NAME[opField] || `field ${opField}`) : 'unknown';
+      this.declinedOps++;
+      this.log(`[cursor-bidi] declining native exec op ${opName} (field ${opField ?? '?'})`);
+      const decline = opField !== null ? buildExecDeclineFrame(exec, `tool '${opName}' is not available through this proxy`) : null;
+      if (decline) {
+        try { this.stream.write(decline); } catch { /* stream gone */ }
+        this.emit(synthTextFrame(`\n[cursor] native tool '${opName}' is not available through the proxy; declined.\n`));
+        // A model that keeps calling unavailable native tools would loop
+        // forever — after a few declines, end the turn instead.
+        if (this.declinedOps < 6) continue;
+      }
+      this.log(`[cursor-bidi] unhandled exec message (${opName}), ending turn`);
+      this.emit(synthTextFrame(`\n[cursor] model requested an exec operation (${opName}) the proxy cannot run; ending turn.\n`));
       this.emit(synthTurnEnded());
       this.close();
       return true;

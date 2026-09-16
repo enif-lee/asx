@@ -648,6 +648,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         model: common.model,
         first: true,
         toolNamespaces: common.toolNamespaces,
+        customTools: new Set((common.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name)),
       };
 
       if (!upstreamRes.ok || errText != null) {

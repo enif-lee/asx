@@ -3,6 +3,7 @@ import {
   buildAgentRunFrame,
   buildAvailableModelsRequest,
   buildConversationActionFrame,
+  buildExecDeclineFrame,
   buildHeartbeatFrame,
   buildKvReplies,
   buildMcpResultFrame,
@@ -20,6 +21,7 @@ import {
   decodeValueMap,
   encodeField,
   encodeVarint,
+  execOpField,
   fieldBytes,
   fieldString,
   fieldVarint,
@@ -670,5 +672,46 @@ describe('cursorBackend adapter', () => {
   it('exposes the h2 bidi transport hook', () => {
     expect(typeof cursorBackend.executeRequest).toBe('function');
     expect(typeof cursorBackend.createBinaryParser).toBe('function');
+  });
+});
+
+describe('exec op decline', () => {
+  // A native read_file op with the usual envelope metadata (id 42, exec id,
+  // span_context 19, hook contexts 55) the real cursor service sends.
+  const execMsg = concat(
+    encodeField(1, 0, 42),
+    encodeField(15, 2, 'exec-1'),
+    encodeField(19, 2, encodeField(1, 2, 'span')),
+    encodeField(7, 2, encodeField(1, 2, '/tmp/f')),
+    encodeField(55, 2, encodeField(1, 2, 'ctx')),
+  );
+
+  it('finds the op field past envelope/meta fields', () => {
+    expect(execOpField(execMsg)).toBe(7);
+    expect(execOpField(encodeField(1, 0, 1))).toBeNull();
+  });
+
+  it('answers read_args with a typed read_result rejection echoing ids', () => {
+    const frame = buildExecDeclineFrame(execMsg, 'tool read_file unavailable')!;
+    const payload = splitFrames(frame).frames[0].payload;
+    const reply = fieldBytes(payload, 2)[0]; // AgentClientMessage{2: exec_client_message}
+    expect(fieldVarint(reply, 1)).toBe(42); // msg id echoed
+    expect(fieldString(reply, 15)).toBe('exec-1');
+    const readResult = fieldBytes(reply, 7)[0]; // read_result
+    const rejected = fieldBytes(readResult, 3)[0]; // rejected variant
+    expect(fieldString(rejected, 2)).toContain('read_file');
+  });
+
+  it('falls back to a generic error oneof for ops without a table entry', () => {
+    const weird = concat(encodeField(1, 0, 7), encodeField(40, 2, encodeField(1, 2, 'x')));
+    const frame = buildExecDeclineFrame(weird, 'nope')!;
+    const reply = fieldBytes(splitFrames(frame).frames[0].payload, 2)[0];
+    const result = fieldBytes(reply, 40)[0];
+    const error = fieldBytes(result, 2)[0]; // generic error variant
+    expect(fieldString(error, 1)).toBe('nope');
+  });
+
+  it('returns null when the message carries no op field', () => {
+    expect(buildExecDeclineFrame(encodeField(19, 2, 'x'), 'm')).toBeNull();
   });
 });

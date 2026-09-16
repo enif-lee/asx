@@ -41,7 +41,7 @@ function toResponsesTools(tools?: CommonToolDef[]): any[] {
     .map((t) => {
       if (t.native) {
         if (t.native.kind === 'web_search') return { type: 'web_search' };
-        if (t.native.kind === 'codex_builtin') return t.native.raw as any;
+        if (t.native.kind === 'codex_builtin' || t.native.kind === 'codex_custom') return t.native.raw as any;
         return null;
       }
       return {
@@ -292,6 +292,28 @@ function responsesInputToMessages(input: any): CommonMessage[] {
       });
       continue;
     }
+    // Freeform tool calls replay as {input} — re-wrap to the {input: string}
+    // JSON shape the function-wire backend saw, so history stays consistent.
+    if (it.type === 'custom_tool_call') {
+      out.push({
+        role: 'assistant',
+        content: '',
+        toolCalls: [{
+          id: it.call_id || it.id || '',
+          name: it.name || '',
+          arguments: JSON.stringify({ input: typeof it.input === 'string' ? it.input : (it.input ?? '') }),
+        }],
+      });
+      continue;
+    }
+    if (it.type === 'custom_tool_call_output') {
+      out.push({
+        role: 'tool',
+        content: typeof it.output === 'string' ? it.output : JSON.stringify(it.output ?? ''),
+        toolCallId: it.call_id || it.id || '',
+      });
+      continue;
+    }
     if (it.type === 'reasoning') {
       // Reasoning items replayed by the agent (the proxy asked for
       // reasoning.encrypted_content). The blob rides CommonPart.thinking.signature
@@ -336,6 +358,18 @@ function parseTools(tools: any): { defs?: CommonToolDef[]; namespaces?: string[]
       }
       continue;
     }
+    if (t.type === 'custom' && t.name) {
+      // Freeform tools (apply_patch) take a raw text input, not JSON args.
+      // Function-wire backends need a schema — give them {input: string} so the
+      // model fills it, then unwrap it back to custom_tool_call.input below.
+      defs.push({
+        name: t.name,
+        description: t.description,
+        parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false },
+        native: { kind: 'codex_custom', raw: t },
+      });
+      continue;
+    }
     const fn = t.function || t;
     if (!fn.name) {
       // Built-in tools (web_search, image_generation, ...) have no function shape — keep
@@ -352,6 +386,21 @@ function parseTools(tools: any): { defs?: CommonToolDef[]; namespaces?: string[]
     defs.push({ name: fn.name, description: fn.description, parameters: fn.parameters, strict: t.strict ?? fn.strict });
   }
   return { defs: defs.length ? defs : undefined, namespaces: namespaces.length ? namespaces : undefined };
+}
+
+/** JSON args of a custom-declared tool -> the raw freeform input string. */
+function customCallInput(args: string): string {
+  try {
+    const p = JSON.parse(args);
+    if (typeof p?.input === 'string') return p.input;
+    if (typeof p?.patch === 'string') return p.patch;
+  } catch { /* not JSON — treat the raw string as the input */ }
+  return args;
+}
+
+/** Names of tools the request declared as codex custom/freeform. */
+function customToolNames(tools?: CommonToolDef[]): Set<string> {
+  return new Set((tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name));
 }
 
 // Reverse of the parseTools flattening: `multi_agent_v1__spawn_agent` -> {namespace, name}.
@@ -426,6 +475,20 @@ export const codexAgent: AgentAdapter = {
     if (ev.type === 'tool_call') {
       out += closeText(); // finish any open text item before starting a function call
       const idx = ctx.nextIndex!++;
+      // Custom/freeform tools (apply_patch) went upstream as {input: string}
+      // function defs — unwrap back to a custom_tool_call with raw text input.
+      if (ctx.customTools?.has(ev.name)) {
+        const itemId = 'ctc_' + (ev.id || idx);
+        const callId = ev.id || itemId;
+        const input = customCallInput(ev.arguments || '');
+        const citem = { id: itemId, type: 'custom_tool_call', call_id: callId, name: ev.name, input };
+        ctx.items!.push(citem);
+        return out
+          + resp('response.output_item.added', { type: 'response.output_item.added', output_index: idx, item: { id: itemId, type: 'custom_tool_call', call_id: callId, name: ev.name, input: '' } })
+          + resp('response.custom_tool_call_input.delta', { type: 'response.custom_tool_call_input.delta', item_id: itemId, output_index: idx, delta: input })
+          + resp('response.custom_tool_call_input.done', { type: 'response.custom_tool_call_input.done', item_id: itemId, output_index: idx, input })
+          + resp('response.output_item.done', { type: 'response.output_item.done', output_index: idx, item: citem });
+      }
       const itemId = 'fc_' + (ev.id || idx);
       const callId = ev.id || itemId;
       const args = ev.arguments || '{}';
@@ -455,7 +518,12 @@ export const codexAgent: AgentAdapter = {
   formatResponse(resp: CommonResponse, req: CommonRequest) {
     const output: any[] = [];
     if (resp.text) output.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: resp.text }] });
+    const custom = customToolNames(req.tools);
     for (const tc of resp.toolCalls || []) {
+      if (custom.has(tc.name)) {
+        output.push({ id: 'ctc_' + tc.id, type: 'custom_tool_call', call_id: tc.id, name: tc.name, input: customCallInput(tc.arguments || '') });
+        continue;
+      }
       const { name, namespace } = splitNamespaced(tc.name, req.toolNamespaces);
       output.push({ id: 'fc_' + tc.id, type: 'function_call', call_id: tc.id, name, ...(namespace ? { namespace } : {}), arguments: tc.arguments || '{}' });
     }
