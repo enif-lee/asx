@@ -19,7 +19,7 @@ const ROOT = '/Users/ed/personal/asx';
 const { planHostAgentLaunch } = await import(path.join(ROOT, 'src/gateway/launch.ts'));
 const GATEWAY = 'http://127.0.0.1:8080';
 const CURSOR_AGENT = '/Users/ed/.local/bin/cursor-agent';
-const ZAI_KEY = process.env.ZAI_API_KEY || '9d2343439a8f4a93b88c92b34ab7c852.3u9DrVzZwDLNPHBm';
+const ZAI_KEY = process.env.ZAI_API_KEY || '';
 const TIMEOUT_MS = 540_000;
 
 // Task requires file read + write + shell exec + web fetch (graceful fallback).
@@ -36,7 +36,9 @@ const CSV = ['name,value', ...Array.from({ length: 24 }, (_, i) => `item${i + 1}
 const EXPECTED_SUM = Array.from({ length: 24 }, (_, i) => (i * 37) % 100).reduce((a, b) => a + b, 0);
 
 // Native codex->zai: z.ai's dedicated OpenAI-Responses endpoint (docs.z.ai/devpack/tool/codex).
+// Requires ZAI_API_KEY in the environment.
 function makeCodexZaiHome() {
+  if (!ZAI_KEY) throw new Error('S3 native run needs ZAI_API_KEY env');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-zai-'));
   fs.writeFileSync(path.join(home, 'models.json'), JSON.stringify({
     models: [{
