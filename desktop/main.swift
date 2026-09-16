@@ -79,7 +79,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 540))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: 810))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor(white: 0.067, alpha: 1).cgColor
 
@@ -97,7 +97,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let viewController = NSViewController()
         viewController.view = container
-        popover.contentSize = NSSize(width: 440, height: 540)
+        popover.contentSize = NSSize(width: 308, height: 810)
         popover.contentViewController = viewController
         popover.behavior = .transient
         popover.appearance = NSAppearance(named: .darkAqua)

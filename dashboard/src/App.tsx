@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { RefreshCwIcon, SearchIcon } from 'lucide-react';
-import { Badge } from '@/components/ui/badge';
+import { SearchIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { Switch } from '@/components/ui/switch';
@@ -8,14 +7,17 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AccountCard } from '@/components/AccountCard';
 import { FamiliesPanel } from '@/components/FamiliesPanel';
 import { ModelCard } from '@/components/ModelCard';
+import { Sparkline } from '@/components/Sparkline';
 import {
   fetchHealth,
   fetchModelGroups,
+  fetchStatsSummary,
   fetchUsage,
   preferBackend,
   saveRoutePriority,
   type DashboardModelGroup,
   type RoutePriorityPolicy,
+  type StatsSummary,
   type UsageRow,
 } from '@/lib/api';
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
@@ -29,6 +31,7 @@ export function App() {
   const [cached] = useState(loadSnapshot);
   const [online, setOnline] = useState(false);
   const [rows, setRows] = useState<UsageRow[]>(cached?.rows ?? []);
+  const [summary, setSummary] = useState<StatsSummary | null>(null);
   const [groups, setGroups] = useState<DashboardModelGroup[]>(cached?.groups ?? []);
   const [policy, setPolicy] = useState<RoutePriorityPolicy>(cached?.policy ?? emptyPolicy);
   const [familyLabels, setFamilyLabels] = useState<Record<string, string>>(cached?.familyLabels ?? {});
@@ -37,6 +40,8 @@ export function App() {
   const [familiesOpen, setFamiliesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [booting, setBooting] = useState(!cached);
+  const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
+  const [, setTick] = useState(0);
 
   const refresh = useCallback(async (force = false) => {
     const ok = await fetchHealth();
@@ -48,8 +53,9 @@ export function App() {
     }
     setError(null);
     const usageP = fetchUsage(force).then((usage) => {
-      setRows(usage);
-      return usage;
+      setRows(usage.rows);
+      if (usage.usageRefreshInMs != null) setUsageRefreshAt(Date.now() + usage.usageRefreshInMs);
+      return usage.rows;
     });
     const modelsP = fetchModelGroups(force).then((models) => {
       setGroups(models.groups);
@@ -57,10 +63,11 @@ export function App() {
       setFamilyLabels(models.families);
       return models;
     });
+    void fetchStatsSummary(30).then(setSummary);
     try {
-      const [usage, models] = await Promise.all([usageP, modelsP]);
+      const [usageRows, models] = await Promise.all([usageP, modelsP]);
       saveSnapshot({
-        rows: usage,
+        rows: usageRows,
         groups: models.groups,
         policy: models.policy,
         familyLabels: models.families,
@@ -77,6 +84,11 @@ export function App() {
     const id = setInterval(() => void refresh(false), 30_000);
     return () => clearInterval(id);
   }, [refresh]);
+
+  useEffect(() => {
+    const id = setInterval(() => setTick((t) => t + 1), 1_000);
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
     window.__asxRefresh = () => { void refresh(false); };
@@ -101,8 +113,27 @@ export function App() {
   }, []);
 
   const matched = useMemo(() => filterModelGroups(groups, query), [groups, query]);
-  const totalReqs = rows.reduce((n, r) => n + (r.requestCount || 0), 0);
-  const totalTokens = rows.reduce((n, r) => n + (r.totalTokens || 0), 0);
+
+  const stats = useMemo(() => {
+    const daily = summary?.daily || [];
+    const todayDay = new Date().toISOString().slice(0, 10);
+    const today = daily.find((d) => d.day === todayDay);
+    const tokens = (d?: { input?: number; output?: number }) => (d?.input || 0) + (d?.output || 0);
+    return {
+      requests30d: summary?.totals?.requests ?? rows.reduce((s, r) => s + (r.requestCount || 0), 0),
+      tokens30d: summary?.totals ? tokens(summary.totals) : rows.reduce((s, r) => s + (r.totalTokens || 0), 0),
+      requestsToday: today?.requests ?? 0,
+      tokensToday: tokens(today),
+      requestSeries: daily.map((d) => d.requests),
+      tokenSeries: daily.map((d) => tokens(d)),
+      accountsTotal: rows.length,
+      accountsActive: rows.filter((r) => r.hasToken && !r.na).length,
+      modelsTotal: groups.length,
+      modelsActive: groups.filter((g) => g.enabled !== false).length,
+    };
+  }, [summary, rows, groups]);
+
+  const refreshRemaining = usageRefreshAt != null ? Math.max(0, usageRefreshAt - Date.now()) : null;
 
   async function persistPolicy(next: RoutePriorityPolicy) {
     const saved = await saveRoutePriority(next);
@@ -132,39 +163,48 @@ export function App() {
 
   return (
     <div className="flex h-full flex-col bg-background text-foreground">
-      <header className="flex shrink-0 items-center justify-between border-b border-border bg-card px-3.5 py-1.5">
-        <div className="flex items-center gap-2">
-          <div className="flex size-[22px] items-center justify-center rounded bg-primary text-[12px] font-bold text-primary-foreground">A</div>
-          <h1 className="text-[13px] font-semibold tracking-wide">ASX Gateway</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge
-            id="gw-status"
-            variant={online ? 'secondary' : 'destructive'}
-            className={online ? 'rounded-full border-[#166534] bg-[#052e16] text-[#22c55e]' : 'rounded-full'}
-            data-online={online ? 'true' : 'false'}
-          >
-            <i className={`size-1.5 rounded-full ${online ? 'bg-green-400' : 'bg-red-400'}`} />
-            {online ? 'Online' : 'Offline'}
-          </Badge>
-          <Button type="button" variant="ghost" size="icon-xs" onClick={() => void refresh(true)} title="Reload">
-            <RefreshCwIcon />
-          </Button>
-        </div>
-      </header>
-
-      <div data-testid="stats-bar" className="flex h-[42px] shrink-0 items-center justify-between gap-3 border-b border-border bg-[#161616] px-3 text-[10px]">
-        <Kpi label="REQS" value={formatCompactCount(totalReqs)} />
-        <Kpi label="TOKENS" value={formatCompactCount(totalTokens)} />
-        <Kpi label="ACCOUNTS" value={String(rows.length)} />
-        <Kpi label="MODELS" value={String(groups.length)} />
-      </div>
-
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-0">
-        <TabsList data-testid="tab-bar" className="flex h-[42px] w-full shrink-0 rounded-none border-b border-border bg-background p-0">
-          <TabsTrigger value="accounts" className="h-full flex-1 rounded-none py-0">Accounts</TabsTrigger>
-          <TabsTrigger value="models" className="h-full flex-1 rounded-none py-0">Virtual Models</TabsTrigger>
-        </TabsList>
+        <div className="shrink-0 border-b border-border bg-background px-3 pb-1 pt-2">
+          <TabsList data-testid="tab-bar" className="flex w-full justify-center">
+            <TabsTrigger value="accounts">Accounts</TabsTrigger>
+            <TabsTrigger value="models">Virtual Models</TabsTrigger>
+          </TabsList>
+        </div>
+        <div data-testid="stats-grid" className="grid shrink-0 grid-cols-2 gap-1.5 border-b border-border bg-[#161616] px-3 py-2">
+          {tab === 'models' ? (
+            <>
+              <StatCard
+                label="Accounts"
+                value={String(stats.accountsTotal)}
+                sub={`${stats.accountsActive} active`}
+                color="#60a5fa"
+              />
+              <StatCard
+                label="Models"
+                value={String(stats.modelsTotal)}
+                sub={`${stats.modelsActive} active`}
+                color="#60a5fa"
+              />
+            </>
+          ) : (
+            <>
+              <StatCard
+                label="Requests · 30d"
+                value={formatCompactCount(stats.requests30d)}
+                sub={`${formatCompactCount(stats.requestsToday)} today`}
+                color="#34d399"
+                series={stats.requestSeries}
+              />
+              <StatCard
+                label="Tokens · 30d"
+                value={formatCompactCount(stats.tokens30d)}
+                sub={`${formatCompactCount(stats.tokensToday)} today`}
+                color="#fbbf24"
+                series={stats.tokenSeries}
+              />
+            </>
+          )}
+        </div>
         {tab === 'models' ? (
           <div className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-3 text-[11px]">
             <label className="flex shrink-0 items-center gap-1.5 text-foreground">
@@ -238,19 +278,61 @@ export function App() {
         </div>
       </Tabs>
 
-      <footer className="flex shrink-0 items-center justify-between border-t border-border bg-card px-3.5 py-1 text-[11px] text-muted-foreground">
-        <span>asx &lt;harness&gt;</span>
-        <span>pace from quota windows</span>
+      <footer className="flex shrink-0 items-center justify-between border-t border-border bg-card px-4 py-2.5 text-[11px] text-muted-foreground">
+        <span
+          id="gw-status"
+          className="flex items-center gap-1.5"
+          data-online={online ? 'true' : 'false'}
+        >
+          <i className={`size-1.5 rounded-full ${online ? 'bg-green-400' : 'bg-red-400'}`} />
+          {online ? 'Online' : 'Offline'}
+        </span>
+        <button
+          type="button"
+          className="cursor-pointer tabular-nums transition-colors hover:text-foreground"
+          data-testid="usage-refresh-in"
+          title="Refresh usage now"
+          onClick={() => void refresh(true)}
+        >
+          {refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
+        </button>
       </footer>
     </div>
   );
 }
 
-function Kpi({ label, value }: { label: string; value: string }) {
+function formatRefreshIn(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+}
+
+function StatCard({
+  label,
+  value,
+  sub,
+  color,
+  series,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  color: string;
+  series?: number[];
+}) {
   return (
-    <div className="flex items-baseline gap-1">
-      <span className="text-muted-foreground">{label}</span>
-      <strong className="text-[12px] font-semibold text-[#60a5fa]">{value}</strong>
+    <div className="min-h-[56px] rounded-md border border-border/60 bg-card/60 px-2.5 py-1.5">
+      <div className="text-[9px] font-medium uppercase tracking-[0.08em] text-muted-foreground/70">
+        {label}
+      </div>
+      <div className="mt-0.5 flex items-baseline gap-1.5">
+        <span className="text-base font-semibold leading-none tabular-nums" style={{ color }}>
+          {value}
+        </span>
+        {sub ? <span className="text-[9px] text-muted-foreground/80">{sub}</span> : null}
+      </div>
+      {series ? (
+        <Sparkline values={series} color={color} className="mt-1 h-5 w-full" />
+      ) : null}
     </div>
   );
 }

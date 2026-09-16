@@ -20,14 +20,46 @@ export async function fetchHealth(): Promise<boolean> {
   }
 }
 
-export async function fetchUsage(force = false): Promise<UsageRow[]> {
+export interface UsageResponse {
+  rows: UsageRow[];
+  /** Ms until the gateway's quota cache next refreshes (null when unknown). */
+  usageRefreshInMs: number | null;
+}
+
+export async function fetchUsage(force = false): Promise<UsageResponse> {
   const r = await fetch(force ? '/api/usage?refresh=1' : '/api/usage');
+  const refreshIn = Number(r.headers.get('x-usage-refresh-in'));
   const j = await r.json();
-  const rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
-  if (!rows.length || rows.every((row) => typeof row.totalTokens === 'number')) return rows;
-  const stats = await fetchStats();
-  const tokens = new Map(stats.map((s) => [s.accountName, s.totalTokens || 0]));
-  return rows.map((row) => ({ ...row, totalTokens: tokens.get(row.accountName) ?? 0 }));
+  let rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
+  if (rows.length && !rows.every((row) => typeof row.totalTokens === 'number')) {
+    const stats = await fetchStats();
+    const tokens = new Map(stats.map((s) => [s.accountName, s.totalTokens || 0]));
+    rows = rows.map((row) => ({ ...row, totalTokens: tokens.get(row.accountName) ?? 0 }));
+  }
+  return { rows, usageRefreshInMs: Number.isFinite(refreshIn) && refreshIn > 0 ? refreshIn : null };
+}
+
+export interface StatsSummaryDay {
+  day: string;
+  requests: number;
+  input: number;
+  output: number;
+}
+
+export interface StatsSummary {
+  days: number;
+  totals: { requests?: number; input?: number; output?: number };
+  daily: StatsSummaryDay[];
+}
+
+export async function fetchStatsSummary(days = 30): Promise<StatsSummary | null> {
+  try {
+    const r = await fetch(`/api/stats/summary?days=${days}`);
+    const j = await r.json();
+    return j && Array.isArray(j.daily) ? j : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface StatsAccountRow {
