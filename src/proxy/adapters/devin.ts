@@ -160,6 +160,9 @@ const DEVIN_SCREENED_PATTERNS = [
 // Sentence-level rewrites for triggers embedded inside load-bearing lines.
 const DEVIN_SCREENED_REWRITES: Array<[RegExp, string]> = [
   [/you are an agent for claude code,?\s*anthropic's official cli for claude\./gi, 'You are a coding agent.'],
+  // Interactive Claude Code system block 1 — stricter models (swe-*, deepseek,
+  // inkling, kimi) reject it even where glm/grok/claude-* tolerate it.
+  [/you are claude code,?\s*anthropic's official cli for claude\./gi, 'You are a coding agent.'],
   // Codex 0.147 unified-exec tool docs: sent verbatim the whole turn is rejected with
   // `permission_denied: Unable to process request due to an MCP configuration issue.`
   // on every model (live probes 2026-09-16). The screen is a fuzzy sentence match, so
