@@ -253,7 +253,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
       }));
       const rows = buildUsageRows(accounts, stats.getAll());
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'x-usage-refresh-in': String(defaultUsageQuotaCache.nextRefreshIn()),
+      });
       res.end(JSON.stringify(rows));
       return;
     }

@@ -1,12 +1,33 @@
-import chalk from 'chalk';
+import chalk, { type ChalkInstance } from 'chalk';
 
 function clamp01(n: number): number {
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(1, n));
 }
 
-// Usage bar: █ = used portion (bright green→yellow→red by level for vivid
-// saturation). Elapsed window
+export type UsageLevel = 'ok' | 'warn' | 'danger';
+
+// Level thresholds are pace-relative: the denominator is the elapsed window
+// estimate, not 100%. danger = used past the estimate (over pace), warn =
+// at/above 70% of it, ok = comfortably under. When elapsed is unknowable we
+// fall back to absolute bands (<=10 ok, <=30 warn, else danger).
+export function usageLevel(usedPct: number, elapsedPct?: number | null): UsageLevel {
+  const used = Math.max(0, Math.min(100, Number.isFinite(usedPct) ? usedPct : 0));
+  if (elapsedPct == null || !Number.isFinite(elapsedPct)) {
+    return used <= 10 ? 'ok' : used <= 30 ? 'warn' : 'danger';
+  }
+  const e = Math.max(0, Math.min(100, elapsedPct));
+  if (used > e) return 'danger';
+  return e > 0 && used >= 0.7 * e ? 'warn' : 'ok';
+}
+
+const LEVEL_COLOR: Record<UsageLevel, ChalkInstance> = {
+  ok: chalk.greenBright,
+  warn: chalk.yellowBright,
+  danger: chalk.redBright,
+};
+
+// Usage bar: █ = used portion (bright, colored by pace level). Elapsed window
 // time is shaded (dim ▒, same hue as terminal fg) denser than the faint
 // future ░ so pace reads directly without washing out the table:
 //   - used at/below the estimate: bright fill, then a dim ▒ band for the
@@ -19,8 +40,8 @@ function clamp01(n: number): number {
 export function renderUsageBar(usedPct: number, elapsedFrac?: number | null, width = 20): string {
   const used = Math.max(0, Math.min(100, Number.isFinite(usedPct) ? usedPct : 0));
   const filled = Math.round((used / 100) * width);
-  const color = used <= 10 ? chalk.greenBright : used <= 30 ? chalk.yellowBright : chalk.redBright;
   const hasElapsed = elapsedFrac != null && Number.isFinite(elapsedFrac);
+  const color = LEVEL_COLOR[usageLevel(used, hasElapsed ? (elapsedFrac as number) * 100 : null)];
   const elapsedCells = hasElapsed ? Math.round(clamp01(elapsedFrac as number) * width) : 0;
   // Over pace: the estimate is fully consumed, so dim it and keep the excess bright.
   const overPace = hasElapsed && filled > elapsedCells;

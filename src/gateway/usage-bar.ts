@@ -1,8 +1,6 @@
-export type UsageLevel = 'ok' | 'warn' | 'danger';
+import { usageLevel, type UsageLevel } from '../utils/bar.js';
 
-export function usageLevel(usedPct: number): UsageLevel {
-  return usedPct <= 10 ? 'ok' : usedPct <= 30 ? 'warn' : 'danger';
-}
+export { usageLevel, type UsageLevel };
 
 export interface WindowBarInput {
   usedPct: number;
@@ -23,8 +21,8 @@ export interface WindowBarLayout {
 /** CLI-parity bar: used fill, elapsed shade, dim estimate + bright excess when over pace. */
 export function windowBarLayout(w: WindowBarInput): WindowBarLayout {
   const used = Math.min(100, Math.max(0, Number.isFinite(w.usedPct) ? w.usedPct : 0));
-  const level = usageLevel(used);
   const hasElapsed = w.elapsedPct != null && Number.isFinite(w.elapsedPct);
+  const level = usageLevel(used, hasElapsed ? w.elapsedPct : null);
   const e = hasElapsed ? Math.min(100, Math.max(0, w.elapsedPct as number)) : 0;
   const over = hasElapsed && used > e ? { leftPct: e, widthPct: used - e } : null;
   return {

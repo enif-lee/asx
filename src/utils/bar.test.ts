@@ -27,6 +27,21 @@ describe('renderUsageBar', () => {
     expect(strip(renderUsageBar(20, Number.NaN))).not.toContain('▒');
   });
 
+  it('colors the fill by pace level (elapsed is the denominator)', () => {
+    const prev = chalk.level;
+    chalk.level = 3;
+    try {
+      // used 20 vs elapsed 50% (40% of estimate) → green; 40/50 (80%) → yellow; 60/50 → red
+      expect(renderUsageBar(20, 0.5)).toContain('92m█');
+      expect(renderUsageBar(40, 0.5)).toContain('93m█');
+      expect(renderUsageBar(60, 0.5)).toContain('91m█');
+      // no elapsed → absolute fallback bands still apply
+      expect(renderUsageBar(80)).toContain('91m█');
+    } finally {
+      chalk.level = prev;
+    }
+  });
+
   it('dims the estimate and keeps the excess bright when over pace', () => {
     const prev = chalk.level;
     chalk.level = 3; // force ANSI so dim codes are observable

@@ -74,6 +74,16 @@ export class UsageQuotaCache {
     return hit.quotas;
   }
 
+  /** Ms until the earliest cached entry expires — the next moment a plain (non-forced) read refetches. */
+  nextRefreshIn(): number {
+    const t = this.now();
+    let min = Infinity;
+    for (const e of this.entries.values()) {
+      min = Math.min(min, e.at + this.ttlMs - t);
+    }
+    return Number.isFinite(min) ? Math.max(0, min) : 0;
+  }
+
   async quotaFor(
     account: { accountName: string; provider: string },
     fetchFn: UsageFetchFn,
