@@ -417,6 +417,20 @@ describe('refreshBackendChoices — remote Cursor API', () => {
     ).toEqual(['composer-2.5', 'gpt-5-mini', 'claude-opus-5']);
   });
 
+  it('collects accepted efforts per base from variant slugs', () => {
+    const choices = cursorModelsToChoices({
+      models: [
+        { name: 'grok-4.6-low-fast' },
+        { name: 'grok-4.6-high' },
+        { name: 'grok-4.6-xhigh' },
+        { name: 'composer-2.5' },
+      ],
+    });
+    const grok = choices.find((c) => c.id === 'grok-4.6');
+    expect([...(grok?.efforts || [])].sort()).toEqual(['high', 'low', 'xhigh']);
+    expect(choices.find((c) => c.id === 'composer-2.5')?.efforts).toBeUndefined();
+  });
+
   it('loads models from AvailableModels and caches them', async () => {
     const fetchImpl = jsonFetch({ available: [{ id: 'composer-9' }] });
     const c = await refreshBackendChoices('cursor', {

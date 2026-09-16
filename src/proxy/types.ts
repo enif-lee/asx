@@ -156,6 +156,10 @@ export interface BackendAdapter {
   // expose status/headers/body like a fetch Response (ReadableStream body). Throw
   // on transport failure so the server's retry loop applies.
   executeRequest?(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }): Promise<Response>;
+  // The downstream client aborted before the response finished. Long-lived
+  // transports (Cursor bidi runs waiting on tool results) should release their
+  // upstream resources — no follow-up request will ever deliver those results.
+  abortRequest?(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }): void;
 }
 
 export interface StreamCtx {

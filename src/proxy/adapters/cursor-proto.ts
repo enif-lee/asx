@@ -1111,6 +1111,7 @@ export class CursorRun {
   private stream: http2.ClientHttp2Stream;
   private reader: ReadableStreamDefaultController<Uint8Array> | null = null;
   private queue: Uint8Array[] = [];
+  private queuedBytes = 0;
   /** MCP calls emitted downstream and still awaiting their result. */
   readonly pendingCalls = new Map<string, CapturedMcpCall>();
   /** Every call id already shown downstream — filters transcript echoes. */
@@ -1249,6 +1250,7 @@ export class CursorRun {
     const webBody = new ReadableStream<Uint8Array>({
       start(controller) {
         self.reader = controller;
+        self.queuedBytes = 0;
         for (const p of self.queue.splice(0)) {
           try { controller.enqueue(p); } catch { /* closed */ }
         }
@@ -1273,6 +1275,13 @@ export class CursorRun {
       try { this.reader.enqueue(bytes); return; } catch { this.reader = null; }
     }
     this.queue.push(bytes);
+    this.queuedBytes += bytes.length;
+    // Nobody is reading (client gone) and the run keeps producing — drop it
+    // instead of buffering upstream output forever.
+    if (this.queuedBytes > 8 * 1024 * 1024) {
+      this.log('[cursor-bidi] detached queue exceeded 8MB, closing run');
+      this.close();
+    }
   }
 
   private closeReader() {

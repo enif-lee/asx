@@ -42,6 +42,7 @@ import {
   flattenTranscript,
   resetCursorConversations,
   resolveCursorModel,
+  snapCursorEffort,
   transcriptHash,
 } from './cursor.js';
 
@@ -456,6 +457,16 @@ describe('cursorBackend adapter', () => {
     expect(fieldString(req, 1)).toBe('claude-opus-5');
     const params = fieldBytes(req, 3);
     expect(params.map((p) => [fieldString(p, 1), fieldString(p, 2)])).toEqual([['effort', 'low']]);
+  });
+
+  it('snaps unsupported efforts to the model ladder, verbatim without one', () => {
+    const grok = ['low', 'medium', 'high', 'xhigh'];
+    expect(snapCursorEffort('high', grok)).toBe('high');
+    expect(snapCursorEffort('max', grok)).toBe('xhigh');
+    expect(snapCursorEffort('ultra', grok)).toBe('xhigh'); // ultra normalizes to max → snaps
+    expect(snapCursorEffort('minimal', grok)).toBe('low');
+    expect(snapCursorEffort('xhigh', undefined)).toBe('xhigh');
+    expect(snapCursorEffort('minimal', ['minimal', 'low'])).toBe('minimal'); // verbatim hit
   });
 
   it('maps bracket models to base + params', () => {

@@ -717,6 +717,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
+          if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
           try { res.end(); } catch {}
           finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : sawDone ? 'ok' : 'error', {
             httpStatus: upstreamRes.status, stream: true, error: lastError || undefined,
@@ -744,6 +745,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
+          if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
           finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : 'ok', {
             httpStatus: upstreamRes.status, stream: false, error: lastError || undefined,
           });

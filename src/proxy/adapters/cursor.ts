@@ -38,11 +38,36 @@ import {
   type CursorHistoryToolCall,
 } from './cursor-proto.js';
 import { dlog } from '../../utils/log.js';
+import { normalizeDevinEffort } from '../model-id.js';
 
 export interface CursorResolvedModel {
   modelId: string;
   params: Record<string, string>;
   isVariantString: boolean;
+}
+
+/** Reasoning-effort rank on the Cursor ladder (variant-derived). */
+const CURSOR_EFFORT_RANK: Record<string, number> = {
+  none: 0, minimal: 0, low: 1, medium: 2, high: 3, 'extra-high': 4, xhigh: 4, max: 5,
+};
+
+/**
+ * Snap a requested effort onto the effort tokens this base's catalog variants
+ * actually accept (e.g. codex `max`/`ultra` on grok-4.6 → `xhigh`). Models with
+ * no known variant ladder get the request verbatim.
+ */
+export function snapCursorEffort(effort: string, allowed?: readonly string[]): string {
+  const want = effort.toLowerCase();
+  if (!allowed?.length) return want;
+  if (allowed.includes(want)) return want;
+  const norm = normalizeDevinEffort(want) || want;
+  if (allowed.includes(norm)) return norm;
+  const target = CURSOR_EFFORT_RANK[norm] ?? 2;
+  return [...allowed].sort((a, b) => {
+    const da = Math.abs((CURSOR_EFFORT_RANK[a] ?? 2) - target);
+    const db = Math.abs((CURSOR_EFFORT_RANK[b] ?? 2) - target);
+    return da - db || allowed.indexOf(a) - allowed.indexOf(b);
+  })[0];
 }
 
 /**
@@ -66,7 +91,7 @@ export function resolveCursorModel(req: CommonRequest): CursorResolvedModel {
     if (split.fast) params.fast = 'true';
   }
   const effort = req.reasoningEffort || (ref.hasBrackets ? params.effort : undefined) || choice.effort;
-  if (effort) params.effort = effort;
+  if (effort) params.effort = snapCursorEffort(effort, choice.efforts);
 
   // Known-but-unparseable legacy slug (no brackets, no params derived): send verbatim.
   const raw = ref.hasBrackets ? '' : req.model.trim();
@@ -380,6 +405,22 @@ export const cursorBackend = {
     if (conv) conv.run = run;
     plan?.commit();
     return res;
+  },
+
+  /**
+   * The downstream client went away mid-request. A run waiting on MCP tool
+   * results can never be satisfied now — its pending call ids belong to this
+   * dead turn — so close it rather than letting it linger to the tool-wait
+   * watchdog. The next request starts a fresh run off the checkpoint state.
+   */
+  abortRequest(req: { url: string; headers: Record<string, string>; body: string | Uint8Array }) {
+    const body = typeof req.body === 'string' ? new TextEncoder().encode(req.body) : req.body;
+    const plan = plans.get(body);
+    const run = plan?.conv.run;
+    if (run && !run.closed && run.pendingCalls.size > 0) {
+      run.close();
+      if (plan) plan.conv.run = null;
+    }
   },
 
   // Text path is unused: the server prefers createBinaryParser when present.

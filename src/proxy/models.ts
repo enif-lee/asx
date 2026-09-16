@@ -808,13 +808,25 @@ export function cursorModelsToChoices(data: any): BackendChoice[] {
     }
   };
   visit(data);
-  // Collapse legacy variant slugs to base ids (effort rides the request).
+  // Collapse legacy variant slugs to base ids (effort rides the request), but
+  // remember which effort tokens each base's variants used — pickers gate on it.
   const bases = new Map<string, string>();
+  const effortsByBase = new Map<string, Set<string>>();
   for (const s of found.values()) {
-    const { base } = splitCursorVariant(s.replace(/\[.*\]$/, ''));
-    if (!bases.has(base.toLowerCase())) bases.set(base.toLowerCase(), base);
+    const split = splitCursorVariant(s.replace(/\[.*\]$/, ''));
+    const key = split.base.toLowerCase();
+    if (!bases.has(key)) bases.set(key, split.base);
+    if (split.effort) {
+      const norm = normalizeDevinEffort(split.effort) || split.effort;
+      let set = effortsByBase.get(key);
+      if (!set) effortsByBase.set(key, (set = new Set()));
+      set.add(norm);
+    }
   }
-  return [...bases.values()].map((m) => ({ id: m, model: m }));
+  return [...bases.values()].map((m) => {
+    const efforts = effortsByBase.get(m.toLowerCase());
+    return efforts?.size ? { id: m, model: m, efforts: [...efforts] } : { id: m, model: m };
+  });
 }
 
 async function fetchCursorModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
@@ -843,9 +855,20 @@ async function fetchCursorModels(opts: RefreshModelsOpts): Promise<BackendChoice
       if (metas.length) {
         rememberCursorVariants(metas);
         // One picker row per base model; effort rides the request, not the id.
+        // The variant slugs also tell us which efforts the base accepts — pickers
+        // gate their level list on it and resolveCursorModel snaps to it.
         const choices = metas
           .filter((m) => m.supportsAgent)
-          .map((m) => ({ id: m.name, model: m.name }));
+          .map((m) => {
+            const efforts = new Set<string>();
+            for (const v of [...m.variants, ...m.legacySlugs]) {
+              const e = v.match(/\[([^\]]+)\]$/)
+                ? v.slice(v.indexOf('[') + 1, -1).split(',').map((p) => p.split('=')).find(([k]) => k.trim() === 'effort')?.[1]?.trim()
+                : splitCursorVariant(v).effort;
+              if (e) efforts.add(normalizeDevinEffort(e) || e);
+            }
+            return efforts.size ? { id: m.name, model: m.name, efforts: [...efforts] } : { id: m.name, model: m.name };
+          });
         if (choices.length) return choices;
       }
     } else {
