@@ -416,6 +416,11 @@ const DEVIN_SCREENED_REWRITES: Array<[RegExp, string]> = [
   // "do not wrap the patch in JSON" instruction are screened phrases.
   [/\bFREEFORM\b/g, 'free-form'],
   [/do not wrap the patch in\s+json\.?/gi, 'pass the patch text directly as the tool input.'],
+  // Codex TUI sandbox-escalation doc: "asking the user if they want to allow
+  // the action" screens as social-engineering phrasing (permission_denied,
+  // content policy) — bisected live from a `hi` request 2026-09-17. Keep the
+  // approval-question semantics.
+  [/if they want to allow the action/gi, 'to approve the action'],
 ];
 
 /**

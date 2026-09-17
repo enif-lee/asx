@@ -490,6 +490,9 @@ describe('pickBackend grok + devin', () => {
       .toBe('Apply edits. pass the patch text directly as the tool input. Done.');
     expect(scrubDevinScreenedText('line one\nx-anthropic-billing-header: cc_version=1.2; cc_entrypoint=cli;\nline two'))
       .toBe('line one\nline two');
+    // Codex TUI escalation doc trigger (bisected live): keep the approval ask.
+    expect(scrubDevinScreenedText('asking the user if they want to allow the action in `justification` parameter.'))
+      .toBe('asking the user to approve the action in `justification` parameter.');
   });
 
   it('parses response f7 usage into COMMON usage events (D7)', () => {
