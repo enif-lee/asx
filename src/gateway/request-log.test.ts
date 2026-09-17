@@ -65,6 +65,52 @@ describe('RequestLog', () => {
     expect(log.getCounters()[0].quotas).toBeUndefined();
   });
 
+  it('records usage snapshots with per-label dedup + heartbeat', () => {
+    const t0 = 1_700_000_000_000;
+    const win = (used: number, resetsAt?: string) => [{ label: '7d', used, limit: 100, resetsAt }];
+
+    log.recordUsageSnapshot('a', 'claude', win(40, '2026-09-20T00:00:00Z'), t0);
+    // Identical re-poll inside the heartbeat window writes nothing.
+    log.recordUsageSnapshot('a', 'claude', win(40, '2026-09-20T00:00:00Z'), t0 + 60_000);
+    expect(log.getUsageHistory({ account: 'a' })).toHaveLength(1);
+
+    // A real change records.
+    log.recordUsageSnapshot('a', 'claude', win(41, '2026-09-20T00:00:00Z'), t0 + 120_000);
+    // Unchanged but past the heartbeat still lands a point (flat-line charts).
+    log.recordUsageSnapshot('a', 'claude', win(41, '2026-09-20T00:00:00Z'), t0 + 120_000 + 3_700_000);
+    // A reset rollover (same used, new resetsAt) records too.
+    log.recordUsageSnapshot('a', 'claude', win(41, '2026-09-27T00:00:00Z'), t0 + 4_000_000);
+    const rows = log.getUsageHistory({ account: 'a' });
+    expect(rows.map((r) => [r.used, r.resetsAt])).toEqual([
+      [40, '2026-09-20T00:00:00.000Z'],
+      [41, '2026-09-20T00:00:00.000Z'],
+      [41, '2026-09-20T00:00:00.000Z'],
+      [41, '2026-09-27T00:00:00.000Z'],
+    ]);
+    expect(rows[0].pct).toBe(40);
+  });
+
+  it('setQuotas writes history and getUsageHistory filters + caps', () => {
+    const t0 = Date.now() - 10 * 86_400_000;
+    log.recordUsageSnapshot('a', 'claude', [{ label: '5h', used: 10, limit: 100 }], t0);
+    log.recordUsageSnapshot('a', 'claude', [{ label: '7d', used: 55, limit: 100 }], t0 + 1);
+    log.recordUsageSnapshot('b', 'grok', [{ label: 'credits', used: 30, limit: 150 }], t0 + 2);
+    // setQuotas routes through the same recorder.
+    log.setQuotas('a', 'claude', [{ label: '7d', used: 56, limit: 100 }]);
+
+    expect(log.getUsageHistory({ account: 'a' })).toHaveLength(3);
+    expect(log.getUsageHistory({ account: 'a', label: '7d' })).toHaveLength(2);
+    expect(log.getUsageHistory({ provider: 'grok' })).toHaveLength(1);
+    const grok = log.getUsageHistory({ provider: 'grok' })[0];
+    expect(grok.pct).toBeCloseTo(20);
+    expect(log.getUsageHistory({ sinceMs: t0 + 2 })).toHaveLength(2);
+    expect(log.getUsageHistory({ untilMs: t0 })).toHaveLength(1);
+    // limit keeps the LATEST N rows, returned oldest-first.
+    const capped = log.getUsageHistory({ limit: 2 });
+    expect(capped).toHaveLength(2);
+    expect(capped[1].id).toBeGreaterThan(capped[0].id);
+  });
+
   it('survives close + reopen (restart durability)', () => {
     log.recordRequest({ account: 'a', provider: 'p', input: 11, output: 2 });
     log.setQuotas('a', 'p', [{ used: 1, limit: 100 }]);

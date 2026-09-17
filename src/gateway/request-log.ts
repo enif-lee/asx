@@ -73,6 +73,35 @@ export interface StatsFilter {
   status?: string;
 }
 
+/** One quota-window observation, recorded each time provider usage is refreshed. */
+export interface UsageHistoryRow {
+  id: number;
+  ts: number;
+  account: string;
+  provider: string;
+  /** Quota window label, e.g. `5h`, `7d`, `total`, `monthly`. */
+  label: string;
+  used: number;
+  limit: number;
+  /** used/limit*100 clamped to 0..100 (0 when limit is unusable). */
+  pct: number;
+  resetsAt: string | null;
+}
+
+export interface UsageHistoryFilter {
+  account?: string;
+  provider?: string;
+  label?: string;
+  sinceMs?: number;
+  untilMs?: number;
+  /** Latest N rows (after filtering). */
+  limit?: number;
+}
+
+// Even when nothing changed, re-record a window at least this often so flat
+// lines still have points across a chart range.
+export const USAGE_HISTORY_HEARTBEAT_MS = 60 * 60 * 1000;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS requests (
@@ -109,6 +138,25 @@ CREATE TABLE IF NOT EXISTS quotas (
   provider TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL,
   windows_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  account TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT '',
+  label TEXT NOT NULL DEFAULT '',
+  used REAL NOT NULL DEFAULT 0,
+  limit_value REAL NOT NULL DEFAULT 0,
+  pct REAL NOT NULL DEFAULT 0,
+  resets_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_usage_history_ts ON usage_history(ts);
+CREATE INDEX IF NOT EXISTS idx_usage_history_account_ts ON usage_history(account, ts);
+CREATE TABLE IF NOT EXISTS usage_cache (
+  account TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  text TEXT NOT NULL
 );
 `;
 
@@ -448,16 +496,123 @@ export class RequestLog {
   setQuotas(account: string, provider: string, windows: QuotaWindow[]): void {
     if (!this.db || !account) return;
     try {
+      const now = Date.now();
       this.db.prepare(
         'INSERT INTO quotas (account, provider, updated_at, windows_json) VALUES (?, ?, ?, ?)' +
         ' ON CONFLICT(account) DO UPDATE SET provider = excluded.provider, updated_at = excluded.updated_at, windows_json = excluded.windows_json',
-      ).run(account, String(provider || ''), Date.now(), JSON.stringify(windows || []));
+      ).run(account, String(provider || ''), now, JSON.stringify(windows || []));
       // Quotas imply a known account row so usage views list it even before any request.
       this.db.prepare(
         'INSERT OR IGNORE INTO counters (account, provider, requests, last_used_at) VALUES (?, ?, 0, ?)',
-      ).run(account, String(provider || ''), Date.now());
+      ).run(account, String(provider || ''), now);
     } catch (e: any) {
       dlog(`[stats] setQuotas failed: ${e?.message || e}`);
+    }
+    this.recordUsageSnapshot(account, provider, windows);
+  }
+
+  /**
+   * Append quota windows to `usage_history`. Deduped per (account, label):
+   * a row is written only when used/limit/resetsAt changed since the previous
+   * snapshot, or once every USAGE_HISTORY_HEARTBEAT_MS so flat series still
+   * chart. Callers may invoke this on every refresh — repeat polls with
+   * identical values are free.
+   */
+  recordUsageSnapshot(account: string, provider: string, windows: QuotaWindow[], now = Date.now()): void {
+    if (!this.db || !account || !Array.isArray(windows) || !windows.length) return;
+    try {
+      const lastRows = this.db.prepare(
+        `SELECT h.label, h.ts, h.used, h.limit_value, h.resets_at
+         FROM usage_history h
+         JOIN (SELECT label, MAX(id) AS max_id FROM usage_history WHERE account = ? GROUP BY label) m
+           ON h.id = m.max_id`,
+      ).all(account) as any[];
+      const lastByLabel = new Map<string, { ts: number; used: number; limit: number; resetsAt: string | null }>();
+      for (const r of lastRows) {
+        lastByLabel.set(String(r.label), {
+          ts: Number(r.ts), used: Number(r.used), limit: Number(r.limit_value),
+          resetsAt: r.resets_at ?? null,
+        });
+      }
+      const insert = this.db.prepare(
+        'INSERT INTO usage_history (ts, account, provider, label, used, limit_value, pct, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      const EPS = 1e-6;
+      for (const w of windows) {
+        if (!w || typeof w.used !== 'number' || !Number.isFinite(w.used)) continue;
+        const limit = typeof w.limit === 'number' && Number.isFinite(w.limit) ? w.limit : 0;
+        const label = String(w.label || '');
+        // Resets timestamps jitter by seconds between polls on some providers;
+        // normalize to the minute so a drifting clock doesn't fake a change.
+        const rt = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+        const resetsAt = Number.isFinite(rt) ? new Date(Math.round(rt / 60000) * 60000).toISOString() : null;
+        const pct = limit > 0 ? Math.max(0, Math.min(100, (w.used / limit) * 100)) : 0;
+        const last = lastByLabel.get(label);
+        const changed = !last
+          || Math.abs(last.used - w.used) > EPS
+          || Math.abs(last.limit - limit) > EPS
+          || last.resetsAt !== resetsAt;
+        if (!changed && now - last!.ts < USAGE_HISTORY_HEARTBEAT_MS) continue;
+        insert.run(now, account, String(provider || ''), label, w.used, limit, pct, resetsAt);
+        lastByLabel.set(label, { ts: now, used: w.used, limit, resetsAt });
+      }
+    } catch (e: any) {
+      dlog(`[stats] recordUsageSnapshot failed: ${e?.message || e}`);
+    }
+  }
+
+  /** Raw usage-display text per account for `asx usage`'s 5-minute cache —
+   *  keeps provider-specific lines (plan, spend, non-bar rows) verbatim.
+   *  Freshness (USAGE_CACHE_TTL_MS) is enforced by the caller. */
+  setUsageText(account: string, provider: string, text: string, now = Date.now()): void {
+    if (!this.db || !account) return;
+    try {
+      this.db.prepare(
+        'INSERT INTO usage_cache (account, provider, ts, text) VALUES (?, ?, ?, ?)' +
+        ' ON CONFLICT(account) DO UPDATE SET provider = excluded.provider, ts = excluded.ts, text = excluded.text',
+      ).run(account, String(provider || ''), now, text);
+    } catch (e: any) {
+      dlog(`[stats] setUsageText failed: ${e?.message || e}`);
+    }
+  }
+
+  getUsageText(account: string): { ts: number; text: string } | undefined {
+    if (!this.db || !account) return undefined;
+    try {
+      const r = this.db.prepare('SELECT ts, text FROM usage_cache WHERE account = ?').get(account) as any;
+      return r ? { ts: Number(r.ts), text: String(r.text ?? '') } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Quota snapshots oldest-first. `limit` keeps the latest N matching rows. */
+  getUsageHistory(f: UsageHistoryFilter = {}): UsageHistoryRow[] {
+    if (!this.db) return [];
+    const conds: string[] = [];
+    const params: any[] = [];
+    if (f.account) { conds.push('account = ?'); params.push(f.account); }
+    if (f.provider) { conds.push('provider = ?'); params.push(f.provider); }
+    if (f.label) { conds.push('label = ?'); params.push(f.label); }
+    if (f.sinceMs != null) { conds.push('ts >= ?'); params.push(f.sinceMs); }
+    if (f.untilMs != null) { conds.push('ts <= ?'); params.push(f.untilMs); }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const cap = f.limit != null ? Math.max(1, Math.min(100000, Math.floor(f.limit))) : 0;
+    try {
+      const sql = cap
+        ? `SELECT * FROM (SELECT id, ts, account, provider, label, used, limit_value, pct, resets_at
+             FROM usage_history ${where} ORDER BY id DESC LIMIT ?) ORDER BY ts ASC, id ASC`
+        : `SELECT id, ts, account, provider, label, used, limit_value, pct, resets_at
+             FROM usage_history ${where} ORDER BY ts ASC, id ASC`;
+      const rows = this.db.prepare(sql).all(...params, ...(cap ? [cap] : [])) as any[];
+      return rows.map((r) => ({
+        id: Number(r.id), ts: Number(r.ts), account: String(r.account),
+        provider: String(r.provider ?? ''), label: String(r.label ?? ''),
+        used: Number(r.used) || 0, limit: Number(r.limit_value) || 0,
+        pct: Number(r.pct) || 0, resetsAt: r.resets_at ?? null,
+      }));
+    } catch {
+      return [];
     }
   }
 
@@ -499,7 +654,7 @@ export class RequestLog {
   reset(): void {
     if (!this.db) return;
     try {
-      this.db.exec('DELETE FROM requests; DELETE FROM counters; DELETE FROM quotas;');
+      this.db.exec('DELETE FROM requests; DELETE FROM counters; DELETE FROM quotas; DELETE FROM usage_history; DELETE FROM usage_cache;');
     } catch {}
   }
 }

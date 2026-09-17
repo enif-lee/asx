@@ -12,7 +12,7 @@ Frontend + backend. Cognition/Windsurf **Connect-RPC**. 두 방향의 와이어�
 - Devin CLI는 `credentials.toml`의 `api_server_url` + `WINDSURF_API_SERVER_URL`로 서버를 돌린다. 게이트웨이를 그 URL로 주면 CLI는 `/exa.*`를 그대로 친다. Chat Completions로 번역하지 않는다.
 - 공식 proto 파일은 공개되어 있지 않다. **upstream chat** 은 2026-09-14에 호스트 CLI `devin 3000.10.21` 트래픽을 로컬 포워더로 캡처해 필드 번호를 확정했다 (`src/proxy/adapters/devin.ts` 헤더 주석).
 - 언프레임 `Content-Type: application/json` → HTTP **415**.
-- `application/connect+json` → HTTP 200이지만 **모든 모델**에 Connect trailer `resource_exhausted: an internal error occurred`가 온다. `asx list -u`의 Devin 쿼터와 무관하다. JSON chat은 정식 경로가 아니다.
+- `application/connect+json` → HTTP 200이지만 **모든 모델**에 Connect trailer `resource_exhausted: an internal error occurred`가 온다. `asx usage`의 Devin 쿼터와 무관하다. JSON chat은 정식 경로가 아니다.
 - `GetUserStatus` / `GetCliTeamSettings` / `GetCliModelConfigs` / `AssignModel*` 는 로그인 없이 CLI를 띄우기 위한 **synthetic** 응답이다. 실제 추론만 `GetChatMessage` → COMMON → 선택 백엔드.
 - 이미지를 COMMON으로 거의 안 나른다. prompt 메시지는 **구조화된 tool-call 필드**를 가진다: `f2` source enum (1=user/system, 2=assistant, 4=tool), `f6` 반복 ToolCall `{1 id, 2 name, 3 arguments}`, `f7` tool_call_id. 텍스트 `name(args)`로 접어내면 swe-2가 그 패턴을 학습해 몇 턴 뒤 tool_use 대신 텍스트 pseudo-call을 출력하고 조기 end_turn한다 (2026-09-16 재현). 응답 `f6` tool-call은 COMMON `tool_call`로 디코딩하고 CLI로는 같은 필드로 다시 인코딩한다. tool call만 있는 assistant 턴(텍스트 없음)도 버리지 않고 재생한다.
 - CLI가 보내는 `f31` 단말 지문은 생략해도 라이브 PONG이 된다. 서버가 요구하기 시작하면 캡처 값으로 추가한다.

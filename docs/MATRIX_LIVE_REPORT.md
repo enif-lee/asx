@@ -86,7 +86,7 @@
 
 - 증상: `ed.codex` 전 경로 `usage_limit_reached` (Pro 플랜, 리셋까지 수일).
 - 조치: 매트릭스 기본 codex 백엔드를 `ef.codex GPT 5.6 Sol`(사용률 58%)로 변경.
-  `ed.codex`는 코드 문제가 아니므로 어댑터 수정 없음. `asx list -u` 기준 기록.
+  `ed.codex`는 코드 문제가 아니므로 어댑터 수정 없음. `asx usage` 기준 기록.
 - 검증: codex 백엔드 11셀 전부 pong.
 
 ### 4. Claude `/v1/messages` 429 (일시적 레이트리밋 + 하드닝)

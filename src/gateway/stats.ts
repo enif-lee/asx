@@ -14,9 +14,11 @@ import {
   type RequestRow,
   type StatsFilter,
   type TokenTotals,
+  type UsageHistoryFilter,
+  type UsageHistoryRow,
 } from './request-log.js';
 
-export type { DailyTotals, GroupedTotals, RequestRecord, RequestRow, StatsFilter, TokenTotals };
+export type { DailyTotals, GroupedTotals, RequestRecord, RequestRow, StatsFilter, TokenTotals, UsageHistoryFilter, UsageHistoryRow };
 export { RequestLog, setDefaultRequestLog };
 
 export class GatewayStatsManager {
@@ -56,6 +58,25 @@ export class GatewayStatsManager {
   /** Attach real quota windows. Token counters from recordUsage are not a limit. */
   setQuotas(accountName: string, provider: string, quotas: QuotaWindow[]): void {
     this.log.setQuotas(accountName, provider, quotas);
+  }
+
+  /** Record a usage-history snapshot without touching the latest quotas row. */
+  recordUsageSnapshot(accountName: string, provider: string, quotas: QuotaWindow[], now?: number): void {
+    this.log.recordUsageSnapshot(accountName, provider, quotas, now);
+  }
+
+  /** Quota snapshots oldest-first, for `asx usage history/chart` and the API. */
+  getUsageHistory(f: UsageHistoryFilter = {}): UsageHistoryRow[] {
+    return this.log.getUsageHistory(f);
+  }
+
+  /** Raw usage-display text cache for `asx usage` (TTL checked by the caller). */
+  setUsageText(accountName: string, provider: string, text: string, now?: number): void {
+    this.log.setUsageText(accountName, provider, text, now);
+  }
+
+  getUsageText(accountName: string): { ts: number; text: string } | undefined {
+    return this.log.getUsageText(accountName);
   }
 
   getQuotas(accountName: string): QuotaWindow[] | undefined {

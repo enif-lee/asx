@@ -10,7 +10,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | **Backend** | 저장된 프로필 credential로 실제 upstream 추론 API를 호출할 수 있는가 (`BackendAdapter`) |
 | **Models API** | 프로바이더의 모델 카탈로그를 라이브로 가져오는 upstream 엔드포인트 (`refreshBackendChoices`) |
 | **Gateway API** | 게이트웨이(127.0.0.1:8080)에서 해당 프로바이더와 연결되는 로컬 엔드포인트/라우팅 |
-| **Usage Tracking** | 쿼터/사용량 조회 엔드포인트와 윈도우 (`getUsage` / `getQuotas` → `asx list -u`, `/api/usage`) |
+| **Usage Tracking** | 쿼터/사용량 조회 엔드포인트와 윈도우 (`getUsage` / `getQuotas` → `asx usage`, `/api/usage`) |
 
 ## 요약 매트릭스
 

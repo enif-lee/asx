@@ -14,7 +14,7 @@ Store each profile's credential under an isolated Linux user in the Docker vault
 - **Vault-only accounts**: Log in once with `asx login` — each profile is an isolated Linux user in the Docker credential vault. The vault is the only credential store; the host keychain, host config files, and host env vars are never read.
 - **One gateway, any harness**: `asx start` brings up the vault + gateway + menubar; `asx claude` / `asx codex` / `asx cursor` / `asx devin` / … route requests through `http://127.0.0.1:8080` with per-account virtual models (`$profile $name`, e.g. `ed.codex GPT 5.6 Sol`).
 - **Cross-provider models**: Pick another account's model from the gateway list so one harness can talk to Claude, Codex, Grok, Z.AI, Cursor, Devin, and others. Same-schema requests pass through; different wires transcode through COMMON. Tool calling and Codex multi-agent subagents (`spawn_agent`/collab) work across providers.
-- **Usage at a glance**: Live quota bars with `asx list -u` (used fill + window-pace shading). Per-request token stats persist in `stats.sqlite`.
+- **Usage at a glance**: Live quota bars with `asx usage` (used fill + window-pace shading). Per-request token stats persist in `stats.sqlite`, and every usage refresh also appends a quota snapshot so `asx usage history` / `asx usage chart` can plot each account's weekly usage over time.
 - **Safer login management**: Log in inside the isolated vault container; each profile's credential lives only in its own vault home.
 - **Cross-platform installer**: Install from GitHub Releases on macOS, Linux, and Windows.
 
@@ -57,7 +57,7 @@ asx login zai work
 
 # See what's stored + usage + live system state
 asx list
-asx list -u
+asx usage
 
 # Start the full stack (Docker vault + gateway + menubar), then launch a host harness
 asx start
@@ -88,7 +88,10 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 |---------|-------------|
 | `asx start` / `asx stop` / `asx status` | Start, stop, or check the full stack (Docker vault + gateway + macOS menubar app). `status` also reports menubar state. |
 | `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` / `asx cursor` / `asx devin` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. `asx cursor` uses `agent-local` and installs it on first launch if missing. |
-| `asx list [provider] [-u/-d/-v/-s]` | List stored accounts in a compact table. `-u/--usage` shows live quota bars with window-pace shading. `-d/--debug` shows vault credential presence (never content). `-v/--vault` shows the Linux username. `-s/--system` shows the Active marker. |
+| `asx list [provider] [-d/-v/-s]` | List stored accounts in a compact table, sorted by account alias. `-d/--debug` shows vault credential presence (never content). `-v/--vault` shows the Linux username. `-s/--system` shows the Active marker. |
+| `asx usage [provider]` | Live quota bars with window-pace shading per account, sorted by alias (was `asx list -u`). |
+| `asx usage history [--account] [--window] [--from] [--to] [--limit]` | Recorded quota snapshots (newest first). `--from/--to` take `14d`/`24h`/`2w`, an ISO date, or an epoch. |
+| `asx usage chart [--account] [--window] [--from] [--to] [--width] [--height]` | Terminal line chart: x = time, y = usage %, one line per account (default: last 2 days, weekly-ish window per account). |
 | `asx login [provider] [name] [--long-lived] [--vault-user <username>]` | Login and store a profile in the Docker vault (default). `--long-lived` stores a pasted Claude token; `--vault-user` sets a custom Linux username. |
 | `asx rename <from> <to>` | Rename an account. |
 | `asx remove [provider] <name>` (alias: `rm`) | Remove a stored account. |

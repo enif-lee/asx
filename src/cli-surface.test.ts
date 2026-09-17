@@ -27,8 +27,12 @@ describe('asx CLI surface', () => {
     expect(shorts).toContain('-s');
     expect(longs).toContain('--vault');
     expect(longs).toContain('--system');
-    expect(longs).toContain('--usage');
     expect(longs).toContain('--debug');
+    // Usage bars moved to `asx usage`; `asx list` no longer takes --usage.
+    expect(longs).not.toContain('--usage');
+    const usage = program.commands.find((c) => c.name() === 'usage');
+    expect(usage).toBeDefined();
+    expect(usage!.commands.map((c) => c.name())).toEqual(expect.arrayContaining(['history', 'chart']));
     const version = program.options.find((o) => o.long === '--version');
     expect(version).toBeDefined();
     expect(version!.short).toBeFalsy();

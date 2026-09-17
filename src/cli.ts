@@ -4,6 +4,7 @@ import chalk from 'chalk';
 import Table from 'cli-table3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -31,6 +32,8 @@ import { reportHarnessEnsure } from './utils/progress.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
+import { parseQuotaFromUsageText, USAGE_CACHE_TTL_MS } from './gateway/quota-cache.js';
+import { defaultStatsManager } from './gateway/stats.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -46,7 +49,7 @@ function getProviderShortName(provider: string): string {
 }
 
 // Refresh the stored credential if the adapter reports it expired. Best-effort; used
-// automatically before `ls -u`. Returns true if the credential is usable after.
+// automatically before `asx usage`. Returns true if the credential is usable after.
 async function ensureFresh(provider: string, name: string, verbose = false): Promise<boolean> {
   let adapter: any;
   try { adapter = getAdapter(provider); } catch { return true; }
@@ -90,15 +93,12 @@ program
   // Keep `-v` free for `asx list -v` (vault columns). Version is `--version` only.
   .version('0.3.0', '--version');
 
-program
-  .command('list [provider]')
-  .alias('ls')
-  .description('List accounts per provider (or all). -u usage, -d vault status, -v vault, -s active.')
-  .option('-u, --usage', 'Show usage/quota bars for each listed account')
-  .option('-d, --debug', 'Show vault credential status (debug mode)')
-  .option('-v, --vault', 'Show vault Linux user for each account')
-  .option('-s, --system', 'Show Active column')
-  .action(async (provider?: string, opts: { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean } = {}) => {
+interface ListOpts { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean; force?: boolean }
+
+const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+
+/** Shared by `asx list` and `asx usage`: renders the account table; `opts.usage` adds live quota bars. */
+async function runAccountList(provider: string | undefined, opts: ListOpts): Promise<void> {
     let provs: string[] = [];
     let singleName: string | undefined;
 
@@ -131,6 +131,28 @@ program
     const rows: Row[] = [];
     const debugVault: Array<{ p: string; name: string; status: string }> = [];
 
+    // Live-usage loading line: braille spinner + the account currently
+    // fetching, redrawn in place. Skipped entirely off a TTY or when every
+    // account is served from the 5-minute cache.
+    let spinTimer: ReturnType<typeof setInterval> | undefined;
+    let spinFrame = 0;
+    let spinLabel = '';
+    const drawSpinner = () =>
+      process.stdout.write(`\r\x1b[K${chalk.cyan(SPINNER[spinFrame++ % SPINNER.length])} ${chalk.gray(`Loading usage — ${spinLabel}`)}`);
+    const startSpinner = () => {
+      if (!process.stdout.isTTY || spinTimer) return;
+      drawSpinner();
+      spinTimer = setInterval(drawSpinner, 80);
+    };
+    const stopSpinner = () => {
+      if (!spinTimer) return;
+      clearInterval(spinTimer);
+      spinTimer = undefined;
+      process.stdout.write('\r\x1b[K');
+    };
+    let cachedNewest = 0; // newest cache ts served, for the footer hint
+
+    try {
     for (const p of provs) {
       const accts = singleName
         ? listAccounts(p).filter(a => a.name === singleName)
@@ -152,13 +174,29 @@ program
 
         let usage = '';
         if (opts.usage) {
-          try {
-            await ensureFresh(p, a.name, false); // auto-refresh expired token before reading usage
-            const raw = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
-            // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
-            usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
-          } catch {
-            usage = '';
+          const cached = opts.force ? undefined : defaultStatsManager.getUsageText(a.name);
+          if (cached && Date.now() - cached.ts < USAGE_CACHE_TTL_MS) {
+            usage = cached.text;
+            if (cached.ts > cachedNewest) cachedNewest = cached.ts;
+          } else {
+            spinLabel = a.name;
+            startSpinner();
+            try {
+              await ensureFresh(p, a.name, false); // auto-refresh expired token before reading usage
+              const raw = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
+              // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
+              usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+              const nowMs = Date.now();
+              // Persist a snapshot per quota window so `asx usage history/chart`
+              // have data even when the gateway dashboard isn't polling.
+              const qs = usage.split('\n')
+                .map((l) => parseQuotaFromUsageText(l, nowMs))
+                .filter((q): q is NonNullable<typeof q> => q != null);
+              if (qs.length) defaultStatsManager.recordUsageSnapshot(a.name, p, qs, nowMs);
+              if (usage) defaultStatsManager.setUsageText(a.name, p, usage, nowMs);
+            } catch {
+              usage = '';
+            }
           }
         }
 
@@ -172,6 +210,9 @@ program
         });
       }
     }
+    } finally {
+      stopSpinner();
+    }
 
     if (rows.length === 0) {
       if (singleName) console.log(chalk.gray(`No account '${singleName}'.`));
@@ -179,6 +220,9 @@ program
       else console.log(chalk.gray('No accounts found.'));
       return;
     }
+
+    // Default ordering is account-alias alphabetical across providers.
+    rows.sort((a, b) => a.name.localeCompare(b.name));
 
     // Align every quota bar at the same x across the whole table: labels differ
     // in width (`5h:` vs `total:` vs `7d/build:`), so pad each bar line's prefix
@@ -245,12 +289,26 @@ program
       console.log(chalk.gray('  ▒ = elapsed window time (bright usage past the estimate means over pace)'));
     }
 
+    if (opts.usage && cachedNewest) {
+      const mins = Math.max(0, Math.round((Date.now() - cachedNewest) / 60000));
+      console.log(chalk.gray(`  cached values (<5m old, updated ${mins < 1 ? 'just now' : `${mins}m ago`}) — --force to refetch`));
+    }
+
     if (opts.debug) {
       for (const d of debugVault) {
         console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.status}`));
       }
     }
-  });
+}
+
+program
+  .command('list [provider]')
+  .alias('ls')
+  .description('List accounts per provider (or all). -d vault status, -v vault, -s active. Usage bars moved to `asx usage`.')
+  .option('-d, --debug', 'Show vault credential status (debug mode)')
+  .option('-v, --vault', 'Show vault Linux user for each account')
+  .option('-s, --system', 'Show Active column')
+  .action(async (provider?: string, opts: ListOpts = {}) => runAccountList(provider, opts));
 
 // `asx login` always logs in through the Docker credential vault, so there is no
 // host-side login flow. Returns the final account name on success, or null on failure.
@@ -513,6 +571,145 @@ program
     }
     const { isMenubarRunning } = await import('./gateway/menubar.js');
     console.log(chalk.gray(`Menubar: ${isMenubarRunning() ? 'running' : 'stopped'}`));
+  });
+
+const usageCmd = program
+  .command('usage [provider]')
+  .description('Live quota usage bars per account (was `asx ls -u`; cached <5m). Subcommands: history, chart')
+  .option('-f, --force', 'Bypass the 5-minute usage cache and refetch')
+  .action(async (provider?: string, opts: ListOpts = {}) => runAccountList(provider, { ...opts, usage: true }));
+
+interface UsageQueryOpts {
+  account?: string;
+  provider?: string;
+  window?: string;
+  from?: string;
+  to?: string;
+  limit?: string;
+  width?: string;
+  height?: string;
+}
+
+usageCmd
+  .command('history')
+  .description('Print recorded quota snapshots (newest first)')
+  .option('--account <name>', 'Only this account')
+  .option('--provider <p>', 'Only this provider')
+  .option('--window <label>', 'Only this window label (e.g. 7d, 5h, total)')
+  .option('--from <when>', 'Range start: 14d, 24h, 2w, ISO date, or epoch (default: 14d ago)')
+  .option('--to <when>', 'Range end (default: now)')
+  .option('--limit <n>', 'Max rows', '200')
+  .action(async (opts: UsageQueryOpts) => {
+    const { RequestLog } = await import('./gateway/request-log.js');
+    const { parseTimeArg, formatTs } = await import('./cli-usage.js');
+    const now = Date.now();
+    const from = parseTimeArg(opts.from, now) ?? now - 14 * 86_400_000;
+    const to = parseTimeArg(opts.to, now) ?? now;
+    const log = new RequestLog();
+    try {
+      const rows = log.getUsageHistory({
+        account: opts.account, provider: opts.provider, label: opts.window,
+        sinceMs: from, untilMs: to, limit: Number(opts.limit) || undefined,
+      }).reverse(); // table reads newest-first
+      if (!rows.length) {
+        console.log(chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
+        return;
+      }
+      const table = new Table({
+        head: ['Time', 'Account', 'Provider', 'Window', 'Used', 'Resets'].map((h) => chalk.cyan(h)),
+        style: { head: [], border: ['gray'], compact: true, 'padding-left': 1, 'padding-right': 1 },
+      });
+      for (const r of rows) {
+        const used = r.limit > 0 && r.limit !== 100
+          ? `${r.pct.toFixed(1)}% (${r.used}/${r.limit})`
+          : `${r.pct.toFixed(1)}%`;
+        table.push([formatTs(r.ts), r.account, r.provider, r.label, used, r.resetsAt ? formatTs(Date.parse(r.resetsAt)) : '']);
+      }
+      console.log(table.toString());
+    } finally {
+      log.close();
+    }
+  });
+
+usageCmd
+  .command('chart')
+  .description('Line chart of usage % over time — x: time, y: used %, one line per account')
+  .option('--account <name>', 'Only this account')
+  .option('--provider <p>', 'Only this provider')
+  .option('--window <label>', 'Only this window label (default: weekly-ish window per account)')
+  .option('--from <when>', 'Range start: 2d, 24h, 2w, ISO date, or epoch (default: 2d ago)')
+  .option('--to <when>', 'Range end (default: now)')
+  .option('--width <n>', 'Plot columns (default: terminal width)')
+  .option('--height <n>', 'Plot rows', '15')
+  .action(async (opts: UsageQueryOpts) => {
+    const { RequestLog } = await import('./gateway/request-log.js');
+    const { parseTimeArg, formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
+    const now = Date.now();
+    const from = parseTimeArg(opts.from, now) ?? now - 2 * 86_400_000;
+    const to = parseTimeArg(opts.to, now) ?? now;
+    const log = new RequestLog();
+    try {
+      const rows = log.getUsageHistory({
+        account: opts.account, provider: opts.provider, label: opts.window,
+        sinceMs: from, untilMs: to,
+      });
+      const series = buildChartSeries(rows, opts.window);
+      const height = Number(opts.height) || 15;
+      const termW = process.stdout.columns || 80;
+      // Wide terminals split into chart + right-side account panel; narrow
+      // ones keep end-of-line labels. Shrink labels then cap the plot so
+      // nothing wraps.
+      const wide = termW >= 80;
+      const labelSpace = (ls: Array<{ text: string }>) =>
+        Math.max(0, ...ls.map((l) => l.text.length)) + (wide ? 2 : 0); // '■ ' prefix in panel mode
+      const chrome = wide ? 6 : 5; // y gutter (4) + gap before labels/panel
+      let width = Number(opts.width) || termW - 4;
+      let spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+      let labels = spec?.endLabels ?? [];
+      if (spec) {
+        let maxPlot = termW - chrome - labelSpace(labels);
+        if (maxPlot < 20) {
+          labels = labels.map((l) => ({ ...l, text: `${l.name}${Number.isNaN(l.pct) ? '' : ` ${Math.round(l.pct)}%`}` }));
+          maxPlot = termW - chrome - labelSpace(labels);
+        }
+        if (maxPlot < 10) {
+          labels = labels.map((l) => ({ ...l, text: l.name }));
+          maxPlot = termW - chrome - labelSpace(labels);
+        }
+        if (width > maxPlot) {
+          width = Math.max(10, maxPlot);
+          spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+        }
+      }
+      if (!spec) {
+        console.log(chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
+        return;
+      }
+      console.log(chalk.gray(`usage %  ${formatTs(from)} → ${formatTs(to)}`));
+      const [{ createElement }, { render }, { LineGraph }] = await Promise.all([
+        import('react'), import('ink'), import('@pppp606/ink-chart'),
+      ]);
+      // Render into a sink so the frame can be annotated with per-line
+      // end labels (account at the row of each series' last point).
+      let frame = '';
+      const sink = new Writable({
+        write(chunk, _enc, cb) { frame += String(chunk); cb(); },
+      }) as Writable & { columns: number; rows: number };
+      sink.columns = width + 30;
+      sink.rows = 60;
+      const inst = render(createElement(LineGraph as any, spec.props), {
+        stdout: sink as unknown as NodeJS.WriteStream, exitOnCtrlC: false, patchConsole: false,
+      });
+      await new Promise((r) => setTimeout(r, 80)); // let ink paint a frame
+      inst.unmount();
+      await new Promise((r) => setTimeout(r, 20));
+      const output = wide
+        ? renderChartWithPanel(frame, 4 + width, spec.props.height, labels)
+        : annotateChartFrame(frame, spec.props.height, labels);
+      process.stdout.write(output);
+    } finally {
+      log.close();
+    }
   });
 
 const vaultCmd = program

@@ -301,6 +301,31 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    // Quota snapshot history (one row per window per refresh). Powers
+    // `asx usage history|chart`; also usable by dashboard/menubar later.
+    if (req.method === 'GET' && urlPath === '/api/usage/history') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const ts = (k: string): number | undefined => {
+        const v = q.get(k);
+        if (v == null) return undefined;
+        const n = Number(v);
+        if (Number.isFinite(n)) return n;
+        const t = Date.parse(v);
+        return Number.isNaN(t) ? undefined : t;
+      };
+      const rows = stats.getUsageHistory({
+        ...(q.get('account') ? { account: q.get('account') as string } : {}),
+        ...(q.get('provider') ? { provider: q.get('provider') as string } : {}),
+        ...(q.get('window') ? { label: q.get('window') as string } : {}),
+        ...(ts('from') != null ? { sinceMs: ts('from') } : {}),
+        ...(ts('to') != null ? { untilMs: ts('to') } : {}),
+        ...(q.get('limit') ? { limit: Number(q.get('limit')) || 0 } : {}),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rows));
+      return;
+    }
+
     // 5. Desktop / Dashboard REST API: Manual Token Refresh
     if (req.method === 'POST' && urlPath.startsWith('/api/refresh/')) {
       const accountName = decodeURIComponent(urlPath.replace('/api/refresh/', ''));

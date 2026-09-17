@@ -104,6 +104,8 @@ export class GatewayTokenManager {
       });
     }
 
+    // Dashboard + /api/accounts order: account alias alphabetical.
+    result.sort((a, b) => a.accountName.localeCompare(b.accountName));
     return result;
   }
 
