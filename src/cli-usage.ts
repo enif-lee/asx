@@ -100,7 +100,8 @@ export interface UsageChartOptions {
   toMs: number;
   /** Plot columns — one resampled value per column. Default 76. */
   width?: number;
-  /** Plot rows (each row = 5 vertical levels in ink-chart). Default 15. */
+  /** Plot rows (each row = 5 vertical levels in ink-chart). Default 21.
+   *  Snapped up to the nearest 10k+1 so the per-10% y labels space evenly. */
   height?: number;
 }
 
@@ -252,7 +253,10 @@ export function resampleSeries(
  */
 export function buildLineGraphSpec(series: ChartSeries[], opts: UsageChartOptions): UsageChartSpec | null {
   const width = Math.max(10, Math.floor(opts.width ?? 76));
-  const height = Math.max(4, Math.floor(opts.height ?? 15));
+  // ink-chart puts a numeric y label at round((1 - v/max) * (height-1)), so
+  // heights ≡ 1 (mod 10) give the per-10% marks a uniform row gap. The
+  // requested height is a minimum — snap up (15→21, 21→21, 4→11).
+  const height = Math.max(11, Math.ceil((Math.max(4, Math.floor(opts.height ?? 21)) - 1) / 10) * 10 + 1);
   const { fromMs, toMs } = opts;
   const range = toMs - fromMs;
   const drawable = series.filter((s) => s.points.length > 0);

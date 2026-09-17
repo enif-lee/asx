@@ -108,6 +108,18 @@ describe('buildLineGraphSpec', () => {
     expect(spec!.endLabels.map((l) => l.row)).toEqual([0, 5]); // 100% → top row, 50% → middle row
   });
 
+  it('snaps height up to a 10k+1 row count so per-10% y labels space evenly', () => {
+    // ink-chart puts each numeric label at round((1 - v/100) * (h-1)); only
+    // h = 10k+1 gives the 11 marks a uniform row gap (k rows each).
+    const s = [{ name: 'a', label: '7d', points: [{ ts: 0, pct: 1 }] }];
+    const h = (height: number) => buildLineGraphSpec(s, { fromMs: 0, toMs: 100_000, height })!.props.height;
+    expect(h(15)).toBe(21);
+    expect(h(21)).toBe(21);
+    expect(h(22)).toBe(31);
+    expect(h(4)).toBe(11);   // below the minimum uniform height → floor 11
+    expect(h(10.7)).toBe(11);
+  });
+
   it('returns null for empty input or a zero range', () => {
     expect(buildLineGraphSpec([], opts)).toBeNull();
     expect(buildLineGraphSpec(

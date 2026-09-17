@@ -640,7 +640,7 @@ usageCmd
   .option('--from <when>', 'Range start: 2d, 24h, 2w, ISO date, or epoch (default: 2d ago)')
   .option('--to <when>', 'Range end (default: now)')
   .option('--width <n>', 'Plot columns (default: terminal width)')
-  .option('--height <n>', 'Plot rows', '15')
+  .option('--height <n>', 'Plot rows (min height; snaps up so 10% marks space evenly)', '21')
   .action(async (opts: UsageQueryOpts) => {
     const { RequestLog } = await import('./gateway/request-log.js');
     const { parseTimeArg, formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
@@ -654,7 +654,7 @@ usageCmd
         sinceMs: from, untilMs: to,
       });
       const series = buildChartSeries(rows, opts.window);
-      const height = Number(opts.height) || 15;
+      const height = Number(opts.height) || 21;
       const termW = process.stdout.columns || 80;
       // Wide terminals split into chart + right-side account panel; narrow
       // ones keep end-of-line labels. Shrink labels then cap the plot so
