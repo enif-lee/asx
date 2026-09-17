@@ -39,9 +39,19 @@ export async function setupAgentProxyEnv(
   const acct = backendProfile ? getAccountByName(backendProfile) : undefined;
   const backendProvider = acct?.provider || (backendProfile.includes('codex') ? 'codex' : undefined);
   const virtuals = visibleVirtualModels(buildVirtualModels());
-  const modelIds = backendProfile
-    ? [...virtuals.filter((m) => m.accountName === backendProfile), ...virtuals.filter((m) => m.accountName !== backendProfile)].map((m) => m.id)
-    : virtuals.map((m) => m.id);
+  const ordered = backendProfile
+    ? [...virtuals.filter((m) => m.accountName === backendProfile), ...virtuals.filter((m) => m.accountName !== backendProfile)]
+    : virtuals;
+  // Keep effort/context-window metadata so injected harness configs (codex
+  // models.json, grok config.toml, pi models.json) get per-model values
+  // instead of flat fallbacks.
+  const launchModels = ordered.map((m) => ({
+    id: m.id,
+    model: m.realModel,
+    ...(m.effort ? { effort: m.effort } : {}),
+    ...(m.efforts ? { efforts: m.efforts } : {}),
+    ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+  }));
   const modelAliases = new Map(virtuals.map((m) => [m.id, m.realModel]));
   // Grok's web_search sub-requests need a backend that executes search
   // server-side; only grok accounts do, so pin the aux slot to one if present.
@@ -54,7 +64,7 @@ export async function setupAgentProxyEnv(
     tempDir,
     backendProvider,
     undefined,
-    modelIds,
+    launchModels,
     modelAliases,
     { webSearch: webSearchModel },
   );

@@ -21,10 +21,10 @@ import { splitCursorVariant } from './adapters/cursor-proto.js';
 import { providerFetch } from './http-transport.js';
 import { dlog } from '../utils/log.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
-import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants } from './model-id.js';
+import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants, contextWindowForModelId, KNOWN_MODEL_CONTEXT_WINDOWS } from './model-id.js';
 import { agyOAuthFromCred, resolveAgyProject, fetchCodeAssistModels } from './agy-codeassist.js';
 
-export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants };
+export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants, contextWindowForModelId, KNOWN_MODEL_CONTEXT_WINDOWS };
 
 export interface BackendChoice {
   id: string;        // shown to the agent / picker — unique base model, not an effort variant

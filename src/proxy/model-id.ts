@@ -217,3 +217,60 @@ export function canonicalizeModelId(id: string): string {
   }
   return s;
 }
+
+/**
+ * Token context windows for model ids whose provider catalogs do not report
+ * one. Only values that differ from the 200k fallback belong here — matching
+ * is normalize-then-exact, then longest prefix on a `-` boundary so e.g.
+ * `gemini-3-pro-high` resolves via `gemini`. Conservative on purpose: an
+ * understated window just compacts earlier; an overstated one overflows.
+ */
+export const KNOWN_MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
+  // OpenAI codex-line slugs observed in Codex's own models catalog.
+  'gpt-5': 272_000,
+  'gpt-5.5': 272_000,
+  'gpt-5.6-sol': 272_000,
+  'gpt-5.6-terra': 272_000,
+  'gpt-5.6-luna': 272_000,
+  'gpt-6-astra': 272_000,
+  'gpt-reserve': 272_000,
+  'codex-auto-review': 272_000,
+  'grok-4': 256_000,
+  'kimi-k2': 256_000,
+  'kimi-k2-5-1m': 1_000_000,
+  'gemini': 1_000_000,
+  'deepseek': 128_000,
+  'glm-4': 128_000,
+  // Z.AI's long-context variants (dash and dotted spellings both appear).
+  'glm-5-2-1m': 1_000_000,
+  'glm-5.2-1m': 1_000_000,
+};
+
+/**
+ * Best-known token window for an upstream model id (NOT a presented/virtual
+ * label like "p.devin SWE 2" — resolve through the alias first). Normalizes:
+ * lowercase, `[x]` → `-x` (keeps the 1m marker), `_`/spaces → `-`, then strips
+ * effort suffixes. Exact match first, then longest prefix on a `-`/`.` boundary
+ * so `gemini-3-pro-high` resolves via `gemini` and `glm-4.5` via `glm-4`.
+ * Returns undefined when nothing is known — callers apply their own fallback.
+ */
+export function contextWindowForModelId(id: string | undefined | null): number | undefined {
+  if (!id) return undefined;
+  const norm = stripEffortRouting(
+    String(id).trim().toLowerCase()
+      .replace(/\[([^\]]+)\]/g, '-$1')
+      .replace(/[\s_]+/g, '-'),
+  );
+  if (!norm) return undefined;
+  const exact = KNOWN_MODEL_CONTEXT_WINDOWS[norm];
+  if (exact) return exact;
+  let best: number | undefined;
+  let bestLen = 0;
+  for (const key of Object.keys(KNOWN_MODEL_CONTEXT_WINDOWS)) {
+    if (key.length > bestLen && norm.startsWith(key) && '-.'.includes(norm[key.length] ?? '')) {
+      best = KNOWN_MODEL_CONTEXT_WINDOWS[key];
+      bestLen = key.length;
+    }
+  }
+  return best;
+}

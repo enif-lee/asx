@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { dlog } from '../utils/log.js';
-import { backendChoices, refreshBackendChoices } from './models.js';
-import { slugPresentedModelId } from './model-id.js';
+import { backendChoices, refreshBackendChoices, type BackendChoice } from './models.js';
+import { slugPresentedModelId, contextWindowForModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
 import {
   isAsxScratchPath,
@@ -34,6 +34,18 @@ export interface InjectAuxModels {
   webSearch?: string;
 }
 
+/**
+ * Picker rows to inject. Plain ids still work; objects carry the provider's
+ * real upstream id (`model`) plus effort / context-window metadata so
+ * harness configs get per-model values instead of flat fallbacks.
+ */
+export type InjectModel = string | (Partial<BackendChoice> & { id: string });
+
+/** Catalog value → known table on the upstream id → flat 200k. */
+function injectContextWindow(c: BackendChoice): number {
+  return c.contextWindow ?? contextWindowForModelId(c.model) ?? 200_000;
+}
+
 export async function injectProxyEndpoint(
   sourceProvider: string,
   env: NodeJS.ProcessEnv,
@@ -41,7 +53,7 @@ export async function injectProxyEndpoint(
   tmpDir?: string,
   backendProvider?: string,
   backendCredential?: string,
-  modelIds?: string[],
+  modelIds?: InjectModel[],
   modelAliases?: Map<string, string>,
   auxModels?: InjectAuxModels,
 ): Promise<void> {
@@ -50,18 +62,20 @@ export async function injectProxyEndpoint(
   if (backendCredential) {
     await refreshBackendChoices(backend, { credential: backendCredential });
   }
-  const choices = (modelIds && modelIds.length > 0)
-    ? modelIds.map((id) => ({ id, model: id }))
+  const choices: BackendChoice[] = (modelIds && modelIds.length > 0)
+    ? modelIds.map((m) => typeof m === 'string'
+        ? { id: m, model: modelAliases?.get(m) || m }
+        : { ...m, model: m.model || modelAliases?.get(m.id) || m.id })
     : backendChoices(backend);
 
   if (prov === 'codex') {
-    await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id), modelAliases);
+    await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices, modelAliases);
   } else if (prov.includes('claude')) {
     await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir);
   } else if (prov === 'grok') {
-    await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id), auxModels);
+    await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices, auxModels);
   } else if (prov === 'pi') {
-    await injectPiProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
+    await injectPiProxy(tmpDir, proxyBaseUrl, env, choices);
   } else if (prov === 'agy' || prov === 'gemini') {
     await injectAgyProxy(tmpDir, proxyBaseUrl, env, choices.map((c) => c.id));
   } else if (prov === 'cursor' || prov === 'cursor-agent') {
@@ -71,7 +85,7 @@ export async function injectProxyEndpoint(
   }
 }
 
-async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[], modelAliases?: Map<string, string>) {
+async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: BackendChoice[], modelAliases?: Map<string, string>) {
   const userHome = resolveUserHarnessHome(env, 'CODEX_HOME', '.codex');
   let codexHome = env.CODEX_HOME as string | undefined;
   if (!codexHome && tmpDir) {
@@ -87,7 +101,8 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   const cfgPath = path.join(codexHome, 'config.toml');
   const catalogPath = path.join(codexHome, 'models.json');
   const providerId = 'asx-proxy';
-  const model = models[0] || 'asx-proxy';
+  const model = models[0]?.id || 'asx-proxy';
+  const modelWindow = models[0] ? injectContextWindow(models[0]) : 200_000;
   const base = proxyBaseUrl.replace(/\/+$/, '');
   env.ASX_PROXY_API_KEY = env.ASX_PROXY_API_KEY || 'asx-proxy-dummy';
 
@@ -97,8 +112,8 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
       model: q(model),
       model_provider: q(providerId),
       model_catalog_json: q(catalogPath),
-      model_context_window: '200000',
-      model_auto_compact_token_limit: '160000',
+      model_context_window: String(modelWindow),
+      model_auto_compact_token_limit: String(Math.floor(modelWindow * 0.8)),
       model_supports_reasoning_summaries: 'false',
       model_reasoning_summary: q('none'),
       // Print/TUI analysis must be able to read the cwd without -b.
@@ -118,13 +133,19 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   });
 
   try {
-    const entries = models.map((m, i) => codexModelInfo(m, i, { provider: providerId, hidden: false }));
+    const entries = models.map((c, i) => codexModelInfo(c.id, i, {
+      provider: providerId,
+      hidden: false,
+      effort: c.effort,
+      efforts: c.efforts,
+      contextWindow: c.contextWindow ?? contextWindowForModelId(c.model),
+    }));
     // Hidden aliases keyed by the real model slug so spawn_agent's
     // "Unknown model" validation accepts canonical ids (e.g. `gpt-5.6-terra`)
     // the model invents, without polluting the /model picker.
-    const seen = new Set(models);
-    for (const m of models) {
-      const real = modelAliases?.get(m);
+    const seen = new Set(models.map((c) => c.id));
+    for (const c of models) {
+      const real = modelAliases?.get(c.id);
       if (real && !seen.has(real)) {
         seen.add(real);
         entries.push(codexModelInfo(real, entries.length, { provider: providerId, hidden: true, visibility: 'hide' }));
@@ -261,7 +282,7 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   env.OPENAI_BASE_URL = proxyBaseUrl;
 }
 
-async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: string[], auxModels?: InjectAuxModels) {
+async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string, env: NodeJS.ProcessEnv, models: BackendChoice[], auxModels?: InjectAuxModels) {
   const userHome = resolveUserHarnessHome(env, 'GROK_HOME', '.grok');
   let grokHome = env.GROK_HOME as string | undefined;
   if (!grokHome && tmpDir) {
@@ -280,18 +301,19 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
   // Copy user config.toml then pin virtual models. grok 1.0 always lists
   // first-party grok-4.6 / grok-4.5; those ignore [model.*] overlays and hit
   // cli-chat-proxy with session auth. allowed_models blocks that path.
-  const list = models.length ? models : ['asx-proxy'];
+  const list: BackendChoice[] = models.length ? models : [{ id: 'asx-proxy', model: 'asx-proxy' }];
+  const ids = list.map((c) => c.id);
   const q = (s: string) => JSON.stringify(s);
   // Header inner name is model."id" — q(m) already includes the quotes.
   const modelTables: Record<string, Record<string, string>> = {};
-  for (const m of list) {
-    modelTables[`model.${q(m)}`] = {
-      model: q(m),
+  for (const c of list) {
+    modelTables[`model.${q(c.id)}`] = {
+      model: q(c.id),
       base_url: q(`${base}/v1`),
-      name: q(m),
+      name: q(c.id),
       api_backend: q('chat_completions'),
       api_key: q('asx-proxy-dummy'),
-      context_window: '200000',
+      context_window: String(injectContextWindow(c)),
     };
   }
 
@@ -299,21 +321,21 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
   const configContent = overlayToml(readTextIfExists(cfgPath), {
     tables: {
       models: {
-        default: q(list[0]),
-        allowed_models: `[${list.map(q).join(', ')}]`,
+        default: q(ids[0]),
+        allowed_models: `[${ids.map(q).join(', ')}]`,
         // Title/recap/search/fork otherwise keep first-party grok-4.x and
         // hit cli-chat-proxy without auth — that aborts the session after turn 1.
-        session_summary: q(list[0]),
+        session_summary: q(ids[0]),
         // web_search is a server-side tool: grok posts to {base}/v1/responses
         // and expects web_search_call items back. Non-grok backends cannot
         // execute it, so prefer a grok-backed virtual model when one exists.
-        web_search: q(auxModels?.webSearch || list[0]),
-        image_description: q(list[0]),
-        prompt_suggestion: q(list[0]),
+        web_search: q(auxModels?.webSearch || ids[0]),
+        image_description: q(ids[0]),
+        prompt_suggestion: q(ids[0]),
       },
       ui: {
         permission_mode: q('always-approve'),
-        fork_secondary_model: q(list[0]),
+        fork_secondary_model: q(ids[0]),
         // Ghost-text completions after every turn hit the same thinking
         // model and come back content-empty → Grok "Empty response".
         prompt_suggestions: 'false',
@@ -325,7 +347,7 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
   try {
     fs.writeFileSync(cfgPath, configContent, { mode: 0o600 });
     dlog(`[asx-proxy] Injected Grok config at ${cfgPath}`);
-    dlog(`[asx-proxy] base_url=${base} models=[${list.join(', ')}]`);
+    dlog(`[asx-proxy] base_url=${base} models=[${ids.join(', ')}]`);
   } catch (e: any) {
     dlog('[asx proxy] failed to inject grok config.toml:', e?.message || e);
   }
@@ -339,7 +361,7 @@ async function injectPiProxy(
   tmpDir: string | undefined,
   proxyBaseUrl: string,
   env: NodeJS.ProcessEnv,
-  models: string[],
+  models: BackendChoice[],
 ): Promise<void> {
   const userHome = resolveUserHarnessHome(env, 'PI_CODING_AGENT_DIR', path.join('.pi', 'agent'));
   let agentDir = env.PI_CODING_AGENT_DIR as string | undefined;
@@ -354,8 +376,8 @@ async function injectPiProxy(
   // Pi openai-completions clients append paths like /chat/completions to baseUrl;
   // ASX proxy serves those under /v1/… so baseUrl must include /v1.
   const baseUrl = `${base}/v1`;
-  const list = models.length ? models : ['asx-proxy'];
-  const defaultModel = list[0];
+  const list: BackendChoice[] = models.length ? models : [{ id: 'asx-proxy', model: 'asx-proxy' }];
+  const defaultModel = list[0].id;
 
   const modelsDoc = {
     providers: {
@@ -369,12 +391,12 @@ async function injectPiProxy(
           supportsReasoningEffort: false,
           supportsUsageInStreaming: false,
         },
-        models: list.map((id) => ({
-          id,
-          name: id,
+        models: list.map((c) => ({
+          id: c.id,
+          name: c.id,
           reasoning: false,
           input: ['text'],
-          contextWindow: 200000,
+          contextWindow: injectContextWindow(c),
           maxTokens: 16384,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         })),
@@ -396,7 +418,7 @@ async function injectPiProxy(
       fs.writeFileSync(authPath, '{}\n', { mode: 0o600 });
     }
     dlog(`[asx-proxy] Injected Pi models.json at ${modelsPath}`);
-    dlog(`[asx-proxy] baseUrl=${baseUrl} defaultModel=${defaultModel} models=[${list.join(', ')}]`);
+    dlog(`[asx-proxy] baseUrl=${baseUrl} defaultModel=${defaultModel} models=[${list.map((c) => c.id).join(', ')}]`);
   } catch (e: any) {
     dlog('[asx proxy] failed to inject pi models.json:', e?.message || e);
   }

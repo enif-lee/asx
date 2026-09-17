@@ -39,4 +39,7 @@ export interface VirtualModelInfo {
   provider: string;
   realModel: string;
   displayName: string;
+  effort?: string;        // provider-reported default effort
+  efforts?: readonly string[]; // effort levels the model actually accepts
+  contextWindow?: number; // catalog-provided token window when known
 }

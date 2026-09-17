@@ -12,6 +12,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
 import { responsesUsage } from '../usage-events.js';
 import { resolveChoice, normalizeDevinEffort } from '../models.js';
+import { contextWindowForModelId } from '../model-id.js';
 import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
 import { decodeJwtClaims } from '../../utils/jwt.js';
 
@@ -564,20 +565,8 @@ function codexLevelsForEfforts(efforts?: readonly string[]) {
   });
 }
 
-// Per-model context windows observed in Codex's own models_cache.json. Only slugs
-// seen in the real catalog are listed; everything else falls back to the default.
-const CODEX_KNOWN_CONTEXT_WINDOWS: Record<string, number> = {
-  'gpt-5.5': 272000,
-  'gpt-5.6-sol': 272000,
-  'gpt-5.6-terra': 272000,
-  'gpt-5.6-luna': 272000,
-  'gpt-6-astra': 272000,
-  'gpt-reserve': 272000,
-  'codex-auto-review': 272000,
-};
-
 export function codexModelInfo(slug: string, priority = 0, opts: { effort?: string; efforts?: readonly string[]; provider?: string; hidden?: boolean; visibility?: 'list' | 'hide'; contextWindow?: number } = {}) {
-  const contextWindow = opts.contextWindow ?? CODEX_KNOWN_CONTEXT_WINDOWS[slug] ?? 200000;
+  const contextWindow = opts.contextWindow ?? contextWindowForModelId(slug) ?? 200000;
   const levels = codexLevelsForEfforts(opts.efforts);
   const defaultLevel = opts.effort && levels.some((l) => (normalizeDevinEffort(l.effort) || l.effort) === (normalizeDevinEffort(opts.effort) || opts.effort))
     ? opts.effort

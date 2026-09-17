@@ -1,6 +1,6 @@
 import { listAccounts, getActive } from '../storage/account-store.js';
 import { readVaultCredential } from '../docker/credentials.js';
-import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId, splitEffortSuffix, slugPresentedModelId } from '../proxy/models.js';
+import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId, splitEffortSuffix, slugPresentedModelId, type BackendChoice } from '../proxy/models.js';
 import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
 import { isModelEnabled } from './model-catalog.js';
@@ -64,10 +64,10 @@ export function sortVirtualModelsByLabel(models: VirtualModelInfo[]): VirtualMod
   return [...models].sort((a, b) => comparePresentedLabel(a.id, b.id) || a.realModel.localeCompare(b.realModel, 'en-US'));
 }
 
-export function getProviderChoices(provider: string): Array<{ id: string; name?: string }> {
+export function getProviderChoices(provider: string): BackendChoice[] {
   const choices = backendChoices(provider);
   return choices.map((c) => ({
-    id: c.id,
+    ...c,
     name: c.name && c.name !== c.id ? c.name : humanModelName(c.model || c.id, c.name),
   }));
 }
@@ -97,7 +97,7 @@ export function defaultHarnessProfile(): string {
 
 export function buildVirtualModelsFrom(
   accounts: Array<{ name: string; provider: string }>,
-  choicesFor: (provider: string) => Array<{ id: string; name?: string }> = getProviderChoices,
+  choicesFor: (provider: string) => Array<Pick<BackendChoice, 'id'> & Partial<BackendChoice>> = getProviderChoices,
 ): VirtualModelInfo[] {
   const models: VirtualModelInfo[] = [];
   const used = new Set<string>();
@@ -117,6 +117,9 @@ export function buildVirtualModelsFrom(
         provider: acct.provider,
         realModel,
         displayName: id,
+        ...(c.effort ? { effort: c.effort } : {}),
+        ...(c.efforts ? { efforts: c.efforts } : {}),
+        ...(c.contextWindow ? { contextWindow: c.contextWindow } : {}),
       });
     }
   }

@@ -143,6 +143,19 @@ describe('presented model labels', () => {
     });
   });
 
+  it('preserves effort and context-window metadata on virtual models', () => {
+    const models = buildVirtualModelsFrom(
+      [{ name: 'p.devin', provider: 'devin' }],
+      () => [{ id: 'swe-2', model: 'swe-2-high', efforts: ['low', 'medium', 'high'], contextWindow: 256000 }],
+    );
+    expect(models[0]).toMatchObject({
+      id: 'p.devin SWE 2',
+      realModel: 'swe-2',
+      efforts: ['low', 'medium', 'high'],
+      contextWindow: 256000,
+    });
+  });
+
   it('hides catalog-disabled models from the picker list', () => {
     const models = buildVirtualModelsFrom(
       [{ name: 'ed.codex', provider: 'codex' }],

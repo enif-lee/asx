@@ -319,6 +319,61 @@ default = "grok-4.6"
     }
   });
 
+  it('carries per-model effort and context-window metadata into codex/grok/pi configs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-meta-'));
+    const models = [
+      { id: 'p.devin SWE 2', model: 'swe-2', efforts: ['low', 'medium', 'high'] },
+      { id: 'ef.codex GPT 5.6 Sol', model: 'gpt-5.6-sol', contextWindow: 272000 },
+      { id: 'p.grok Grok 4.5', model: 'grok-4.5' },
+    ];
+    try {
+      const cenv: NodeJS.ProcessEnv = {};
+      await injectProxyEndpoint('codex', cenv, 'http://127.0.0.1:4242', path.join(tmp, 'cod'), 'devin', undefined, models);
+      const catalog = JSON.parse(fs.readFileSync(path.join(cenv.CODEX_HOME!, 'models.json'), 'utf8'));
+      const swe = catalog.models.find((m: any) => m.slug === 'p.devin SWE 2');
+      expect(swe.context_window).toBe(200000);
+      expect(swe.supported_reasoning_levels.map((l: any) => l.effort)).toEqual(['low', 'medium', 'high']);
+      const sol = catalog.models.find((m: any) => m.slug === 'ef.codex GPT 5.6 Sol');
+      expect(sol.context_window).toBe(272000);
+      const grokRow = catalog.models.find((m: any) => m.slug === 'p.grok Grok 4.5');
+      expect(grokRow.context_window).toBe(256000);
+      const cfg = fs.readFileSync(path.join(cenv.CODEX_HOME!, 'config.toml'), 'utf8');
+      expect(cfg).toContain('model_context_window = 200000');
+      expect(cfg).toContain('model_auto_compact_token_limit = 160000');
+
+      const genv: NodeJS.ProcessEnv = {};
+      await injectProxyEndpoint('grok', genv, 'http://127.0.0.1:4242', path.join(tmp, 'grk'), 'grok', undefined, models);
+      const gcfg = fs.readFileSync(path.join(genv.GROK_HOME!, 'config.toml'), 'utf8');
+      expect(gcfg).toContain('[model."p.grok Grok 4.5"]');
+      expect(gcfg).toMatch(/model\."p\.grok Grok 4\.5"\][^[]*context_window = 256000/);
+      expect(gcfg).toMatch(/model\."p\.devin SWE 2"\][^[]*context_window = 200000/);
+
+      const penv: NodeJS.ProcessEnv = {};
+      await injectProxyEndpoint('pi', penv, 'http://127.0.0.1:4242', path.join(tmp, 'pi'), 'grok', undefined, models);
+      const piModels = JSON.parse(fs.readFileSync(path.join(penv.PI_CODING_AGENT_DIR!, 'models.json'), 'utf8'));
+      const rows = piModels.providers['asx-proxy'].models;
+      expect(rows.find((m: any) => m.id === 'ef.codex GPT 5.6 Sol').contextWindow).toBe(272000);
+      expect(rows.find((m: any) => m.id === 'p.grok Grok 4.5').contextWindow).toBe(256000);
+      expect(rows.find((m: any) => m.id === 'p.devin SWE 2').contextWindow).toBe(200000);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('derives the codex config context window from the first injected model', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-win-'));
+    try {
+      const env: NodeJS.ProcessEnv = {};
+      await injectProxyEndpoint('codex', env, 'http://127.0.0.1:4242', tmp, 'codex', undefined,
+        [{ id: 'ef.codex GPT 5.6 Sol', model: 'gpt-5.6-sol', contextWindow: 272000 }]);
+      const cfg = fs.readFileSync(path.join(env.CODEX_HOME!, 'config.toml'), 'utf8');
+      expect(cfg).toContain('model_context_window = 272000');
+      expect(cfg).toContain('model_auto_compact_token_limit = 217600');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('writes isolated Devin credentials.toml aimed at the gateway', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-inject-devin-'));
     const env: NodeJS.ProcessEnv = {};

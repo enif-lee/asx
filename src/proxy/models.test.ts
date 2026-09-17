@@ -21,6 +21,7 @@ import {
   restoreDevinWireModel,
   slugPresentedModelId,
   modelCacheFilePath,
+  contextWindowForModelId,
 } from './models.js';
 
 const ENV = ['ASX_CODEX_MODELS', 'ASX_GROK_MODELS', 'ASX_ZAI_MODELS', 'ASX_CLAUDE_MODELS', 'ASX_MODELS_CONFIG', 'ASX_MODEL_CACHE'];
@@ -609,5 +610,20 @@ describe('refreshBackendChoices — Claude / Codex / Grok / ZAI cache', () => {
     });
     expect(glm.map((x) => x.id)[0]).toBe('glm-5.2');
     expect(backendChoices('zai').map((x) => x.id)[0]).toBe('glm-5.2');
+  });
+});
+
+describe('contextWindowForModelId', () => {
+  it('resolves known upstream ids through normalization', () => {
+    expect(contextWindowForModelId('gpt-5.6-sol')).toBe(272000);
+    expect(contextWindowForModelId('gpt-5-6-sol-high-priority')).toBe(272000);
+    expect(contextWindowForModelId('grok-4.5')).toBe(256000);
+    expect(contextWindowForModelId('gemini-3-pro-high')).toBe(1000000);
+    expect(contextWindowForModelId('kimi-k2-5-1m')).toBe(1000000);
+    expect(contextWindowForModelId('kimi-k2-5[1m]')).toBe(1000000);
+    expect(contextWindowForModelId('glm-4.5')).toBe(128000);
+    expect(contextWindowForModelId('swe-2')).toBeUndefined();
+    expect(contextWindowForModelId('p.devin SWE 2')).toBeUndefined();
+    expect(contextWindowForModelId(undefined)).toBeUndefined();
   });
 });
