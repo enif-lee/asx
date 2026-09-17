@@ -12,6 +12,7 @@ export const HARNESS_AUTH_FILES = [
   '.credentials.json',
   'credentials.toml',
   'oauth_creds.json',
+  'antigravity-oauth-token',
 ] as const;
 
 /**

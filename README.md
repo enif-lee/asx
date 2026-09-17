@@ -122,7 +122,7 @@ More providers can be added easily via the adapter pattern.
   - Grok: container `~/.grok/credentials.json`.
   - Cursor: container `~/.config/cursor/auth.json`.
   - Devin: container `~/.local/share/devin/credentials.toml`.
-  - Antigravity: container `~/.gemini/oauth_creds.json`.
+  - Antigravity: container `~/.gemini/antigravity-cli/antigravity-oauth-token` (OAuth) 또는 `~/.gemini/oauth_creds.json` (API key).
   - Pi: container credential injected via `PI_AUTH_JSON`.
   - ZAI: no native agent state; asx stores the API key in the vault.
 - `list -s` shows the Active marker for the selected account.

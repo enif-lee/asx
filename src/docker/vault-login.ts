@@ -72,7 +72,10 @@ export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
   else if (p === 'codex') {
     if (!cmd?.length) cmd = ['codex', 'login', '--device-auth'];
     else if (cmd.length === 1) cmd = [cmd[0], 'login', '--device-auth'];
-  } else if (p === 'agy') cmd = cmd?.length ? cmd : ['agy', 'auth', 'login'];
+  // agy has no auth/login subcommand: bare `agy` opens the TUI, which shows a
+  // login selector (Google OAuth / Google Cloud project) when unauthenticated.
+  // The OAuth flow prints a URL and accepts a pasted code — no browser needed.
+  } else if (p === 'agy') cmd = cmd?.length ? cmd : ['agy'];
   else if (p === 'cursor') cmd = cmd?.length ? cmd : ['cursor-agent', 'login'];
 
   if (!cmd || cmd.length === 0) {

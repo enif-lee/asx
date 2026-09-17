@@ -63,7 +63,7 @@ export const agyAdapter: ProviderAdapter = {
 
     const data = parseJson(raw);
     if (data && typeof data === 'object') {
-      const expiry = data.token?.expiry || data.expiry_date;
+      const expiry = data.token?.expiry || data.expiry || data.expiry_date;
       const expStr = expiry ? new Date(expiry).toLocaleTimeString() : 'active';
       return `Google OAuth (exp: ${expStr})`;
     }

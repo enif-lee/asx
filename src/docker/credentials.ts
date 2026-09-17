@@ -61,12 +61,33 @@ function claudeCredCandidates(username: string): string[] {
   ];
 }
 
+/**
+ * agy (Antigravity CLI ≥1.2) stores its OAuth token via file token storage at
+ * `.gemini/antigravity-cli/antigravity-oauth-token` (no keyring/D-Bus in the
+ * vault container). `.gemini/oauth_creds.json` is where `asx login` writes
+ * API-key credentials — the agy CLI never reads it.
+ */
+function agyCredCandidates(username: string): string[] {
+  const home = path.join(vaultHomeRoot(), username);
+  return [
+    path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    path.join(home, '.gemini', 'oauth_creds.json'),
+  ];
+}
+
 export async function readVaultCredential(username: string, provider: string): Promise<string | null> {
   const filePath = getProviderCredPath(username, provider);
 
   if (isInVaultContainer()) {
     if (provider.toLowerCase() === 'claude') {
       for (const cand of claudeCredCandidates(username)) {
+        const hit = await readLocalFile(cand);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (provider.toLowerCase() === 'agy' || provider.toLowerCase() === 'gemini') {
+      for (const cand of agyCredCandidates(username)) {
         const hit = await readLocalFile(cand);
         if (hit) return hit;
       }
@@ -85,6 +106,16 @@ export async function readVaultCredential(username: string, provider: string): P
 
   if (provider.toLowerCase() === 'claude') {
     for (const cand of ['.claude/.credentials.json', '.claude.json', '.claude/credentials.json']) {
+      const fRes = await execInVault(['cat', path.posix.join('/home', username, cand)], { user: username });
+      if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
+        return fRes.stdout.trim();
+      }
+    }
+    return null;
+  }
+
+  if (provider.toLowerCase() === 'agy' || provider.toLowerCase() === 'gemini') {
+    for (const cand of ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/oauth_creds.json']) {
       const fRes = await execInVault(['cat', path.posix.join('/home', username, cand)], { user: username });
       if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
         return fRes.stdout.trim();

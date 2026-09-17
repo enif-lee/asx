@@ -109,7 +109,7 @@ grok   -> .grok/credentials.json (fallback auth.json)
 cursor -> .config/cursor/auth.json (fallback .cursor/auth.json)
 devin  -> .local/share/devin/credentials.toml
 pi     -> .pi/credentials.json
-agy    -> .gemini/oauth_creds.json
+agy    -> .gemini/antigravity-cli/antigravity-oauth-token (fallback .gemini/oauth_creds.json)
 zai    -> .zai/credentials.json
 other  -> .<provider>/credentials.json
 ```
@@ -241,7 +241,7 @@ Devin credentials live in the container at `/home/<user>/.local/share/devin/cred
 
 ### Antigravity (agy)
 
-Antigravity credentials live in the container at `/home/<user>/.gemini/oauth_creds.json` (or an API key stored there). `asx login agy` prompts for a Gemini API key and writes it into the vault. The vault OAuth plan can also run `agy auth login` inside the container when that path is used.
+Antigravity credentials live in the container at `/home/<user>/.gemini/antigravity-cli/antigravity-oauth-token` (the CLI file token storage — no keyring/D-Bus in the vault) or `/home/<user>/.gemini/oauth_creds.json` (API key written by `asx login`). `asx login agy` runs bare `agy` interactively — the TUI shows a login selector (Google OAuth / Google Cloud project) when unauthenticated; there is no `agy auth login` subcommand. The OAuth flow prints a URL and accepts a pasted code, so no browser is needed inside the container.
 
 ### Pi
 

@@ -157,9 +157,9 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | Backend | `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:streamGenerateContent?alt=sse`. 인증: OAuth `access_token`이면 Bearer, 아니면 `x-goog-api-key` |
 | Models API | `GET https://generativelanguage.googleapis.com/v1beta/models` (`?key=` 또는 Bearer). `generateContent` 지원 모델만 필터. 기본값: `gemini-2.5-pro`, `2.5-flash`, `2.0-flash`, `1.5-pro` |
 | Usage | ❌ 쿼터 API 없음 — `getUsage`는 세션 정보만 표시(Google OAuth token expiry 또는 마스킹된 API key). `getQuotas` 없음 |
-| Credential | **vault-only**: `/home/<u>/.gemini/oauth_creds.json` (OAuth) 또는 API key. host Keychain/파일/env는 읽지 않음 |
+| Credential | **vault-only**: `/home/<u>/.gemini/antigravity-cli/antigravity-oauth-token` (OAuth) 또는 `/home/<u>/.gemini/oauth_creds.json` (API key). host Keychain/파일/env는 읽지 않음 |
 | Refresh | `isExpired` 항상 false; `refresh` 미구현 |
-| Vault login | `agy auth login` (대화형, 종료 후 `oauth_creds.json` capture) 또는 host API-key 프롬프트 (`curl -fsSL https://antigravity.google/cli/install.sh | bash`) |
+| Vault login | bare `agy` 대화형 TUI — 미인증 시 "Select login method" 표시 → Google OAuth 선택 → URL + 코드 붙여넣기 (브라우저 불필요). `agy auth login` 서브커맨드는 없음. 종료 후 `antigravity-oauth-token` capture |
 
 ### Devin (`devin`)
 

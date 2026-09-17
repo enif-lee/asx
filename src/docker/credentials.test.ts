@@ -94,6 +94,37 @@ describe('in-container vault credential files', () => {
     expect(await readVaultCredential('dave', 'claude')).toBe(JSON.stringify({ oauthAccount: {} }));
   });
 
+  it('prefers the agy CLI OAuth token file over the API-key store', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    // agy ≥1.2 file token storage (observed via strace: the CLI opens
+    // .gemini/antigravity-cli/antigravity-oauth-token on startup).
+    const oauth = JSON.stringify({ access_token: 'tok', refresh_token: 'rt' });
+    const dir = path.join(tmp, 'amy', '.gemini', 'antigravity-cli');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), oauth);
+    fs.mkdirSync(path.join(tmp, 'amy', '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'amy', '.gemini', 'oauth_creds.json'), 'AIza-raw-key');
+
+    expect(await readVaultCredential('amy', 'agy')).toBe(oauth);
+    expect(await readVaultCredential('amy', 'gemini')).toBe(oauth);
+  });
+
+  it('falls back to the API-key store when no agy OAuth token exists', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    fs.mkdirSync(path.join(tmp, 'amy', '.gemini'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'amy', '.gemini', 'oauth_creds.json'), 'AIza-raw-key');
+
+    expect(await readVaultCredential('amy', 'agy')).toBe('AIza-raw-key');
+  });
+
   it('stores cursor CLI auth under ~/.config/cursor/auth.json in the vault', () => {
     snapshotEnv();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));

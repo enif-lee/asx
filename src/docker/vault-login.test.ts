@@ -42,6 +42,16 @@ describe('resolveVaultLoginPlan', () => {
     expect(resolveVaultLoginPlan('glm')).toEqual({ kind: 'api-token', provider: 'zai' });
   });
 
+  it('launches bare agy for login — the CLI has no auth/login subcommand', () => {
+    // agy ≥1.2: `agy auth login` exits with "unexpected argument". The bare
+    // interactive TUI shows a login selector (Google OAuth / GCP project) when
+    // unauthenticated, and its OAuth flow prints a URL + paste-code prompt.
+    const plan = resolveVaultLoginPlan('agy');
+    expect(plan).toEqual({ kind: 'oauth', argv: ['agy'], bin: 'agy' });
+    const gemini = resolveVaultLoginPlan('gemini');
+    expect(gemini).toEqual({ kind: 'oauth', argv: ['agy'], bin: 'agy' });
+  });
+
   it('runs cursor-agent login with file credential store env', () => {
     const plan = resolveVaultLoginPlan('cursor');
     expect(plan).toEqual({

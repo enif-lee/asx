@@ -17,8 +17,8 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 
 | | |
 |---|---|
-| 소스 우선순위 | **vault-only**: 컨테이너 `/home/<u>/.gemini/oauth_creds.json` 또는 API key. host Keychain/파일/env는 읽지 않음 |
-| 로그인 | `asx login agy`는 Gemini API key 프롬프트(키는 컨테이너에만 저장). vault OAuth plan은 `agy auth login`도 실행할 수 있다 |
+| 소스 우선순위 | **vault-only**: 컨테이너 `/home/<u>/.gemini/antigravity-cli/antigravity-oauth-token` (OAuth) → `/home/<u>/.gemini/oauth_creds.json` (API key). host Keychain/파일/env는 읽지 않음 |
+| 로그인 | `asx login agy`는 vault 안에서 bare `agy`를 interactive로 실행한다. `agy auth login` 같은 서브커맨드는 **없다** — TUI가 미인증 시 "Select login method" 화면(Google OAuth / GCP project)을 띄우고, OAuth는 URL 출력 + 코드 붙여넣기 방식이다(브라우저 불필요) |
 
 구현: `src/providers/agy.ts`.
 
@@ -26,9 +26,9 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 
 | | |
 |---|---|
-| 설치 | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`, 바이너리를 harness bin으로 복사 |
-| exec | `agy auth login` |
-| credential | `/home/<u>/.gemini/oauth_creds.json` |
+| 설치 | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` → `~/.local/bin/agy`, 바이너리를 harness bin으로 복사 |
+| exec | `agy` (bare interactive — 로그인 선택 화면이 뜬다) |
+| credential | OAuth: `/home/<u>/.gemini/antigravity-cli/antigravity-oauth-token` (file token storage — vault엔 D-Bus/keyring이 없어 항상 파일로 저장). API key: `/home/<u>/.gemini/oauth_creds.json` |
 
 ## Inference wire
 
