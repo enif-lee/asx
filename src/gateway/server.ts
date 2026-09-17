@@ -10,6 +10,7 @@ import {
 } from '../proxy/server.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily, providerServesFamily } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
+import { agyOAuthFromCred } from '../proxy/agy-codeassist.js';
 import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { prewarmProviderOrigins } from '../proxy/http-transport.js';
 import type { CommonUsage, StreamCtx } from '../proxy/types.js';
@@ -621,7 +622,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined, {
             // L1: a claude-family 401 can be a stale OAuth token — force-refresh
             // the account credential once and retry with a rebuilt request.
-            onAuthRefresh: targetFamily === 'messages'
+            onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
               ? async () => {
                   const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
                   return fresh ? buildPassthrough(fresh.token) : null;
@@ -637,6 +638,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               family: passthroughFamily,
               onUsage: (u) => { usage = mergeUsage(usage, u); },
               onError: () => requestActivity.fail(),
+              unwrapDataKey: up.unwrapDataKey,
             });
             finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
               httpStatus: upstreamRes.status, stream: body?.stream !== false,
@@ -681,7 +683,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend, {
         // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
-        onAuthRefresh: targetFamily === 'messages'
+        // agy OAuth gets the same treatment (expired access token → refresh → retry).
+        onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
           ? async () => {
               const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
               return fresh ? backend.buildRequest(common, fresh.token) : null;

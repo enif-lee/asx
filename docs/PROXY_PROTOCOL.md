@@ -39,7 +39,7 @@ upstream SSE → backend.parseStreamChunk → CommonEvent → agent.formatStream
 1. **어댑터는 자기 와이어 ↔ COMMON만 안다.** `claude→codex` converter를 만들지 않는다.
 2. **같은 스키마는 COMMON을 거치지 않는다.** URL·인증·모델 id만 바꾸고 바디/스트림을 보존한다.
 3. **교차 스키마는 lossy가 기본이다.** 매핑이 확실한 파트만 살리고, 나머지는 drop. 침묵하지 말고 어댑터 주석과 테스트로 명시한다.
-4. **서명·프로토콜 전용 블롭은 같은 백엔드에만 재주입한다.** Claude thinking signature를 Codex에 넣지 않는다.
+4. **서명·프로토콜 전용 블롭은 같은 백엔드에만 재주입한다.** Claude thinking signature를 Codex에 넣지 않는다. 예외는 provenance 태그가 있는 signature — agy가 발행한 `agy1.`-접두 signature는 태그가 출처를 증명하므로 교차 와이어를 거쳐 agy로 되돌아올 때 재주입 가능 (codex `function_call`처럼 signature 필드가 없는 와이어는 게이트웨이의 call_id stash가 보완).
 5. **하네스가 안 치는 엔드포인트는 이 계획 밖이다.** Gemini Interactions, Codex WebSocket/WebRTC, `/v1/images/generations`, video API는 여기 넣지 않는다.
 
 ## 3. 두 경로
@@ -90,6 +90,7 @@ passthrough가 하는 일만:
 - Codex면 ChatGPT URL·`chatgpt-account-id`·`originator` 등 백엔드 제약
 - Claude면 `claude-code` OAuth 헤더 + identity 시스템 블록 삽입 + 기본 `User-Agent: claude-code/2.1.69`. 에이전트가 보낸 `thinking` / tools / extra system은 유지
 - ZAI면 에이전트가 `thinking`을 안 보낸 한 `thinking: {type:'disabled'}` 주입
+- agy OAuth면 Code Assist로 재작성 — URL은 `daily-cloudcode-pa.googleapis.com/v1internal`, 바디는 `{project,model,userAgent,requestId,request}` 봉투, `User-Agent: antigravity/<ver>` 주입. SSE 응답은 `{"response":{…}}` 봉투라 `createSseUnwrapper`로 벗겨 일반 generateContent 스트림으로보냄
 - 429/5xx면 소비한 에러 바디를 파이프하지 않고 COMMON으로 폴백. 그 외 실패는 원 상태코드
 - 응답은 content-type이 에이전트가 기대하는 SSE면 바이트 통과. 비스트림이면 바디 통과
 - Claude `POST /v1/messages/count_tokens`는 같은 스키마일 때 upstream으로 전달
@@ -223,7 +224,7 @@ interface CommonResponse {
 | Claude backend parse | 유지 | 있으면 part | `thinking_delta` | 유지 | — |
 | Codex agent parse | 유지 | `input_image` → part | reasoning → thinking part | namespace flatten (교차만) | `native` |
 | Codex backend build | 유지 | `input_image` | reasoning.effort만, signature 없음 | flatten 유지 | 알려진 Responses tool만 |
-| Gemini agent/backend | 유지 | `inlineData` | thought → thinking (서명 없음) | functionCall | drop |
+| Gemini agent/backend | 유지 | `inlineData` | thought → thinking + signature (`agy1.` 태그) | functionCall + `thoughtSignature` | `gemini_builtin` raw replay |
 | Grok / Chat | 유지 | image_url → part | 없음. effort만 | function | `web_search`만 후보 |
 | ZAI backend | 유지 | 지원 시 | 기본 `disabled`. enabled는 명시 thinking 또는 effort | function | drop |
 | Cursor backend | 텍스트 | drop | 모델 param만 | MCP function | drop |

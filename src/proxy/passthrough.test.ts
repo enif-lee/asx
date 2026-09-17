@@ -475,6 +475,92 @@ describe('rewritePassthrough unit checks', () => {
   it('agy rewrite requires the :action suffix', () => {
     expect(rewritePassthrough('agy', { path: '/v1beta/models/foo', body: {}, cred: 'k', model: 'm' })).toBeUndefined();
   });
+
+  it('agy OAuth creds route to Code Assist v1internal with an unwrap flag', () => {
+    const cred = JSON.stringify({
+      token: { access_token: 'ya29.t', refresh_token: 'rt', expiry: '2099-01-01' },
+    });
+    const up = rewritePassthrough('agy', {
+      path: '/v1beta/models/gemini-2.5-pro:streamGenerateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      cred,
+      model: 'gemini-2.5-pro',
+    })!;
+    expect(up.url).toBe('https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse');
+    expect(up.headers.Authorization).toBe('Bearer ya29.t');
+    expect(up.headers['User-Agent']).toMatch(/^antigravity\//);
+    expect(up.unwrapDataKey).toBe('response');
+    const env = JSON.parse(up.body);
+    expect(env.model).toBe('gemini-2.5-pro');
+    expect(env.request.contents[0].parts[0].text).toBe('hi');
+
+    // Non-stream generateContent falls back to COMMON (no unwrap benefit).
+    expect(rewritePassthrough('agy', {
+      path: '/v1beta/models/gemini-2.5-pro:generateContent',
+      body: {}, cred, model: 'gemini-2.5-pro',
+    })).toBeUndefined();
+  });
+
+  it('agy API-key creds keep the generativelanguage upstream', () => {
+    const up = rewritePassthrough('agy', {
+      path: '/v1beta/models/gemini-2.5-flash:streamGenerateContent',
+      body: { contents: [] },
+      cred: 'AIzaSyKey',
+      model: 'gemini-2.5-flash',
+    })!;
+    expect(up.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse');
+    expect(up.headers['x-goog-api-key']).toBe('AIzaSyKey');
+    expect(up.unwrapDataKey).toBeUndefined();
+  });
+});
+
+describe('createSseUnwrapper (Code Assist envelope)', () => {
+  it('unwraps data: {"response": X} lines across chunk boundaries', async () => {
+    const { createSseUnwrapper } = await import('./passthrough.js');
+    const u = createSseUnwrapper('response');
+    const raw = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}\n\ndata: {"response":{"candidates":[],"usageMetadata":{"promptTokenCount":5}}}\n\n';
+    const mid = 37; // split inside the first JSON payload
+    const a = u.push(new TextEncoder().encode(raw.slice(0, mid)));
+    const b = u.push(new TextEncoder().encode(raw.slice(mid)));
+    const out = Buffer.concat([...a, ...b, ...u.flush()]).toString();
+    expect(out).toContain('data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}');
+    expect(out).toContain('data: {"candidates":[],"usageMetadata":{"promptTokenCount":5}}');
+    expect(out).not.toContain('"response"');
+    expect(out).not.toContain('traceId');
+  });
+
+  it('passes through non-envelope lines (errors, comments, DONE)', async () => {
+    const { createSseUnwrapper } = await import('./passthrough.js');
+    const u = createSseUnwrapper('response');
+    const raw = ': keep-alive\n\ndata: {"error":{"code":429}}\n\ndata: [DONE]\n\n';
+    const out = Buffer.concat([...u.push(new TextEncoder().encode(raw)), ...u.flush()]).toString();
+    expect(out).toBe(raw);
+  });
+
+  it('pipeUpstreamResponse unwraps and still sniffs inner usageMetadata', async () => {
+    const { pipeUpstreamResponse } = await import('./passthrough.js');
+    const chunks: Buffer[] = [];
+    const res: any = {
+      writeHead() {},
+      write: (c: Buffer) => { chunks.push(c); return true; },
+      end: () => {},
+      once: () => {},
+    };
+    const upstream = new Response(
+      'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}},"traceId":"t"}\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+    const seen: any[] = [];
+    await pipeUpstreamResponse(upstream, res as any, () => false, {
+      family: 'generateContent',
+      onUsage: (u) => seen.push(u),
+      unwrapDataKey: 'response',
+    });
+    const out = Buffer.concat(chunks).toString();
+    expect(out).toContain('"parts":[{"text":"ok"}]');
+    expect(out).not.toContain('traceId');
+    expect(seen).toEqual([{ input: 4, output: 2 }]);
+  });
 });
 
 describe('claude passthrough fingerprint + identity (L3/L4/L5)', () => {

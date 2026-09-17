@@ -22,7 +22,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | Z.AI | `zai` (`glm`) | ❌ | ✅ | ✅ `/paas/v4/models` | ✅ 5h 토큰 쿼터 |
 | Cursor | `cursor` | ⚠️ `asx cursor` — `agent-local` only | ✅ experimental | ✅ `AiService/AvailableModels` | ✅ total / auto / api |
 | Pi | `pi` | ✅ `asx pi` — Chat Completions (grok wire 재사용) | ❌ | — | ❌ (레이블만) |
-| Antigravity | `agy` (`gemini`) | ✅ `asx agy` — Gemini generateContent | ✅ | ✅ `/v1beta/models` | ❌ (세션 정보만) |
+| Antigravity | `agy` (`gemini`) | ✅ `asx agy` — Gemini generateContent | ✅ | ✅ `fetchAvailableModels` / `/v1beta/models` | ✅ Session + Claude 풀 |
 | Devin | `devin` | ⚠️ `asx devin` — Connect-RPC surface | ✅ | ✅ `GetCliModelConfigs` + 팀 설정 캐시 | ✅ daily + weekly + credits |
 
 범례: ✅ 지원 · ⚠️ 부분 지원 · ❌ 미지원 · — 해당 없음
@@ -154,11 +154,11 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | 항목 | 내용 |
 |---|---|
 | Frontend | ✅ `asx agy`. Agent wire: Gemini `generateContent` (`POST /v1beta/models/<m>:generateContent` · `:streamGenerateContent`; `/generateContent` 경로로 감지). Injection: 격리 `HOME` + `GOOGLE_GEMINI_BASE_URL` + `~/.gemini/antigravity-cli/settings.json`의 `customModels`(`gemini-api://<host>/models/<id>`) + `agy models` 셸 래퍼 + macOS `security` stub |
-| Backend | `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:streamGenerateContent?alt=sse`. 인증: OAuth `access_token`이면 Bearer, 아니면 `x-goog-api-key` |
-| Models API | `GET https://generativelanguage.googleapis.com/v1beta/models` (`?key=` 또는 Bearer). `generateContent` 지원 모델만 필터. 기본값: `gemini-2.5-pro`, `2.5-flash`, `2.0-flash`, `1.5-pro` |
-| Usage | ❌ 쿼터 API 없음 — `getUsage`는 세션 정보만 표시(Google OAuth token expiry 또는 마스킹된 API key). `getQuotas` 없음 |
+| Backend | credential로 분기. OAuth → `POST https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` + `{project,model,userAgent,requestId,request}` 봉투 + `User-Agent: antigravity/<ver>` (없으면 403). API key → `POST generativelanguage.googleapis.com/v1beta/models/<m>:streamGenerateContent` + `x-goog-api-key`. OAuth SSE는 `{"response":{…}}` 봉투 — 파이프는 `createSseUnwrapper`, 파서는 `j.response ?? j`. gemini-3+ `functionCall` 재생엔 `thoughtSignature` 필수 — `agy1.` 태그 + call_id stash + `skip_thought_signature_validator` fallback |
+| Models API | OAuth: `POST /v1internal:fetchAvailableModels` (`isInternal`/`chat_*`/`tab_*` 제외, `recommended` 우선 + variant 정렬). API key: `GET generativelanguage.googleapis.com/v1beta/models`. 기본값: `gemini-2.5-pro`, `2.5-flash`, `2.0-flash`, `1.5-pro` |
+| Usage | ✅ OAuth: `POST /v1internal:retrieveUserQuota` → 공유 풀 2개로 집계 — `Session`(gemini-*) + `Claude`(비-Gemini), 풀당 최악 버킷/가장 이른 reset. API key 계정은 마스킹된 키만 표시 |
 | Credential | **vault-only**: `/home/<u>/.gemini/antigravity-cli/antigravity-oauth-token` (OAuth) 또는 `/home/<u>/.gemini/oauth_creds.json` (API key). host Keychain/파일/env는 읽지 않음 |
-| Refresh | `isExpired` 항상 false; `refresh` 미구현 |
+| Refresh | `isExpired` = `token.expiry` 파싱. `refresh`: `POST oauth2.googleapis.com/token` (Antigravity 공개 client) → 회전 토큰을 `antigravity-oauth-token`에 merge 기록. `invalid_grant` → needsRelogin |
 | Vault login | bare `agy` 대화형 TUI — 미인증 시 "Select login method" 표시 → Google OAuth 선택 → URL + 코드 붙여넣기 (브라우저 불필요). `agy auth login` 서브커맨드는 없음. 종료 후 `antigravity-oauth-token` capture |
 
 ### Devin (`devin`)
@@ -182,7 +182,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 - **Same-schema passthrough**: agent wire와 backend upstream이 같은 패밀리면 COMMON을 거치지 않고 auth/모델만 재작성해 바이트 파이프 (`src/proxy/wire-family.ts`, `src/proxy/passthrough.ts`). 적용 조합: claude→claude, codex→codex, agy→agy/gemini, grok/pi→grok/zai. 이미지·thinking signature·native tool·namespace가 보존되고 claude `count_tokens`는 upstream으로 전달됨. cursor/devin **백엔드**는 바이너리 와이어라 항상 COMMON. passthrough가 429/5xx면 COMMON으로 폴백.
 - **예시**: `asx codex` 실행 → 모델 피커에서 `work.claude Claude Opus 4.8` 선택 → Codex UI로 Claude 구독 사용.
 - **라이브 검증**: 2026-09-14 harness `[claude,codex,grok,cursor,devin]` × backend `[claude,codex,zai,grok,cursor,devin]` 66/66 PONG — [`MATRIX_LIVE_REPORT.md`](./MATRIX_LIVE_REPORT.md), 러너 `scripts/live-matrix.mjs`.
-- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto). Cursor frontend는 `agent-local` 바이너리 필요. Devin 백엔드 tool-call **응답** 프레임은 아직 디코딩하지 않음(요청 `f10`은 전송). zai는 frontend 없음, pi는 backend 없음, agy/pi는 usage quota 없음.
+- **제약**: Cursor backend는 experimental(HTTP/2 + RE 기반 proto). Cursor frontend는 `agent-local` 바이너리 필요. Devin 백엔드 tool-call **응답** 프레임은 아직 디코딩하지 않음(요청 `f10`은 전송). zai는 frontend 없음, pi는 backend 없음, pi는 usage quota 없음. agy OAuth 추론은 same-schema passthrough 시 봉투 재작성만 하고, 비스트림 OAuth `:generateContent`는 COMMON 폴백.
 
 ## 참조 소스
 

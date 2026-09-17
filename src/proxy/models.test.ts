@@ -309,6 +309,60 @@ describe('refreshBackendChoices — remote Z.AI API', () => {
   });
 });
 
+describe('refreshBackendChoices — Antigravity Code Assist (OAuth)', () => {
+  const cred = JSON.stringify({
+    token: { access_token: 'ya29.t', refresh_token: 'rt', expiry: '2099-01-01' },
+  });
+
+  it('loads models from fetchAvailableModels, filters internal, recommended first', async () => {
+    const fetchImpl = (async (url: string, init?: any) => {
+      if (String(url).includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ cloudaicompanionProject: 'aicode-consumers' }), { status: 200 });
+      }
+      if (String(url).includes('fetchAvailableModels')) {
+        expect(JSON.parse(init.body)).toEqual({ project: 'aicode-consumers' });
+        expect(init.headers['User-Agent']).toMatch(/^antigravity\//);
+        expect(init.headers.Authorization).toBe('Bearer ya29.t');
+        return new Response(JSON.stringify({
+          models: {
+            'chat_20706': { displayName: 'internal', isInternal: true },
+            'tab_x': { displayName: 'tab' },
+            'gemini-2.5-flash': { displayName: 'Gemini 2.5 Flash', maxTokens: 1048576, recommended: true },
+            'gemini-3.1-pro-high': { displayName: 'Gemini 3.1 Pro', maxTokens: 1048576, recommended: true },
+            'gemini-2.5-pro': { displayName: 'Gemini 2.5 Pro', maxTokens: 1048576 },
+          },
+        }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as any;
+
+    const c = await refreshBackendChoices('agy', { credential: cred, fetchImpl });
+    const ids = c.map((x) => x.id);
+    expect(ids).toContain('gemini-2.5-pro');
+    expect(ids).not.toContain('chat_20706');
+    expect(ids).not.toContain('tab_x');
+    // Recommended first; `-high` variants win the collapsed row for their base.
+    expect(ids[0]).toBe('gemini-3.1-pro');
+    const pro = c.find((x) => x.id === 'gemini-3.1-pro')!;
+    expect(pro.model).toBe('gemini-3.1-pro-high');
+    const g25 = c.find((x) => x.id === 'gemini-2.5-pro')!;
+    expect(g25.name).toBe('Gemini 2.5 Pro');
+    expect(g25.contextWindow).toBe(1048576);
+  });
+
+  it('falls back to defaults when the OAuth model fetch fails', async () => {
+    clearRemoteModelCache();
+    const fetchImpl = (async (url: string) => {
+      if (String(url).includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response('denied', { status: 403 });
+    }) as any;
+    const c = await refreshBackendChoices('agy', { credential: cred, fetchImpl });
+    expect(c.map((x) => x.id)).toContain('gemini-2.5-pro');
+  });
+});
+
 describe('refreshBackendChoices — remote Grok API', () => {
   it('loads models from /v1/models and caches them for backendChoices', async () => {
     const fetchImpl = (async () =>

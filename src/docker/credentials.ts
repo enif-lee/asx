@@ -11,29 +11,32 @@ export function vaultHomeRoot(): string {
 }
 
 export function getProviderCredPath(username: string, provider: string): string {
+  return path.join(vaultHomeRoot(), username, providerCredRelPath(provider));
+}
+
+function providerCredRelPath(provider: string): string {
   const norm = provider.toLowerCase();
-  const home = path.join(vaultHomeRoot(), username);
   switch (norm) {
     case 'claude':
       // Canonical write target: Claude Code stores OAuth tokens here. Writes
       // must land on the file readVaultCredential prefers (.claude.json is CLI
       // state — writing creds there clobbers state and is never read back).
-      return path.join(home, '.claude', '.credentials.json');
+      return path.join('.claude', '.credentials.json');
     case 'codex':
-      return path.join(home, '.codex', 'auth.json');
+      return path.join('.codex', 'auth.json');
     case 'agy':
     case 'gemini':
-      return path.join(home, '.gemini', 'oauth_creds.json');
+      return path.join('.gemini', 'oauth_creds.json');
     case 'grok':
-      return path.join(home, '.grok', 'credentials.json');
+      return path.join('.grok', 'credentials.json');
     case 'cursor':
       // cursor-agent (Linux): $XDG_CONFIG_HOME/cursor/auth.json
-      return path.join(home, '.config', 'cursor', 'auth.json');
+      return path.join('.config', 'cursor', 'auth.json');
     case 'devin':
       // Devin CLI (Linux): $XDG_DATA_HOME/devin/credentials.toml
-      return path.join(home, '.local', 'share', 'devin', 'credentials.toml');
+      return path.join('.local', 'share', 'devin', 'credentials.toml');
     default:
-      return path.join(home, `.${norm}`, 'credentials.json');
+      return path.join(`.${norm}`, 'credentials.json');
   }
 }
 
@@ -148,8 +151,8 @@ export async function readVaultCredential(username: string, provider: string): P
   return null;
 }
 
-async function writeLocalVaultCredential(username: string, provider: string, content: string): Promise<void> {
-  const filePath = getProviderCredPath(username, provider);
+async function writeLocalVaultCredential(username: string, relHomePath: string, content: string): Promise<void> {
+  const filePath = path.join(vaultHomeRoot(), username, relHomePath);
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(filePath, content, { mode: 0o600 });
@@ -159,18 +162,23 @@ async function writeLocalVaultCredential(username: string, provider: string, con
   } catch { /* tests and missing users: file is still written */ }
 }
 
-export async function writeVaultCredential(
+/**
+ * Write a file under the vault user's home by home-relative path — for
+ * provider-specific files that are not the canonical credential target
+ * (e.g. agy's `.gemini/antigravity-cli/antigravity-oauth-token`).
+ */
+export async function writeVaultHomeFile(
   username: string,
-  provider: string,
-  content: string
+  relHomePath: string,
+  content: string,
 ): Promise<void> {
   if (isInVaultContainer()) {
-    await writeLocalVaultCredential(username, provider, content);
+    await writeLocalVaultCredential(username, relHomePath, content);
     return;
   }
 
-  const filePath = getProviderCredPath(username, provider);
-  const dir = filePath.substring(0, filePath.lastIndexOf('/'));
+  const filePath = path.posix.join('/home', username, relHomePath.split(path.sep).join('/'));
+  const dir = path.posix.dirname(filePath);
 
   await execInVault(['mkdir', '-p', dir], { user: username });
 
@@ -179,6 +187,14 @@ export async function writeVaultCredential(
 
   const res = await execInVault(['bash', '-c', script]);
   if (res.code !== 0) {
-    throw new Error(`Failed to write vault credential for ${provider} under ${username}: ${res.stderr || res.stdout}`);
+    throw new Error(`Failed to write vault file ${relHomePath} under ${username}: ${res.stderr || res.stdout}`);
   }
+}
+
+export async function writeVaultCredential(
+  username: string,
+  provider: string,
+  content: string
+): Promise<void> {
+  return writeVaultHomeFile(username, providerCredRelPath(provider), content);
 }

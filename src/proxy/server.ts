@@ -131,7 +131,9 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
           dlog(`[asx-proxy] upstream ${up.url} -> ${upstreamRes.status}`);
           const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
           if (upstreamRes.ok && errText == null) {
-            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed);
+            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
+              unwrapDataKey: up.unwrapDataKey,
+            });
             return;
           }
           try { await upstreamRes.body?.cancel(); } catch {}

@@ -22,6 +22,7 @@ import { providerFetch } from './http-transport.js';
 import { dlog } from '../utils/log.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 import { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants } from './model-id.js';
+import { agyOAuthFromCred, resolveAgyProject, fetchCodeAssistModels } from './agy-codeassist.js';
 
 export { canonicalizeModelId, KNOWN_EFFORTS, splitEffortSuffix, stripEffortRouting, devinWireModelId, restoreDevinWireModel, normalizeDevinEffort, peelModelEffort, slugPresentedModelId, devinEffortVariants };
 
@@ -717,11 +718,52 @@ async function fetchCodexModels(opts: RefreshModelsOpts): Promise<BackendChoice[
 }
 
 // --- Antigravity (agy) / Google Gemini API -----------------------------------
-// GET https://generativelanguage.googleapis.com/v1beta/models?key=<key>
-// or Authorization: Bearer <token>
+// OAuth creds → POST daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels
+//   {project} → {models: {<id>: {displayName, maxTokens, quotaInfo, isInternal, recommended}}}
+// API keys   → GET generativelanguage.googleapis.com/v1beta/models?key=<key>
 async function fetchAgyModels(opts: RefreshModelsOpts): Promise<BackendChoice[] | undefined> {
   const cred = opts.credential?.trim();
   if (!cred) return undefined;
+
+  const fetchImpl = opts.fetchImpl || providerFetch;
+  const oauth = agyOAuthFromCred(cred);
+  if (oauth) {
+    const project = await resolveAgyProject(oauth.accessToken, fetchImpl);
+    const models = await fetchCodeAssistModels(oauth.accessToken, project, fetchImpl);
+    if (!models) return undefined;
+    const out: BackendChoice[] = [];
+    for (const [id, m] of Object.entries<any>(models)) {
+      if (!m || m.isInternal === true) continue;
+      // chat_* = internal chat variants, tab_* = editor autocomplete — neither is
+      // a selectable inference model.
+      if (/^(chat_|tab_)/.test(id)) continue;
+      out.push({
+        id,
+        model: id,
+        ...(typeof m.displayName === 'string' && m.displayName && m.displayName !== id ? { name: m.displayName } : {}),
+        ...(typeof m.maxTokens === 'number' && m.maxTokens > 0 ? { contextWindow: m.maxTokens } : {}),
+      });
+    }
+    if (!out.length) return undefined;
+    // Recommended first — pickers (Claude's 4 slots) take the head of the list.
+    // uniquePickerChoices collapses `-low`/`-high` variants onto one row per base
+    // keeping the first seen, so rank stronger variants first within a tier.
+    const variantRank = (id: string) =>
+      /-high$/i.test(id) ? 0
+      : /-medium$/i.test(id) ? 1
+      : /-tiered$/i.test(id) ? 2
+      : /-low$/i.test(id) ? 3
+      : /-extra-low$/i.test(id) ? 4
+      : /-lite$/i.test(id) ? 5
+      : 6;
+    out.sort((a, b) => {
+      const rec = Number(!!models[b.id]?.recommended) - Number(!!models[a.id]?.recommended);
+      if (rec) return rec;
+      const r = variantRank(a.id) - variantRank(b.id);
+      return r !== 0 ? r : a.id.localeCompare(b.id);
+    });
+    return out;
+  }
 
   let url = 'https://generativelanguage.googleapis.com/v1beta/models';
   const headers: Record<string, string> = {};
@@ -739,7 +781,6 @@ async function fetchAgyModels(opts: RefreshModelsOpts): Promise<BackendChoice[] 
     url += `?key=${encodeURIComponent(cred)}`;
   }
 
-  const fetchImpl = opts.fetchImpl || providerFetch;
   const res = await fetchImpl(url, withFetchTimeout({ headers }));
   if (!res.ok) {
     dlog(`[asx-models] gemini: /models -> ${res.status}`);

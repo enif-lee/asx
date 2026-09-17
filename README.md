@@ -106,7 +106,7 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 | Z.AI         | `zai`                | API key via `asx login zai` prompt (stored in the vault)                              | Token quota via monitor API            |
 | Cursor       | `cursor`             | Vault `cursor-agent login`; usage-summary quota API                                 | Total / auto / API bars                |
 | Pi           | `pi`                 | In-TUI `/login` in `asx vault shell`, or `PI_AUTH_JSON`             | Account label only (no quota API)      |
-| Antigravity  | `agy` (alias: `gemini`) | API key via `asx login agy` prompt (stored in the vault)                   | Session info only (no quota API)       |
+| Antigravity  | `agy` (alias: `gemini`) | Vault `agy` interactive TUI (Google OAuth) or API key prompt | Session + Claude quota pools (Code Assist `retrieveUserQuota`) |
 | Devin        | `devin`              | Vault `devin auth login` | Daily / weekly quota windows   |
 
 More providers can be added easily via the adapter pattern.

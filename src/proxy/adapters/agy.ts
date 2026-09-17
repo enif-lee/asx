@@ -2,6 +2,18 @@ import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonRe
 import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseData as sse, sseHeaders, toText } from './util.js';
+import {
+  AGY_CODEASSIST_BASE,
+  AGY_SIG_BYPASS,
+  agyCodeAssistHeaders,
+  agyOAuthFromCred,
+  agyProjectForCred,
+  agySignatureForCall,
+  recordAgyCallSignature,
+  resolveAgySignature,
+  tagAgySignature,
+  wrapCodeAssistRequest,
+} from '../agy-codeassist.js';
 
 // --- Format Converters --------------------------------------------------------
 
@@ -18,11 +30,19 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
 
     for (const p of parts) {
       if (!p) continue;
-      if (typeof p.text === 'string') {
+      if ((typeof p.text === 'string' || typeof p.thoughtSignature === 'string')
+        && !p.functionCall && !p.functionResponse && !p.inlineData && !p.inline_data) {
         // Gemini marks chain-of-thought with `thought: true` on a text part; that text is
         // not user-visible content, so it stays out of the `content` fallback.
-        if (p.thought === true) commonParts.push({ type: 'thinking', text: p.text });
-        else { textParts.push(p.text); commonParts.push({ type: 'text', text: p.text }); }
+        // `thoughtSignature` can ride on a bare {"text":""} part — keep it as a
+        // thinking part so the signature survives a same-family round-trip.
+        if (p.thought === true || typeof p.thoughtSignature === 'string') {
+          commonParts.push({
+            type: 'thinking',
+            text: typeof p.text === 'string' ? p.text : '',
+            ...(typeof p.thoughtSignature === 'string' ? { signature: p.thoughtSignature } : {}),
+          });
+        } else { textParts.push(p.text); commonParts.push({ type: 'text', text: p.text }); }
       } else if (p.inlineData?.data || p.inline_data?.data) {
         const d = p.inlineData || p.inline_data;
         commonParts.push({ type: 'image', mime: d.mimeType || d.mime_type || 'image/png', data: d.data });
@@ -32,6 +52,7 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
           id: fn.id || fn.name,
           name: fn.name,
           arguments: typeof fn.args === 'string' ? fn.args : JSON.stringify(fn.args || {}),
+          ...(typeof p.thoughtSignature === 'string' ? { signature: p.thoughtSignature } : {}),
         });
       } else if (p.functionResponse) {
         const fn = p.functionResponse;
@@ -60,7 +81,8 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
   return out;
 }
 
-export function geminiContentsFromCommon(messages: CommonMessage[]): any[] {
+export function geminiContentsFromCommon(messages: CommonMessage[], opts: { preserveSignatures?: boolean } = {}): any[] {
+  const keepSigs = opts.preserveSignatures === true;
   const out: any[] = [];
   for (const m of messages) {
     if (m.role === 'system') continue; // handled by systemInstruction
@@ -84,19 +106,32 @@ export function geminiContentsFromCommon(messages: CommonMessage[]): any[] {
         for (const p of m.parts) {
           if (p.type === 'text' && p.text) parts.push({ text: p.text });
           else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
-          // thinking parts: Gemini CoT is output-only — replaying it would be forged
-          // chain-of-thought, so it is dropped on this cross-wire path.
+          else if (p.type === 'thinking') {
+            // Tagged signatures (agy1.) are agy-minted and valid on any path;
+            // raw signatures only when replaying inside the same family.
+            const sig = resolveAgySignature(p.signature, keepSigs);
+            if (sig) parts.push({ text: p.text || '', thought: true, thoughtSignature: sig });
+          }
+          // Unsigned thinking parts: Gemini CoT is output-only — replaying it
+          // would be forged chain-of-thought, so it is dropped.
         }
       } else if (m.content) parts.push({ text: m.content });
       if (m.toolCalls?.length) {
         for (const tc of m.toolCalls) {
           let args: any = {};
           try { args = JSON.parse(tc.arguments); } catch { args = { raw: tc.arguments }; }
+          // gemini-3+ 400s on a replayed functionCall without thoughtSignature.
+          // Order: signature the agent carried → the gateway stash (keyed by the
+          // call id the agent echoes) → Google's documented bypass sentinel.
+          const sig = resolveAgySignature(tc.signature, keepSigs)
+            ?? agySignatureForCall(tc.id)
+            ?? AGY_SIG_BYPASS;
           parts.push({
             functionCall: {
               name: tc.name,
               args,
             },
+            thoughtSignature: sig,
           });
         }
       }
@@ -210,12 +245,17 @@ export const agyAgent: AgentAdapter = {
     }
 
     if (ev.type === 'thinking_delta') {
-      if (!ev.text) return '';
+      if (!ev.text && !ev.signature) return '';
+      const sig = resolveAgySignature(ev.signature, true); // strip the agy1. tag
       return sse({
         candidates: [{
           content: {
             role: 'model',
-            parts: [{ text: ev.text, thought: true }],
+            parts: [{
+              text: ev.text || '',
+              thought: true,
+              ...(sig ? { thoughtSignature: sig } : {}),
+            }],
           },
         }],
       });
@@ -236,6 +276,7 @@ export const agyAgent: AgentAdapter = {
       ctx.items.push(ev.id);
       let args: any = {};
       try { args = JSON.parse(ev.arguments); } catch { args = { raw: ev.arguments }; }
+      const sig = resolveAgySignature(ev.signature, true);
       return sse({
         candidates: [{
           content: {
@@ -245,6 +286,7 @@ export const agyAgent: AgentAdapter = {
                 name: ev.name,
                 args,
               },
+              ...(sig ? { thoughtSignature: sig } : {}),
             }],
           },
         }],
@@ -283,19 +325,27 @@ export const agyAgent: AgentAdapter = {
     const parts: any[] = [];
     for (const p of resp.parts || []) {
       if (p.type === 'text' && p.text) parts.push({ text: p.text });
-      else if (p.type === 'thinking' && p.text) parts.push({ text: p.text, thought: true });
-      else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+      else if (p.type === 'thinking' && (p.text || p.signature)) {
+        const sig = resolveAgySignature(p.signature, true);
+        parts.push({
+          text: p.text || '',
+          thought: true,
+          ...(sig ? { thoughtSignature: sig } : {}),
+        });
+      } else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
     }
     if (!parts.length && resp.text) parts.push({ text: resp.text });
     if (resp.toolCalls?.length) {
       for (const tc of resp.toolCalls) {
         let args: any = {};
         try { args = JSON.parse(tc.arguments); } catch { args = { raw: tc.arguments }; }
+        const sig = resolveAgySignature(tc.signature, true);
         parts.push({
           functionCall: {
             name: tc.name,
             args,
           },
+          ...(sig ? { thoughtSignature: sig } : {}),
         });
       }
     }
@@ -342,7 +392,12 @@ export function agyAuthHeaders(cred: string): Record<string, string> {
 export const agyBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
     const choice = resolveChoice('agy', req.model);
-    const contents = geminiContentsFromCommon(req.messages);
+    // Signed thinking parts round-trip only inside the Gemini family — a
+    // signature minted by another provider (Anthropic thinking blocks) is
+    // meaningless to the Gemini endpoint and must be dropped.
+    const contents = geminiContentsFromCommon(req.messages, {
+      preserveSignatures: !req.sourceFamily || req.sourceFamily === 'generateContent',
+    });
 
     const body: any = {
       contents,
@@ -362,6 +417,18 @@ export const agyBackend: BackendAdapter = {
 
     const tools = geminiToolsFromCommon(req.tools);
     if (tools) body.tools = tools;
+
+    // OAuth credentials talk to the Code Assist v1internal surface — the
+    // GenerateContentRequest rides inside an envelope and the endpoint streams
+    // {"response": {...}} chunks. API keys use the public Gemini API.
+    const oauth = agyOAuthFromCred(cred);
+    if (oauth) {
+      return {
+        url: `${AGY_CODEASSIST_BASE}/v1internal:streamGenerateContent?alt=sse`,
+        headers: agyCodeAssistHeaders(oauth.accessToken),
+        body: JSON.stringify(wrapCodeAssistRequest(choice.model, body, agyProjectForCred(cred))),
+      };
+    }
 
     const url = `${AGY_API_BASE}/v1beta/models/${choice.model}:streamGenerateContent?alt=sse`;
     const headers: Record<string, string> = {
@@ -385,6 +452,8 @@ export const agyBackend: BackendAdapter = {
 
       let j: any;
       try { j = JSON.parse(payload); } catch { continue; }
+      // Code Assist v1internal wraps each chunk: {"response": {<GenerateContentResponse>}}
+      if (j && typeof j === 'object' && j.response && typeof j.response === 'object') j = j.response;
 
       const u = geminiUsage(j.usageMetadata);
       if (u) out.push({ type: 'usage', usage: u });
@@ -394,7 +463,13 @@ export const agyBackend: BackendAdapter = {
       if (Array.isArray(parts)) {
         for (const p of parts) {
           if (typeof p.text === 'string' && p.text) {
-            out.push(p.thought === true ? { type: 'thinking_delta', text: p.text } : { type: 'text', text: p.text });
+            out.push(p.thought === true
+              ? { type: 'thinking_delta', text: p.text, ...(p.thoughtSignature ? { signature: tagAgySignature(p.thoughtSignature) } : {}) }
+              : { type: 'text', text: p.text });
+          }
+          // Bare {"thoughtSignature": "..."} carriers arrive with empty/absent text.
+          if (!p.text && typeof p.thoughtSignature === 'string') {
+            out.push({ type: 'thinking_delta', signature: tagAgySignature(p.thoughtSignature) });
           }
           const inline = p.inlineData || p.inline_data;
           if (inline?.data) {
@@ -403,11 +478,16 @@ export const agyBackend: BackendAdapter = {
           if (p.functionCall) {
             const fn = p.functionCall;
             const args = typeof fn.args === 'string' ? fn.args : JSON.stringify(fn.args || {});
+            const id = fn.id || fn.name;
+            // Stash the upstream signature under the id agents echo back so
+            // cross-family replays (which cannot carry it on the wire) recover it.
+            recordAgyCallSignature(id, p.thoughtSignature);
             out.push({
               type: 'tool_call',
-              id: fn.id || fn.name,
+              id,
               name: fn.name,
               arguments: args,
+              ...(p.thoughtSignature ? { signature: tagAgySignature(p.thoughtSignature) } : {}),
             });
           }
         }

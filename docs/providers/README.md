@@ -17,7 +17,7 @@
 | `codex` | [codex.md](./codex.md) | Responses | ChatGPT Codex Responses | `codex login --device-auth` |
 | `grok` | [grok.md](./grok.md) | Chat Completions | cli-chat-proxy 또는 api.x.ai | `grok login` |
 | `zai` | [zai.md](./zai.md) | — | Z.AI coding PaaS | API key only |
-| `agy` | [agy.md](./agy.md) | generateContent | Gemini generateContent | bare `agy` (TUI 로그인 선택) |
+| `agy` | [agy.md](./agy.md) | generateContent | OAuth: Code Assist `v1internal` · API key: `generativelanguage` | bare `agy` (TUI 로그인 선택) |
 | `cursor` | [cursor.md](./cursor.md) | `agent-local` → 기존 wire | AgentService/Run (HTTP/2) | `cursor-agent login` |
 | `devin` | [devin.md](./devin.md) | Connect-RPC `/exa.*` | GetChatMessage `connect+proto` | `devin auth login` |
 | `pi` | [pi.md](./pi.md) | Chat Completions (grok 재사용) | — | TUI `/login` 후 capture |

@@ -243,6 +243,8 @@ Devin credentials live in the container at `/home/<user>/.local/share/devin/cred
 
 Antigravity credentials live in the container at `/home/<user>/.gemini/antigravity-cli/antigravity-oauth-token` (the CLI file token storage — no keyring/D-Bus in the vault) or `/home/<user>/.gemini/oauth_creds.json` (API key written by `asx login`). `asx login agy` runs bare `agy` interactively — the TUI shows a login selector (Google OAuth / Google Cloud project) when unauthenticated; there is no `agy auth login` subcommand. The OAuth flow prints a URL and accepts a pasted code, so no browser is needed inside the container.
 
+OAuth credentials route inference to the Code Assist `v1internal` surface (`daily-cloudcode-pa.googleapis.com`) with a `{project, model, userAgent, requestId, request}` envelope and an Antigravity `User-Agent`; API keys use the public `generativelanguage.googleapis.com/v1beta` surface instead. Quota comes from `v1internal:retrieveUserQuota`, pooled into `Session` (gemini models) and `Claude` (non-Gemini) shared pools. See `docs/providers/agy.md`.
+
 ### Pi
 
 Pi credentials live in the container as a multi-provider map (injected via `PI_AUTH_JSON`). There is no non-interactive login: finish `/login` in `asx vault shell <user>`, then re-run `asx login pi` to capture, or paste `PI_AUTH_JSON`.

@@ -24,6 +24,13 @@ import {
 } from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
+import {
+  AGY_CODEASSIST_BASE,
+  agyCodeAssistHeaders,
+  agyOAuthFromCred,
+  agyProjectForCred,
+  wrapCodeAssistRequest,
+} from './agy-codeassist.js';
 import { grokUpstream } from './adapters/grok.js';
 import { ZAI_URL } from './adapters/zai.js';
 import { dlog } from '../utils/log.js';
@@ -32,6 +39,9 @@ export interface PassthroughRequest {
   url: string;
   headers: Record<string, string>;
   body: string;
+  // Upstream wraps every SSE data payload as {"<key>": {...}} (Code Assist
+  // v1internal). pipeUpstreamResponse unwraps it so the agent sees its own wire.
+  unwrapDataKey?: string;
 }
 
 export interface RewriteInput {
@@ -190,6 +200,21 @@ function rewriteAgy({ path, body, cred, model }: RewriteInput): PassthroughReque
   const m = path.match(/\/models\/[^/:]+:(streamGenerateContent|generateContent)/);
   if (!m) return undefined;
   const action = m[1];
+  const oauth = agyOAuthFromCred(cred);
+  if (oauth) {
+    // Antigravity OAuth → Code Assist v1internal: the request body rides inside
+    // an envelope and stream chunks come back as {"response": {...}}. The pipe
+    // unwraps them so the agent still sees a native generateContent stream —
+    // thoughtSignature / inlineData / native tools survive byte-for-byte.
+    // Non-stream generateContent has no envelope benefit → COMMON handles it.
+    if (action !== 'streamGenerateContent') return undefined;
+    return {
+      url: `${AGY_CODEASSIST_BASE}/v1internal:streamGenerateContent?alt=sse`,
+      headers: agyCodeAssistHeaders(oauth.accessToken),
+      body: JSON.stringify(wrapCodeAssistRequest(model, body, agyProjectForCred(cred))),
+      unwrapDataKey: 'response',
+    };
+  }
   const qs = action === 'streamGenerateContent' ? '?alt=sse' : '';
   return {
     url: `${AGY_API_BASE}/v1beta/models/${encodeURIComponent(model)}:${action}${qs}`,
@@ -257,7 +282,7 @@ export function sniffUsage(family: WireFamily, j: any): CommonUsage | null {
       if (j.type === 'response' && j.usage) return responsesUsage({ type: 'response.completed', response: j });
       return responsesUsage(j);
     case 'generateContent':
-      return geminiUsage(j.usageMetadata ?? j.usage_metadata);
+      return geminiUsage(j.usageMetadata ?? j.usage_metadata ?? j.response?.usageMetadata);
     case 'chat-completions':
       return chatUsage(j.usage);
     default:
@@ -272,6 +297,8 @@ export interface PipeOptions {
   onUsage?: (u: CommonUsage) => void;
   /** Application errors can arrive inside a successful HTTP/SSE response. */
   onError?: () => void;
+  /** Unwrap `data: {"<key>": {...}}` envelopes so the client sees the inner payload. */
+  unwrapDataKey?: string;
 }
 
 /**
@@ -298,6 +325,7 @@ export async function pipeUpstreamResponse(
   const stream = upstreamRes.body;
   if (!stream) { res.end(); return; }
   const sniff = opts.family && opts.onUsage ? new UsageSniffer(opts.family, opts.onUsage, opts.onError) : null;
+  const unwrap = opts.unwrapDataKey ? createSseUnwrapper(opts.unwrapDataKey) : null;
   const reader = stream.getReader();
   try {
     for (;;) {
@@ -305,10 +333,21 @@ export async function pipeUpstreamResponse(
       const { done, value } = await reader.read();
       if (done) break;
       if (value?.length) {
-        if (sniff) sniff.push(value);
-        if (!res.write(Buffer.from(value))) {
-          await new Promise<void>((r) => res.once('drain', r));
+        const out = unwrap ? unwrap.push(value) : [Buffer.from(value)];
+        for (const piece of out) {
+          if (!piece.length) continue;
+          if (sniff) sniff.push(piece);
+          if (!res.write(piece)) {
+            await new Promise<void>((r) => res.once('drain', r));
+          }
         }
+      }
+    }
+    if (unwrap) {
+      for (const piece of unwrap.flush()) {
+        if (!piece.length) continue;
+        if (sniff) sniff.push(piece);
+        res.write(piece);
       }
     }
     sniff?.end();
@@ -317,6 +356,55 @@ export async function pipeUpstreamResponse(
     try { await stream.cancel(); } catch {}
     try { res.end(); } catch {}
   }
+}
+
+/**
+ * Line-buffered SSE rewriter for enveloped upstreams (Code Assist v1internal).
+ * Each complete `data: {"<key>": {...}}` line becomes `data: <inner JSON>`;
+ * anything else (comments, event: lines, error payloads, partial tails) passes
+ * through untouched. Input may split mid-line — the tail is held until flush.
+ */
+export function createSseUnwrapper(key: string): {
+  push(chunk: Uint8Array): Buffer[];
+  flush(): Buffer[];
+} {
+  let pending = '';
+  const transformLine = (line: string): string => {
+    if (!line.startsWith('data:')) return line;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return line;
+    try {
+      const j = JSON.parse(payload);
+      if (j && typeof j === 'object' && j[key] && typeof j[key] === 'object') {
+        return `data: ${JSON.stringify(j[key])}`;
+      }
+    } catch {}
+    return line;
+  };
+  const drain = (): Buffer[] => {
+    const lines = pending.split('\n');
+    pending = lines.pop() ?? '';
+    if (!lines.length) return [];
+    return [Buffer.from(lines.map(transformLine).join('\n') + '\n', 'utf8')];
+  };
+  return {
+    push(chunk: Uint8Array): Buffer[] {
+      pending += Buffer.from(chunk).toString('utf8');
+      if (pending.length > 1_048_576) {
+        // Pathological line — emit verbatim rather than grow unbounded.
+        const out = pending;
+        pending = '';
+        return [Buffer.from(out, 'utf8')];
+      }
+      return drain();
+    },
+    flush(): Buffer[] {
+      if (!pending) return [];
+      const out = transformLine(pending);
+      pending = '';
+      return [Buffer.from(out, 'utf8')];
+    },
+  };
 }
 
 /**

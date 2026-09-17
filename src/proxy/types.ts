@@ -11,6 +11,9 @@ export interface CommonToolCall {
   id: string;            // provider correlation id (Anthropic tool_use id / Responses call_id / chat tool_call id)
   name: string;
   arguments: string;
+  // Gemini thoughtSignature attached to a functionCall part — gemini-3 models
+  // require it echoed back verbatim on the next turn. Only valid same-family.
+  signature?: string;
 }
 
 // Carriers shared by messages and streamed responses. `image` data is raw base64
@@ -99,7 +102,7 @@ export type CommonEvent =
   | { type: 'thinking_delta'; text?: string; signature?: string }
   | { type: 'image'; mime: string; data: string }
   | { type: 'tool_call_delta'; index: number; id?: string; name?: string; argsDelta?: string }
-  | { type: 'tool_call'; id: string; name: string; arguments: string }
+  | { type: 'tool_call'; id: string; name: string; arguments: string; signature?: string }
   | { type: 'usage'; usage: CommonUsage }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string };
