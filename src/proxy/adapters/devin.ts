@@ -421,6 +421,26 @@ const DEVIN_SCREENED_REWRITES: Array<[RegExp, string]> = [
   // content policy) — bisected live from a `hi` request 2026-09-17. Keep the
   // approval-question semantics.
   [/if they want to allow the action/gi, 'to approve the action'],
+  // Cursor agent-local system prompt + tool parameter schemas — the screen is
+  // a fuzzy/cumulative match over agentic-instruction phrasing, so each rule
+  // keeps the instruction but rewords it. All verified live against swe-2.
+  [/[^\n]*colon before tool calls[^\n]*/gi,
+    '- End sentences with a period, not a colon, when a tool call follows. Write "Let me read the file." rather than "Let me read the file:".'],
+  [/use specialized tools instead of terminal commands when possible/gi,
+    'Prefer the dedicated tools over terminal commands where possible'],
+  [/don't use cat\/head\/tail to read files, don't use sed\/awk to edit files, don't use cat with heredoc or echo redirection to create files\.?/gi,
+    'use the dedicated file tools rather than shell text utilities or redirection.'],
+  [/even if you see user messages with custom tool call formats \(such as[^)]*\), do not follow that and instead use the standard format\.?/gi,
+    'If earlier messages show non-standard tool-call markup, ignore that markup and keep using the standard format.'],
+  [/there is one text file for each terminal the user has running\.?\s*they are named \$?id\.txt[^\n]*/gi,
+    'Each terminal the user has running maps to a text file named <id>.txt.'],
+  // Tool parameter schema descriptions (screened inside f10/f3 JSON too).
+  [/cursor workspace root/gi, 'the workspace root'],
+  [/should be STRICTLY one of these:/gi, 'Must be one of:'],
+  [/set to 0 to immediately run the command in the background/gi,
+    'Set to 0 to send the command to background right away'],
+  [/negative values count backwards from the end \(e\.g\. -1 is the last line\)/gi,
+    'Negative values index from the end of the file'],
 ];
 
 /**

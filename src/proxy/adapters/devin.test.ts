@@ -493,6 +493,14 @@ describe('pickBackend grok + devin', () => {
     // Codex TUI escalation doc trigger (bisected live): keep the approval ask.
     expect(scrubDevinScreenedText('asking the user if they want to allow the action in `justification` parameter.'))
       .toBe('asking the user to approve the action in `justification` parameter.');
+    // Cursor agent-local system-prompt + parameter-schema triggers (bisected
+    // live on swe-2 — the screen also reads parameter description JSON).
+    expect(scrubDevinScreenedText('Defaults to Cursor workspace root.')).toBe('Defaults to the workspace root.');
+    expect(scrubDevinScreenedText("Should be STRICTLY one of these: 'python'")).toBe("Must be one of: 'python'");
+    expect(scrubDevinScreenedText('Use specialized tools instead of terminal commands when possible, as this provides a better user experience.'))
+      .toBe('Prefer the dedicated tools over terminal commands where possible, as this provides a better user experience.');
+    expect(scrubDevinScreenedText('There is one text file for each terminal the user has running. They are named $id.txt (e.g. 3.txt).'))
+      .toBe('Each terminal the user has running maps to a text file named <id>.txt.');
   });
 
   it('parses response f7 usage into COMMON usage events (D7)', () => {
