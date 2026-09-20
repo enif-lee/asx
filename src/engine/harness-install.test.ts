@@ -111,16 +111,18 @@ describe('harness install policy', () => {
 
   it('installs cursor-agent via the official CLI installer when missing', async () => {
     const calls: string[] = [];
+    let installed = false;
     const io: HarnessIO = {
       which: async (bin) => {
         calls.push(`which:${bin}`);
-        return null;
+        return installed ? `/usr/local/bin/${bin}` : null;
       },
       npmInstall: async (pkg) => {
         calls.push(`npm:${pkg}`);
       },
       installCursorCli: async () => {
         calls.push('cursor-cli');
+        installed = true;
       },
     };
     const result = await ensureHarness('cursor', io);
@@ -131,16 +133,18 @@ describe('harness install policy', () => {
 
   it('installs devin via the official CLI installer when missing', async () => {
     const calls: string[] = [];
+    let installed = false;
     const io: HarnessIO = {
       which: async (bin) => {
         calls.push(`which:${bin}`);
-        return null;
+        return installed ? `/usr/local/bin/${bin}` : null;
       },
       npmInstall: async (pkg) => {
         calls.push(`npm:${pkg}`);
       },
       installDevinCli: async () => {
         calls.push('devin-cli');
+        installed = true;
       },
     };
     const result = await ensureHarness('devin', io);
@@ -171,16 +175,18 @@ describe('harness install policy', () => {
   it('installs grok and agy via their official CLI installers when missing', async () => {
     for (const [id, bin, key] of [['grok', 'grok', 'installGrokCli'], ['agy', 'agy', 'installAgyCli']] as const) {
       const calls: string[] = [];
+      let installed = false;
       const io: HarnessIO = {
         which: async (b) => {
           calls.push(`which:${b}`);
-          return null;
+          return installed ? `/usr/local/bin/${b}` : null;
         },
         npmInstall: async (pkg) => {
           calls.push(`npm:${pkg}`);
         },
         [key]: async () => {
           calls.push(key);
+          installed = true;
         },
       };
       const result = await ensureHarness(id, io);
@@ -192,19 +198,34 @@ describe('harness install policy', () => {
 
   it('installs pi via npm when missing', async () => {
     const calls: string[] = [];
+    let installed = false;
     const io: HarnessIO = {
       which: async (bin) => {
         calls.push(`which:${bin}`);
-        return null;
+        return installed ? `/usr/local/bin/${bin}` : null;
       },
       npmInstall: async (pkg) => {
         calls.push(`npm:${pkg}`);
+        installed = true;
       },
     };
     const result = await ensureHarness('pi', io);
     expect(result.skipped).toBe(false);
     expect(result.installed).toBe(true);
     expect(calls).toEqual(['which:pi', 'npm:@earendil-works/pi-coding-agent', 'which:pi']);
+  });
+
+  it('fails when the installer exits 0 but leaves no binary on PATH', async () => {
+    const events: string[] = [];
+    const io: HarnessIO = {
+      // which stays null even after the script "succeeds" — the masked
+      // curl|bash failure mode (503 download piped into bash exits 0).
+      which: async () => null,
+      npmInstall: async () => { throw new Error('no npm for agy'); },
+      runScript: async () => {},
+    };
+    await expect(ensureHarness('agy', io, (e) => events.push(e.type))).rejects.toThrow(/not on PATH/);
+    expect(events).toEqual(['check', 'install', 'failed']);
   });
 
   it('installs cursor-agent from the install script when no dedicated installer IO exists', async () => {

@@ -6,7 +6,7 @@ import { normalizeToolArguments } from './adapters/util.js';
 import { backendChoices, refreshBackendChoices, resolveChoice } from './models.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
-import { upstreamDispatcher } from './http-transport.js';
+import { providerFetch, upstreamDispatcher } from './http-transport.js';
 import { dlog } from '../utils/log.js';
 
 // Short-lived in-process proxy for one exec session.
@@ -539,7 +539,7 @@ export async function fetchUpstreamWithRetry(
   opts: FetchUpstreamOpts = {},
 ): Promise<{ res: Response; errText?: string }> {
   const retries = opts.retries ?? 4;
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = opts.fetchImpl ?? providerFetch;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const ttfbMs = resolveTtfbTimeoutMs(opts);
   let req = up;

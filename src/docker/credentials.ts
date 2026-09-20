@@ -51,103 +51,105 @@ async function readLocalFile(filePath: string): Promise<string | null> {
 }
 
 /**
- * Candidate credential files, best first. Claude's real OAuth tokens live in
- * `.claude/.credentials.json`; `.claude.json` is CLI state (no tokens) and the
- * undotted `credentials.json` fallback predates the real path.
+ * Home-relative credential candidates per provider, best first.
+ * - claude: real OAuth tokens live in `.claude/.credentials.json`;
+ *   `.claude.json` is CLI state (written on startup even when OAuth never
+ *   completes — it only counts via the content check below) and the undotted
+ *   `credentials.json` predates the real path.
+ * - agy (Antigravity ≥1.2): file token storage at
+ *   `.gemini/antigravity-cli/antigravity-oauth-token` (no keyring/D-Bus in the
+ *   vault container); `.gemini/oauth_creds.json` is where `asx login` writes
+ *   API-key credentials — the agy CLI never reads it.
+ * - pi: the TUI stores auth at `$PI_CODING_AGENT_DIR/auth.json` (`~/.pi/agent`
+ *   by default); `.pi/credentials.json` is asx's own store (PI_AUTH_JSON path).
  */
-function claudeCredCandidates(username: string): string[] {
-  const home = path.join(vaultHomeRoot(), username);
-  return [
-    path.join(home, '.claude', '.credentials.json'),
-    path.join(home, '.claude.json'),
-    path.join(home, '.claude', 'credentials.json'),
-  ];
+function credRelCandidates(provider: string): string[] {
+  switch (provider.toLowerCase()) {
+    case 'claude':
+      return ['.claude/.credentials.json', '.claude.json', '.claude/credentials.json'];
+    case 'agy':
+    case 'gemini':
+      return ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/oauth_creds.json'];
+    case 'grok':
+      return ['.grok/credentials.json', '.grok/auth.json'];
+    case 'cursor':
+      return ['.config/cursor/auth.json', '.cursor/auth.json'];
+    case 'pi':
+      return ['.pi/agent/auth.json', '.pi/credentials.json'];
+    default:
+      return [providerCredRelPath(provider)];
+  }
 }
 
 /**
- * agy (Antigravity CLI ≥1.2) stores its OAuth token via file token storage at
- * `.gemini/antigravity-cli/antigravity-oauth-token` (no keyring/D-Bus in the
- * vault container). `.gemini/oauth_creds.json` is where `asx login` writes
- * API-key credentials — the agy CLI never reads it.
+ * True when file content carries a usable credential for the provider. A
+ * non-empty file is not enough: CLIs create auth/config files at startup or
+ * leave null-token stubs after an aborted login (e.g. claude's `.claude.json`
+ * state file), so JSON objects must contain at least one field the adapters
+ * actually consume. Non-JSON content (raw API keys, TOML, bare JWTs) is
+ * accepted as-is.
  */
-function agyCredCandidates(username: string): string[] {
-  const home = path.join(vaultHomeRoot(), username);
-  return [
-    path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-    path.join(home, '.gemini', 'oauth_creds.json'),
-  ];
+export function hasUsableCredential(provider: string, raw: string): boolean {
+  let data: any;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return true;
+  const str = (v: any) => typeof v === 'string' && v.trim().length > 0;
+  switch (provider.toLowerCase()) {
+    case 'claude':
+      return (
+        !!(data.claudeAiOauth && typeof data.claudeAiOauth === 'object') ||
+        data.type === 'claude-code-oauth-token' ||
+        str(data.accessToken)
+      );
+    case 'codex':
+      return (
+        !!(data.tokens && typeof data.tokens === 'object' && Object.values(data.tokens).some(str)) ||
+        str(data.OPENAI_API_KEY) || str(data.access_token) || str(data.id_token) ||
+        str(data.refresh_token) || str(data.apiKey) || str(data.api_key)
+      );
+    case 'grok':
+      return (
+        str(data.key) || str(data.access_token) || str(data.accessToken) ||
+        Object.values(data).some((v: any) => v && typeof v === 'object' && str(v.key))
+      );
+    case 'cursor':
+      return (
+        str(data.accessToken) || str(data.access_token) || str(data.token) ||
+        str(data.apiKey) || str(data.tokens?.access_token)
+      );
+    case 'agy':
+    case 'gemini': {
+      const t = data.token && typeof data.token === 'object' ? data.token : data;
+      return (
+        str(t.access_token) || str(t.accessToken) || str(t.refresh_token) ||
+        str(t.refreshToken) || str(t.key) || str(t.api_key) || str(t.apiKey)
+      );
+    }
+    default:
+      return Object.keys(data).length > 0;
+  }
 }
 
 export async function readVaultCredential(username: string, provider: string): Promise<string | null> {
-  const filePath = getProviderCredPath(username, provider);
+  const usable = (raw: string | null) => (raw && hasUsableCredential(provider, raw) ? raw : null);
 
   if (isInVaultContainer()) {
-    if (provider.toLowerCase() === 'claude') {
-      for (const cand of claudeCredCandidates(username)) {
-        const hit = await readLocalFile(cand);
-        if (hit) return hit;
-      }
-      return null;
-    }
-    if (provider.toLowerCase() === 'agy' || provider.toLowerCase() === 'gemini') {
-      for (const cand of agyCredCandidates(username)) {
-        const hit = await readLocalFile(cand);
-        if (hit) return hit;
-      }
-      return null;
-    }
-    const direct = await readLocalFile(filePath);
-    if (direct) return direct;
-    if (provider.toLowerCase() === 'grok') {
-      return readLocalFile(path.join(vaultHomeRoot(), username, '.grok', 'auth.json'));
-    }
-    if (provider.toLowerCase() === 'cursor') {
-      return readLocalFile(path.join(vaultHomeRoot(), username, '.cursor', 'auth.json'));
+    for (const rel of credRelCandidates(provider)) {
+      const hit = usable(await readLocalFile(path.join(vaultHomeRoot(), username, rel)));
+      if (hit) return hit;
     }
     return null;
   }
 
-  if (provider.toLowerCase() === 'claude') {
-    for (const cand of ['.claude/.credentials.json', '.claude.json', '.claude/credentials.json']) {
-      const fRes = await execInVault(['cat', path.posix.join('/home', username, cand)], { user: username });
-      if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
-        return fRes.stdout.trim();
-      }
-    }
-    return null;
+  for (const rel of credRelCandidates(provider)) {
+    const fRes = await execInVault(['cat', path.posix.join(vaultHomeRoot(), username, rel)], { user: username });
+    const hit = usable(fRes.code === 0 && fRes.stdout.trim().length > 0 ? fRes.stdout.trim() : null);
+    if (hit) return hit;
   }
-
-  if (provider.toLowerCase() === 'agy' || provider.toLowerCase() === 'gemini') {
-    for (const cand of ['.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/oauth_creds.json']) {
-      const fRes = await execInVault(['cat', path.posix.join('/home', username, cand)], { user: username });
-      if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
-        return fRes.stdout.trim();
-      }
-    }
-    return null;
-  }
-
-  const res = await execInVault(['cat', filePath], { user: username });
-  if (res.code === 0 && res.stdout.trim().length > 0) {
-    return res.stdout.trim();
-  }
-
-  if (provider.toLowerCase() === 'grok') {
-    const fallbackPath = path.posix.join('/home', username, '.grok', 'auth.json');
-    const fRes = await execInVault(['cat', fallbackPath], { user: username });
-    if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
-      return fRes.stdout.trim();
-    }
-  }
-
-  if (provider.toLowerCase() === 'cursor') {
-    const fallbackPath = path.posix.join('/home', username, '.cursor', 'auth.json');
-    const fRes = await execInVault(['cat', fallbackPath], { user: username });
-    if (fRes.code === 0 && fRes.stdout.trim().length > 0) {
-      return fRes.stdout.trim();
-    }
-  }
-
   return null;
 }
 

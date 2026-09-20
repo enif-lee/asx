@@ -47,9 +47,20 @@ describe('resolveVaultLoginPlan', () => {
     // interactive TUI shows a login selector (Google OAuth / GCP project) when
     // unauthenticated, and its OAuth flow prints a URL + paste-code prompt.
     const plan = resolveVaultLoginPlan('agy');
-    expect(plan).toEqual({ kind: 'oauth', argv: ['agy'], bin: 'agy' });
+    expect(plan).toEqual({
+      kind: 'oauth',
+      argv: ['agy'],
+      bin: 'agy',
+      // The TUI stays open after OAuth — the watcher closes it when the token lands.
+      exitAfterCred: '.gemini/antigravity-cli/antigravity-oauth-token',
+    });
     const gemini = resolveVaultLoginPlan('gemini');
-    expect(gemini).toEqual({ kind: 'oauth', argv: ['agy'], bin: 'agy' });
+    expect(gemini).toEqual({
+      kind: 'oauth',
+      argv: ['agy'],
+      bin: 'agy',
+      exitAfterCred: '.gemini/antigravity-cli/antigravity-oauth-token',
+    });
   });
 
   it('runs cursor-agent login with file credential store env', () => {
@@ -190,6 +201,28 @@ describe('performVaultLogin — shipped command path', () => {
     expect(result.code).toBe(1);
     expect(result.error).toBe(missingBinaryError('grok'));
     expect(result.error).toMatch(/not installed|command not found/i);
+  });
+
+  it('wraps agy login in a watcher that exits once the token file is written', async () => {
+    const seen: string[][] = [];
+    const mock = io({
+      exec: async (command) => {
+        seen.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      which: async () => '/home/pa/.local/bin/agy',
+    });
+    const res = await performVaultLogin('agy', { vaultUser: 'pa', io: mock });
+    expect(res.ok).toBe(true);
+    const argv = seen[0];
+    expect(argv[0]).toBe('bash');
+    expect(argv[1]).toBe('-c');
+    // Watcher: snapshot mtime, background the TUI, kill once the cred file advances.
+    expect(argv[2]).toContain('stat -c %Y "$cred"');
+    expect(argv[2]).toContain('kill "$pid"');
+    expect(argv[3]).toBe('asx-login');
+    expect(argv[4]).toBe('.gemini/antigravity-cli/antigravity-oauth-token');
+    expect(argv[5]).toBe('/home/pa/.local/bin/agy');
   });
 
   it('maps exec 127 after which succeeded (stale PATH) to the same missing-binary error', async () => {

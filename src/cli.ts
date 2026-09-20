@@ -95,6 +95,47 @@ program
 
 interface ListOpts { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean; force?: boolean }
 
+/** Refetch live usage for one account: normalize lines, persist the quota
+ * snapshot (history/chart source) and the 5-minute text cache. '' on failure. */
+async function fetchAccountUsage(provider: string, accountName: string): Promise<string> {
+  try {
+    await ensureFresh(provider, accountName, false); // auto-refresh expired token before reading usage
+    const raw = await (getAdapter(provider).getUsage?.(accountName) ?? Promise.resolve(''));
+    // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
+    const usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+    const nowMs = Date.now();
+    // Persist a snapshot per quota window so `asx usage history/chart`
+    // have data even when the gateway dashboard isn't polling.
+    const qs = usage.split('\n')
+      .map((l) => parseQuotaFromUsageText(l, nowMs))
+      .filter((q): q is NonNullable<typeof q> => q != null);
+    if (qs.length) defaultStatsManager.recordUsageSnapshot(accountName, provider, qs, nowMs);
+    if (usage) defaultStatsManager.setUsageText(accountName, provider, usage, nowMs);
+    return usage;
+  } catch {
+    return '';
+  }
+}
+
+/** Same 5-minute cache rule as `asx usage`, applied before `history`/`chart`
+ * read recorded snapshots: every account whose cached text is missing or
+ * stale gets refetched (which also records a fresh history row). */
+async function refreshStaleUsage(provider?: string, account?: string): Promise<void> {
+  const targets: Array<{ p: string; name: string }> = [];
+  for (const p of provider ? [provider] : listKnownProviders()) {
+    for (const a of listAccounts(p)) {
+      if (account && a.name !== account) continue;
+      const cached = defaultStatsManager.getUsageText(a.name);
+      if (!cached || Date.now() - cached.ts >= USAGE_CACHE_TTL_MS) targets.push({ p, name: a.name });
+    }
+  }
+  for (const t of targets) {
+    if (process.stdout.isTTY) process.stdout.write(`\r\x1b[K${chalk.gray(`Refreshing usage — ${t.name}`)}`);
+    await fetchAccountUsage(t.p, t.name);
+  }
+  if (targets.length && process.stdout.isTTY) process.stdout.write('\r\x1b[K');
+}
+
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
 /** Shared by `asx list` and `asx usage`: renders the account table; `opts.usage` adds live quota bars. */
@@ -159,7 +200,6 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
         : listAccounts(p);
       if (accts.length === 0) continue; // skip providers with no accounts
       const active = getActive(p);
-      const adapter = getAdapter(p);
 
       for (const a of accts) {
         if (opts.debug) {
@@ -181,22 +221,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
           } else {
             spinLabel = a.name;
             startSpinner();
-            try {
-              await ensureFresh(p, a.name, false); // auto-refresh expired token before reading usage
-              const raw = await (adapter.getUsage?.(a.name) ?? Promise.resolve(''));
-              // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
-              usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
-              const nowMs = Date.now();
-              // Persist a snapshot per quota window so `asx usage history/chart`
-              // have data even when the gateway dashboard isn't polling.
-              const qs = usage.split('\n')
-                .map((l) => parseQuotaFromUsageText(l, nowMs))
-                .filter((q): q is NonNullable<typeof q> => q != null);
-              if (qs.length) defaultStatsManager.recordUsageSnapshot(a.name, p, qs, nowMs);
-              if (usage) defaultStatsManager.setUsageText(a.name, p, usage, nowMs);
-            } catch {
-              usage = '';
-            }
+            usage = await fetchAccountUsage(p, a.name);
           }
         }
 
@@ -383,12 +408,11 @@ async function runVaultLoginFlow(
         vaultUser,
         onEnsure: reportHarnessEnsure,
       });
-      if (res.error && /not installed|command not found/i.test(res.error)) {
-        console.error(chalk.red(res.error));
+      if (!res.ok) {
+        // Failed login (non-zero exit, timeout, signal) must not fall through
+        // to account registration.
+        console.error(chalk.red(res.error || `Login process exited with code ${res.code}.`));
         return null;
-      }
-      if (!res.ok && res.code !== 0) {
-        console.log(chalk.yellow(`[asx vault] Login process exited with code ${res.code}.`));
       }
     }
   }
@@ -575,6 +599,7 @@ program
 
 const usageCmd = program
   .command('usage [provider]')
+  .alias('u')
   .description('Live quota usage bars per account (was `asx ls -u`; cached <5m). Subcommands: history, chart')
   .option('-f, --force', 'Bypass the 5-minute usage cache and refetch')
   .action(async (provider?: string, opts: ListOpts = {}) => runAccountList(provider, { ...opts, usage: true }));
@@ -592,6 +617,7 @@ interface UsageQueryOpts {
 
 usageCmd
   .command('history')
+  .alias('h')
   .description('Print recorded quota snapshots (newest first)')
   .option('--account <name>', 'Only this account')
   .option('--provider <p>', 'Only this provider')
@@ -602,6 +628,7 @@ usageCmd
   .action(async (opts: UsageQueryOpts) => {
     const { RequestLog } = await import('./gateway/request-log.js');
     const { parseTimeArg, formatTs } = await import('./cli-usage.js');
+    await refreshStaleUsage(opts.provider, opts.account);
     const now = Date.now();
     const from = parseTimeArg(opts.from, now) ?? now - 14 * 86_400_000;
     const to = parseTimeArg(opts.to, now) ?? now;
@@ -633,6 +660,7 @@ usageCmd
 
 usageCmd
   .command('chart')
+  .alias('c')
   .description('Line chart of usage % over time — x: time, y: used %, one line per account')
   .option('--account <name>', 'Only this account')
   .option('--provider <p>', 'Only this provider')
@@ -644,6 +672,7 @@ usageCmd
   .action(async (opts: UsageQueryOpts) => {
     const { RequestLog } = await import('./gateway/request-log.js');
     const { parseTimeArg, formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
+    await refreshStaleUsage(opts.provider, opts.account);
     const now = Date.now();
     const from = parseTimeArg(opts.from, now) ?? now - 2 * 86_400_000;
     const to = parseTimeArg(opts.to, now) ?? now;

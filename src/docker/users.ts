@@ -108,7 +108,7 @@ export async function inspectUserCredentials(username: string): Promise<VaultUse
     ([ -f /home/${username}/.codex/auth.json ] || [ -f /home/${username}/.codex/config.json ]) && echo "1" || echo "0"
 
     echo -n "agy:"
-    ([ -f /home/${username}/.gemini/antigravity-cli/antigravity-oauth-token ] || [ -f /home/${username}/.gemini/oauth_creds.json ] || [ -f /home/${username}/.gemini/antigravity-cli/settings.json ]) && echo "1" || echo "0"
+    ([ -f /home/${username}/.gemini/antigravity-cli/antigravity-oauth-token ] || [ -f /home/${username}/.gemini/oauth_creds.json ]) && echo "1" || echo "0"
 
     echo -n "grok:"
     ([ -f /home/${username}/.grok/auth.json ] || [ -f /home/${username}/.grok/credentials.json ]) && echo "1" || echo "0"

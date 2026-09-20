@@ -575,7 +575,9 @@ export async function execInVault(
       child.stdout?.on('data', (buf: Buffer) => { stdout += buf.toString(); });
       child.stderr?.on('data', (buf: Buffer) => { stderr += buf.toString(); });
     }
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill('SIGTERM');
     }, timeoutMs);
     child.on('error', (err) => {
@@ -584,11 +586,17 @@ export async function execInVault(
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      if (signal === 'SIGTERM' && !inherit) {
+      if (timedOut) {
         resolve({ code: 124, stdout, stderr: stderr || `docker exec timed out after ${timeoutMs}ms` });
         return;
       }
-      resolve({ code: code ?? 0, stdout, stderr });
+      // Signal-terminated (Ctrl-C SIGINT, external kill, ...): code is null and
+      // must never collapse to 0 — a killed login is not a successful login.
+      if (code == null) {
+        resolve({ code: 128, stdout, stderr: stderr || `docker exec terminated by ${signal}` });
+        return;
+      }
+      resolve({ code, stdout, stderr });
     });
   });
 }

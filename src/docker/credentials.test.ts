@@ -82,16 +82,34 @@ describe('in-container vault credential files', () => {
     expect(fs.readFileSync(path.join(tmp, 'erin', '.claude.json'), 'utf8')).toBe(cliState);
   });
 
-  it('falls back to Claude CLI state when no OAuth file exists', async () => {
+  it('does not treat bare Claude CLI state as a credential (failed/timed-out login)', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    // `claude` writes ~/.claude.json on startup — even when `claude auth login`
+    // times out before OAuth completes. It must not register as a credential.
+    fs.mkdirSync(path.join(tmp, 'dave'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'dave', '.claude.json'),
+      JSON.stringify({ oauthAccount: {}, hasCompletedOnboarding: true }),
+    );
+
+    expect(await readVaultCredential('dave', 'claude')).toBeNull();
+  });
+
+  it('still accepts a legacy .claude.json that carries the OAuth blob', async () => {
     snapshotEnv();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
     process.env.ASX_IN_CONTAINER = '1';
     process.env.ASX_VAULT_HOME_ROOT = tmp;
 
     fs.mkdirSync(path.join(tmp, 'dave'), { recursive: true });
-    fs.writeFileSync(path.join(tmp, 'dave', '.claude.json'), JSON.stringify({ oauthAccount: {} }));
+    const legacy = JSON.stringify({ claudeAiOauth: { accessToken: 'tok', refreshToken: 'rt' } });
+    fs.writeFileSync(path.join(tmp, 'dave', '.claude.json'), legacy);
 
-    expect(await readVaultCredential('dave', 'claude')).toBe(JSON.stringify({ oauthAccount: {} }));
+    expect(await readVaultCredential('dave', 'claude')).toBe(legacy);
   });
 
   it('prefers the agy CLI OAuth token file over the API-key store', async () => {
@@ -123,6 +141,66 @@ describe('in-container vault credential files', () => {
     fs.writeFileSync(path.join(tmp, 'amy', '.gemini', 'oauth_creds.json'), 'AIza-raw-key');
 
     expect(await readVaultCredential('amy', 'agy')).toBe('AIza-raw-key');
+  });
+
+  it('rejects codex auth.json stubs with no usable token (aborted login)', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    fs.mkdirSync(path.join(tmp, 'dan', '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'dan', '.codex', 'auth.json'),
+      JSON.stringify({ OPENAI_API_KEY: null, tokens: null, last_refresh: null }),
+    );
+
+    expect(await readVaultCredential('dan', 'codex')).toBeNull();
+  });
+
+  it('accepts a real codex auth.json (tokens or API key)', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    fs.mkdirSync(path.join(tmp, 'dan', '.codex'), { recursive: true });
+    const oauth = JSON.stringify({ OPENAI_API_KEY: null, tokens: { access_token: 'at', id_token: 'it' } });
+    fs.writeFileSync(path.join(tmp, 'dan', '.codex', 'auth.json'), oauth);
+    expect(await readVaultCredential('dan', 'codex')).toBe(oauth);
+
+    const keyOnly = JSON.stringify({ OPENAI_API_KEY: 'sk-test' });
+    fs.writeFileSync(path.join(tmp, 'dan', '.codex', 'auth.json'), keyOnly);
+    expect(await readVaultCredential('dan', 'codex')).toBe(keyOnly);
+  });
+
+  it('captures pi auth from the real PI_CODING_AGENT_DIR location', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    // pi's TUI writes ~/.pi/agent/auth.json on /login — not .pi/credentials.json.
+    const auth = JSON.stringify({ anthropic: { type: 'oauth', access: 'tok' } });
+    fs.mkdirSync(path.join(tmp, 'pam', '.pi', 'agent'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'pam', '.pi', 'agent', 'auth.json'), auth);
+
+    expect(await readVaultCredential('pam', 'pi')).toBe(auth);
+  });
+
+  it('rejects empty JSON objects for any provider', async () => {
+    snapshotEnv();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-vault-cred-'));
+    process.env.ASX_IN_CONTAINER = '1';
+    process.env.ASX_VAULT_HOME_ROOT = tmp;
+
+    fs.mkdirSync(path.join(tmp, 'dan', '.cursor'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'dan', '.cursor', 'auth.json'), '{}');
+    expect(await readVaultCredential('dan', 'cursor')).toBeNull();
+
+    fs.mkdirSync(path.join(tmp, 'dan', '.grok'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'dan', '.grok', 'credentials.json'), '{}');
+    expect(await readVaultCredential('dan', 'grok')).toBeNull();
   });
 
   it('stores cursor CLI auth under ~/.config/cursor/auth.json in the vault', () => {

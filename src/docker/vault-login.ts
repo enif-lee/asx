@@ -14,7 +14,18 @@ import { dlog } from '../utils/log.js';
 export const VAULT_LOGIN_PATH = VAULT_DEFAULT_PATH;
 
 export type VaultLoginPlan =
-  | { kind: 'oauth'; argv: string[]; bin: string; env?: Record<string, string> }
+  | {
+      kind: 'oauth';
+      argv: string[];
+      bin: string;
+      env?: Record<string, string>;
+      /**
+       * Home-relative file that signals login completion. Set for harnesses
+       * whose login drops into a session instead of exiting (agy): a watcher
+       * terminates the process once this file is (re)written.
+       */
+      exitAfterCred?: string;
+    }
   | { kind: 'api-token'; provider: string }
   | { kind: 'unsupported'; message: string };
 
@@ -91,7 +102,15 @@ export function resolveVaultLoginPlan(provider: string): VaultLoginPlan {
     p === 'cursor'
       ? { AGENT_CLI_CREDENTIAL_STORE: 'file', NO_OPEN_BROWSER: '1' }
       : undefined;
-  return { kind: 'oauth', argv: cmd, bin: cmd[0], ...(env ? { env } : {}) };
+  return {
+    kind: 'oauth',
+    argv: cmd,
+    bin: cmd[0],
+    ...(env ? { env } : {}),
+    // The agy TUI keeps running as a session after OAuth completes — close it
+    // once the token file lands instead of leaving the user inside the TUI.
+    ...(p === 'agy' ? { exitAfterCred: '.gemini/antigravity-cli/antigravity-oauth-token' } : {}),
+  };
 }
 
 /** `bash -l` sources /etc/profile and drops /opt/asx-harnesses/bin from PATH. */
@@ -117,11 +136,13 @@ export async function defaultWhichInVault(bin: string, user?: string): Promise<s
  * root-home traversal failure shown to vault users as "Permission denied".
  */
 const INSTALL_TIMEOUT_MS = 300_000;
+/** Interactive OAuth needs the user to finish a browser flow; the 60s exec default is far too tight. */
+const LOGIN_TIMEOUT_MS = 600_000;
 
 async function installGrokCliForVaultUser(_user: string): Promise<void> {
   await execInVault(['mkdir', '-p', `${VAULT_HARNESS_PREFIX}/bin`]);
   const install = await execInVault(
-    ['bash', '-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'],
+    ['bash', '-lc', 'set -o pipefail && curl -fsSL https://x.ai/cli/install.sh | bash'],
     {
       env: {
         PATH: VAULT_LOGIN_PATH,
@@ -170,14 +191,17 @@ export function defaultVaultLoginIO(report?: HarnessEnsureReporter): VaultLoginI
     installGrokCli: user ? () => installGrokCliForVaultUser(user) : undefined,
     runScript: async (script) => {
       const home = user ? `/home/${user}` : undefined;
-      const r = await execInVault(['sh', '-c', script], {
+      // pipefail: `curl -fsSL URL | bash` must propagate curl's failure —
+      // otherwise a dead download pipes empty stdin into bash, exits 0, and the
+      // install is falsely reported as successful.
+      const r = await execInVault(['bash', '-c', `set -o pipefail; ${script}`], {
         ...(user ? { user } : {}),
         env: { PATH: VAULT_LOGIN_PATH, ...(home ? { HOME: home } : {}) },
         tty: true,
         timeout: INSTALL_TIMEOUT_MS,
       });
       if (r.code !== 0) {
-        throw new Error(r.stderr || r.stdout || 'harness install script failed');
+        throw new Error(r.stderr || r.stdout || `harness install script failed (exit ${r.code})`);
       }
     },
   });
@@ -217,20 +241,48 @@ export async function performVaultLogin(
     return { ok: true, code: 0, skippedExec: true };
   }
 
+  let ensureError: string | undefined;
   try {
     await io.ensure(canonicalVaultProvider(provider), opts.vaultUser);
   } catch (e: any) {
-    dlog(`[asx vault] ensure ${plan.bin}: ${e?.message || e}`);
+    ensureError = e?.message || String(e);
+    dlog(`[asx vault] ensure ${plan.bin}: ${ensureError}`);
   }
   const pathToBin = await io.which(plan.bin, opts.vaultUser);
   if (!pathToBin) {
-    return { ok: false, code: 1, argv: plan.argv, error: missingBinaryError(plan.bin) };
+    // Surface the install failure — otherwise a dead installer (e.g. a curl
+    // error) is reported only as "binary missing" with no explanation.
+    const detail = ensureError ? ` Install failed: ${ensureError}` : '';
+    return { ok: false, code: 1, argv: plan.argv, error: `${missingBinaryError(plan.bin)}${detail}` };
   }
 
   // Exec the resolved absolute path, not the bare bin name: per-user installs
   // (e.g. cursor-agent in ~/.local/bin) are found by `which` but are NOT on
   // the exec PATH, so a bare name dies with OCI "not found in $PATH".
-  const execArgv = [pathToBin, ...plan.argv.slice(1)];
+  let execArgv = [pathToBin, ...plan.argv.slice(1)];
+  // Harnesses whose login stays open as a session (agy) run under a watcher:
+  // the command is backgrounded and killed once its credential file is
+  // (re)written — comparing mtime so re-logins over an existing file also
+  // work — then the wrapper exits 0. If the process exits on its own first,
+  // its code propagates unchanged.
+  if (plan.exitAfterCred) {
+    execArgv = [
+      'bash',
+      '-c',
+      'cred="$HOME/$1"; shift; "$@" & pid=$!; ' +
+        'start=$(stat -c %Y "$cred" 2>/dev/null || echo 0); ' +
+        'while kill -0 "$pid" 2>/dev/null; do ' +
+        'now=$(stat -c %Y "$cred" 2>/dev/null || echo 0); ' +
+        'if [ "$now" -gt "$start" ]; then ' +
+        'sleep 3; kill "$pid" 2>/dev/null; ' +
+        'for ((i = 0; i < 15; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done; ' +
+        'kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit 0; ' +
+        'fi; sleep 1; done; wait "$pid"',
+      'asx-login',
+      plan.exitAfterCred,
+      ...execArgv,
+    ];
+  }
   // The image leaks a container-wide XDG_CONFIG_HOME=/root/.config (baked in
   // at build time). Linux file-store harnesses (cursor-agent writes
   // $XDG_CONFIG_HOME/<app>/auth.json) would then try to write into /root as
@@ -239,6 +291,7 @@ export async function performVaultLogin(
   const res = await io.exec(execArgv, {
     user: opts.vaultUser,
     interactive: true,
+    timeout: LOGIN_TIMEOUT_MS,
     env: {
       PATH: VAULT_LOGIN_PATH,
       ...(home ? { HOME: home, XDG_CONFIG_HOME: `${home}/.config` } : {}),

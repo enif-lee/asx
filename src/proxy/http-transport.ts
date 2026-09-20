@@ -11,7 +11,7 @@
 // undici's own headers/body timeouts are disabled here — its 300s default
 // body timeout would otherwise cut off multi-minute thinking streams.
 
-import { Agent, type Dispatcher } from 'undici';
+import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { dlog } from '../utils/log.js';
 
 let agent: Agent | undefined;
@@ -35,12 +35,24 @@ export function upstreamDispatcher(): Dispatcher {
   return agent;
 }
 
+const nativeFetch = globalThis.fetch;
+
 /**
  * `fetch` pinned to the shared dispatcher — use for any provider-API call
  * (model refresh, quota checks) so those requests also keep the pool warm.
+ * Uses undici's own fetch: Node's built-in fetch cannot drive a foreign
+ * undici dispatcher (`UND_ERR_INVALID_ARG: invalid onError method` on newer
+ * runtimes where the handler interface has drifted). If `globalThis.fetch`
+ * has been replaced (test stubs), delegate to it — stubs ignore the
+ * dispatcher anyway.
  */
-export const providerFetch: typeof fetch = (input, init) =>
-  fetch(input, { ...(init || {}), dispatcher: upstreamDispatcher() } as RequestInit);
+export const providerFetch: typeof fetch = (input, init) => {
+  if (globalThis.fetch !== nativeFetch) return globalThis.fetch(input, init);
+  return undiciFetch(input as import('undici').RequestInfo, {
+    ...(init as Record<string, unknown> || {}),
+    dispatcher: upstreamDispatcher(),
+  } as import('undici').RequestInit) as unknown as Promise<Response>;
+};
 
 /** Default upstream origins per provider, used for connection prewarming.
  * Cursor is absent on purpose: its agent RPC rides the pooled node http2
@@ -61,7 +73,7 @@ export const PROVIDER_ORIGINS: Record<string, string[]> = {
  * first request pays the handshake itself.
  */
 export function prewarmUpstream(origin: string): void {
-  fetch(origin, { method: 'HEAD', dispatcher: upstreamDispatcher() } as RequestInit)
+  undiciFetch(origin, { method: 'HEAD', dispatcher: upstreamDispatcher() })
     .then((res) => { res.body?.cancel().catch(() => {}); })
     .catch((e) => { dlog(`[asx-proxy] prewarm ${origin} failed: ${e?.message || e}`); });
 }

@@ -126,7 +126,7 @@ async function defaultNpmInstall(pkg: string): Promise<void> {
 
 /** Official installer: ~/.local/bin/{agent,cursor-agent}. Copy into /usr/local so vault users can exec it. */
 export async function installCursorCli(): Promise<void> {
-  await execFileAsync('bash', ['-lc', 'curl -fsSL https://cursor.com/install | bash'], {
+  await execFileAsync('bash', ['-lc', 'set -o pipefail && curl -fsSL https://cursor.com/install | bash'], {
     timeout: 180_000,
     env: process.env,
   });
@@ -166,7 +166,7 @@ export async function installCursorCli(): Promise<void> {
 export async function installDevinCli(): Promise<void> {
   let installError: unknown = null;
   try {
-    await execFileAsync('bash', ['-lc', 'curl -fsSL https://cli.devin.ai/install.sh | bash'], {
+    await execFileAsync('bash', ['-lc', 'set -o pipefail && curl -fsSL https://cli.devin.ai/install.sh | bash'], {
       timeout: 180_000,
       env: process.env,
     });
@@ -224,7 +224,7 @@ export async function installGrokCli(
   runInstaller: () => Promise<void> = async () => {
     const fs = await import('node:fs');
     fs.mkdirSync(harnessBinDir(), { recursive: true });
-    await execFileAsync('bash', ['-lc', 'curl -fsSL https://x.ai/cli/install.sh | bash'], {
+    await execFileAsync('bash', ['-lc', 'set -o pipefail && curl -fsSL https://x.ai/cli/install.sh | bash'], {
       timeout: 300_000,
       env: { ...process.env, GROK_BIN_DIR: harnessBinDir() },
     });
@@ -256,7 +256,7 @@ export async function installGrokCli(
 export async function installAgyCli(): Promise<void> {
   let installError: unknown = null;
   try {
-    await execFileAsync('bash', ['-lc', 'curl -fsSL https://antigravity.google/cli/install.sh | bash'], {
+    await execFileAsync('bash', ['-lc', 'set -o pipefail && curl -fsSL https://antigravity.google/cli/install.sh | bash'], {
       timeout: 180_000,
       env: process.env,
     });
@@ -290,7 +290,9 @@ export function defaultHarnessIO(): HarnessIO {
 }
 
 async function defaultRunScript(script: string): Promise<void> {
-  await execFileAsync('sh', ['-c', script], { timeout: 300_000 });
+  // pipefail: `curl -fsSL URL | bash` must propagate curl's failure — otherwise
+  // a dead download pipes empty stdin into bash, which exits 0 and masks it.
+  await execFileAsync('bash', ['-c', `set -o pipefail; ${script}`], { timeout: 300_000 });
 }
 
 /**
@@ -321,6 +323,12 @@ export async function ensureHarness(
 
   const finish = async (installed: boolean): Promise<HarnessEnsureResult> => {
     const path = await io.which(recipe.bin);
+    if (installed && !path) {
+      // The installer exited 0 but produced no binary — e.g. a masked curl
+      // failure in a `curl | bash` pipeline. Throw so the outer catch reports
+      // 'failed' instead of a false "installed".
+      throw new Error(`'${recipe.bin}' install finished but the binary is still not on PATH`);
+    }
     if (installed) report?.({ type: 'installed', id: recipe.id, bin: recipe.bin, path: path || undefined });
     return {
       id: recipe.id,
