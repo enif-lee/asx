@@ -33,6 +33,7 @@ export function AccountCard({ row }: { row: UsageRow }) {
             usedPct={w.usedPct}
             elapsedPct={w.elapsedPct}
             label={w.label}
+            resetLabel={w.resetLabel}
           />
         ))}
       </div>

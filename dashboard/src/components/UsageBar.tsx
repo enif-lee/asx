@@ -13,14 +13,21 @@ const levelText: Record<string, string> = {
   danger: 'text-[var(--usage-danger)]',
 };
 
-export function UsageBar({ usedPct, elapsedPct, label }: WindowBarInput & { label?: string }) {
+export function UsageBar({ usedPct, elapsedPct, label, resetLabel }: WindowBarInput & { label?: string; resetLabel?: string }) {
   const b = windowBarLayout({ usedPct, elapsedPct });
   return (
     <div className="win mt-1 mb-0" data-testid="window-block">
       <div className="flex items-baseline justify-between gap-2">
         <span className="font-mono text-[10px] text-[#9a9a9a]">{label}</span>
-        <span className={cn('text-[11px] tabular-nums', levelText[b.level])} data-testid="win-pct">
-          {b.usedLabel}
+        <span className="flex items-baseline gap-1.5">
+          {resetLabel ? (
+            <span className="text-[10px] tabular-nums text-[#7a7a7a]" data-testid="win-reset">
+              {resetLabel}
+            </span>
+          ) : null}
+          <span className={cn('text-[11px] tabular-nums', levelText[b.level])} data-testid="win-pct">
+            {b.usedLabel}
+          </span>
         </span>
       </div>
       <div className="usage-bar-track relative mt-1 mb-0.5 h-[3px] overflow-visible bg-[#2e2e2e]" data-testid="usage-bar-track">
