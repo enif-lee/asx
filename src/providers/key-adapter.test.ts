@@ -232,7 +232,7 @@ describe('grok billing', () => {
     const lines = out.split('\n');
     expect(lines[0]).toContain('7d:');
     expect(lines[0]).toContain('used 74.0%');
-    expect(out).toContain('7d/build:');
+    expect(out).not.toContain('7d/build:');
     expect(out).toContain('monthly:');
     expect(out).toContain('($29.31/$150.00)');
     expect(out).toMatch(/\d+d \d+h left|\d+h \d+m left/);

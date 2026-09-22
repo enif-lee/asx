@@ -95,7 +95,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | Frontend | `asx grok`. Agent wire: OpenAI Chat Completions (`POST /v1/chat/completions`). Injection: scratch `GROK_HOME` — 세션/훅/스킬은 `~/.grok` 심링크, `config.toml`은 복제 후 `allowed_models`·`[model."<id>"]` 덮어씀 (1.0 퍼스트파티 카탈로그 차단). `auth.json` 미공유 |
 | Backend | OIDC JWT(`ey…`) → `POST https://cli-chat-proxy.grok.com/v1/chat/completions` (grok-cli 헤더군 + `x-grok-model-override`). API key(`xai-…`) → `POST https://api.x.ai/v1/chat/completions`. `reasoning_effort` 지원. 스트림 전용 |
 | Models API | OIDC → `GET https://cli-chat-proxy.grok.com/v1/models`; API key → `GET https://api.x.ai/v1/models`. 기본값: `grok-build` |
-| Usage | OIDC → `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` → 주간 풀(`7d`), 제품별 breakdown(`7d/<product>`), 월간 allowance(`monthly`, $), prepaid balance, on-demand. API key → `GET https://api.x.ai/v1/api-key`(메타데이터) + `/v1/models`의 rate-limit 헤더 |
+| Usage | OIDC → `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` → 주간 풀(`7d`), 월간 allowance(`monthly`, $), prepaid balance, on-demand. API key → `GET https://api.x.ai/v1/api-key`(메타데이터) + `/v1/models`의 rate-limit 헤더 |
 | Credential | **vault-only**: `/home/<u>/.grok/credentials.json` (fallback `auth.json`) — issuer-keyed wrapper `{"<issuer>::<uuid>":{key,refresh_token,oidc_issuer,oidc_client_id,expires_at}}` 또는 API key. host `~/.grok`/env는 읽지 않음 |
 | Refresh | `POST <oidc_issuer>/oauth2/token` (form-encoded refresh_token grant, grok-cli 헤더 필요 — 아니면 Cloudflare 거부). 회전된 credential은 vault에만 기록 |
 | Vault login | `grok login` (`curl -fsSL https://x.ai/cli/install.sh | bash`, root 설치 후 바이너리 정규화) |

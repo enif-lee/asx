@@ -250,7 +250,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
     rows.sort((a, b) => a.name.localeCompare(b.name));
 
     // Align every quota bar at the same x across the whole table: labels differ
-    // in width (`5h:` vs `total:` vs `7d/build:`), so pad each bar line's prefix
+    // in width (`5h:` vs `total:` vs `monthly:`), so pad each bar line's prefix
     // to the widest one. Non-bar lines (plan=, on-demand=, …) untouched.
     if (opts.usage) {
       const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');

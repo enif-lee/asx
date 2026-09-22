@@ -256,13 +256,6 @@ export function parseGrokBilling(defaultBody: any, creditsBody?: any): GrokBilli
   };
 }
 
-function shortGrokProduct(name: string): string {
-  if (name === 'GrokBuild') return 'build';
-  if (name === 'Api' || name === 'API') return 'api';
-  if (name === 'GrokChat') return 'chat';
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, '');
-}
-
 /** Render a billing snapshot in asx's `used X%` bar style (weekly first). */
 export function formatGrokBilling(snap: GrokBillingSnapshot, nowMs = Date.now()): string {
   const lines: string[] = [];
@@ -271,9 +264,6 @@ export function formatGrokBilling(snap: GrokBillingSnapshot, nowMs = Date.now())
     const used = snap.weeklyPct;
     const r = snap.weeklyEnd ? formatReset(snap.weeklyEnd, nowMs) : '';
     lines.push(`7d: ${renderUsageBar(used, weeklyElapsed)} used ${used.toFixed(1)}%${r ? ` - ${r}` : ''}`);
-    for (const p of snap.products) {
-      lines.push(`7d/${shortGrokProduct(p.name)}: ${renderUsageBar(p.pct, weeklyElapsed)} used ${p.pct.toFixed(1)}%`);
-    }
   }
   if (snap.monthlyLimitCents != null && snap.monthlyLimitCents > 0 && snap.monthlyUsedCents != null) {
     const used = snap.monthlyUsedCents;
@@ -359,13 +349,10 @@ async function fetchGrokQuotas(accountName: string): Promise<Array<{
   }
   if (!fetched.defBody && !fetched.credBody) return [];
   const snap = parseGrokBilling(fetched.defBody, fetched.credBody);
-  // Mirror text order: weekly, product breakdown, monthly allowance.
+  // Mirror text order: weekly, monthly allowance.
   const out: Array<{ label?: string; used: number; limit: number; resetsAt?: string; windowStart?: string }> = [];
   if (snap.weeklyPct != null) {
     out.push({ label: '7d', used: snap.weeklyPct, limit: 100, resetsAt: snap.weeklyEnd, windowStart: snap.weeklyStart });
-    for (const p of snap.products) {
-      out.push({ label: `7d/${shortGrokProduct(p.name)}`, used: p.pct, limit: 100, resetsAt: snap.weeklyEnd, windowStart: snap.weeklyStart });
-    }
   }
   if (snap.monthlyLimitCents != null && snap.monthlyLimitCents > 0 && snap.monthlyUsedCents != null) {
     const usedPct = Math.min(100, (snap.monthlyUsedCents / snap.monthlyLimitCents) * 100);
