@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   vaultUser: null as string | null,
   vaultRead: null as string | null,
   buckets: null as any[] | null,
+  summary: null as any,
   project: 'default-cli-project',
 }));
 
@@ -41,10 +42,11 @@ vi.mock('../proxy/agy-codeassist.js', async (importOriginal) => {
     ...actual,
     resolveAgyProject: vi.fn(async () => state.project),
     retrieveAgyUserQuota: vi.fn(async () => state.buckets),
+    retrieveAgyUserQuotaSummary: vi.fn(async () => state.summary),
   };
 });
 
-import { agyAdapter, agyQuotaRows } from './agy.js';
+import { agyAdapter, agyQuotaRows, agyQuotaSummaryRows } from './agy.js';
 
 const OAUTH_CRED = JSON.stringify({
   token: {
@@ -64,6 +66,7 @@ describe('agyAdapter (vault-only)', () => {
     state.vaultUser = null;
     state.vaultRead = null;
     state.buckets = null;
+    state.summary = null;
     vaultWrites.length = 0;
     vi.unstubAllGlobals();
   });
@@ -99,13 +102,14 @@ describe('agyAdapter (vault-only)', () => {
 
     const usage = await agyAdapter.getUsage('work');
     expect(usage).toContain('Antigravity OAuth');
-    expect(usage).toContain('Session:');
+    expect(usage).toContain('gemini:');
     expect(usage).toContain('50.0%');
-    expect(usage).toContain('more at 100%');
+    expect(usage).toContain('claude:');
+    expect(usage).not.toContain('more at 100%');
     expect(usage).not.toContain('chat_20706');
   });
 
-  it('getQuotas returns pooled rows (Session/Claude) with the worst member', async () => {
+  it('getQuotas returns pooled rows (gemini/claude) with the worst member', async () => {
     state.vaultUser = 'work-agy';
     state.vaultRead = OAUTH_CRED;
     state.buckets = [
@@ -114,7 +118,7 @@ describe('agyAdapter (vault-only)', () => {
       { modelId: 'tab_flash_lite_preview', remainingFraction: 0.1 },
     ];
     const quotas = await agyAdapter.getQuotas!('work');
-    expect(quotas).toEqual([{ label: 'Session', used: 50, limit: 100, resetsAt: '2099-01-01T00:00:00Z' }]);
+    expect(quotas).toEqual([{ label: 'gemini', used: 50, limit: 100, resetsAt: '2099-01-01T00:00:00Z' }]);
   });
 
   it('masks API keys from the vault', async () => {
@@ -184,7 +188,7 @@ describe('agyAdapter (vault-only)', () => {
     expect(res.message).toContain('API key');
   });
 
-  it('agyQuotaRows pools per-model buckets like OpenUsage (Session / Claude)', () => {
+  it('agyQuotaRows pools per-model buckets like OpenUsage (gemini / claude)', () => {
     const rows = agyQuotaRows([
       { modelId: 'gemini-2.5-flash', remainingFraction: 0.9 },
       { modelId: 'gemini-3.1-pro-high', remainingFraction: 0.75 }, // worst Gemini member
@@ -195,8 +199,8 @@ describe('agyAdapter (vault-only)', () => {
       { modelId: 'gemini-2.5-pro' }, // no fraction — dropped
     ]);
     expect(rows).toEqual([
-      { label: 'Session', used: 25, limit: 100 },
-      { label: 'Claude', used: 50, limit: 100 },
+      { label: 'gemini', used: 25, limit: 100 },
+      { label: 'claude', used: 50, limit: 100 },
     ]);
   });
 
@@ -208,9 +212,61 @@ describe('agyAdapter (vault-only)', () => {
       { modelId: 'gemini-3.1-pro-low', remainingFraction: 0.5, tokenType: 'WEEKLY' },
     ]);
     expect(rows).toEqual([
-      { label: 'Session', used: 0, limit: 100, resetsAt: '2030-01-01T00:00:00Z' },
-      { label: 'Session (WEEKLY)', used: 50, limit: 100 },
-      { label: 'Session (WTUS)', used: 50, limit: 100 },
+      { label: 'gemini', used: 0, limit: 100, resetsAt: '2030-01-01T00:00:00Z' },
+      { label: 'gemini (WEEKLY)', used: 50, limit: 100 },
+      { label: 'gemini (WTUS)', used: 50, limit: 100 },
+    ]);
+  });
+
+
+  it("agyQuotaSummaryRows parses groups with Weekly and Five-Hour windows", () => {
+    const summary = {
+      groups: [
+        {
+          displayName: "GEMINI MODELS",
+          description: "Models within this group: Gemini Flash, Gemini Pro",
+          buckets: [
+            { displayName: "Weekly Limit Remaining", window: "WEEKLY", remainingFraction: 0.9674, resetTime: "2026-09-24T12:00:00Z" },
+            { displayName: "Five Hour Limit Remaining", window: "FIVE_HOUR", remainingFraction: 0.8508, resetTime: "2026-09-22T14:30:00Z" },
+          ],
+        },
+        {
+          displayName: "CLAUDE AND GPT MODELS",
+          description: "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+          buckets: [
+            { displayName: "Weekly Limit Remaining", window: "WEEKLY", remainingFraction: 1.0, resetTime: "2026-09-24T12:00:00Z" },
+            { displayName: "Five Hour Limit Remaining", window: "FIVE_HOUR", remainingFraction: 1.0, resetTime: "2026-09-22T14:30:00Z" },
+          ],
+        },
+      ],
+    };
+    const rows = agyQuotaSummaryRows(summary);
+    expect(rows).toEqual([
+      { label: "gemini (5h)", used: 14.9, limit: 100, resetsAt: "2026-09-22T14:30:00Z" },
+      { label: "gemini (7d)", used: 3.3, limit: 100, resetsAt: "2026-09-24T12:00:00Z" },
+      { label: "claude (5h)", used: 0, limit: 100, resetsAt: "2026-09-22T14:30:00Z" },
+      { label: "claude (7d)", used: 0, limit: 100, resetsAt: "2026-09-24T12:00:00Z" },
+    ]);
+  });
+
+  it("prefers retrieveUserQuotaSummary over legacy retrieveUserQuota", async () => {
+    state.vaultUser = "work-agy";
+    state.vaultRead = OAUTH_CRED;
+    state.summary = {
+      groups: [
+        {
+          displayName: "GEMINI MODELS",
+          buckets: [
+            { displayName: "Weekly Limit Remaining", remainingFraction: 0.9, resetTime: "2026-09-24T00:00:00Z" },
+            { displayName: "Five Hour Limit Remaining", remainingFraction: 0.8, resetTime: "2026-09-22T15:00:00Z" },
+          ],
+        },
+      ],
+    };
+    const quotas = await agyAdapter.getQuotas!("work");
+    expect(quotas).toEqual([
+      { label: "gemini (5h)", used: 20, limit: 100, resetsAt: "2026-09-22T15:00:00Z" },
+      { label: "gemini (7d)", used: 10, limit: 100, resetsAt: "2026-09-24T00:00:00Z" },
     ]);
   });
 

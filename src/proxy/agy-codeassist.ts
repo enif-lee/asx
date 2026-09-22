@@ -210,3 +210,50 @@ export async function retrieveAgyUserQuota(
     return null;
   }
 }
+
+export interface AgyQuotaSummaryBucket {
+  bucketId?: string;
+  displayName?: string;
+  description?: string;
+  window?: string;
+  remainingFraction?: number;
+  remainingAmount?: number;
+  resetTime?: string;
+}
+
+export interface AgyQuotaSummaryGroup {
+  displayName?: string;
+  description?: string;
+  buckets?: AgyQuotaSummaryBucket[];
+}
+
+export interface AgyQuotaSummaryResponse {
+  groups?: AgyQuotaSummaryGroup[];
+  buckets?: AgyQuotaSummaryBucket[];
+  description?: string;
+}
+
+/** POST /v1internal:retrieveUserQuotaSummary → quota summary with group/window breakdown, or null. */
+export async function retrieveAgyUserQuotaSummary(
+  token: string,
+  project: string,
+  fetchImpl: typeof fetch = providerFetch,
+): Promise<AgyQuotaSummaryResponse | null> {
+  try {
+    const res = await fetchImpl(`${AGY_CODEASSIST_BASE}/v1internal:retrieveUserQuotaSummary`, {
+      method: "POST",
+      headers: agyCodeAssistHeaders(token),
+      body: JSON.stringify({ project }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      dlog(`[agy-codeassist] retrieveUserQuotaSummary -> ${res.status}`);
+      return null;
+    }
+    const j: any = await res.json().catch(() => null);
+    return j && typeof j === "object" ? j : null;
+  } catch (e: any) {
+    dlog(`[agy-codeassist] retrieveUserQuotaSummary failed: ${e?.message || e}`);
+    return null;
+  }
+}

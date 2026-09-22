@@ -8,8 +8,9 @@ import {
   agyOAuthFromCred,
   resolveAgyProject,
   retrieveAgyUserQuota,
+  retrieveAgyUserQuotaSummary,
 } from '../proxy/agy-codeassist.js';
-import type { AgyQuotaBucket } from '../proxy/agy-codeassist.js';
+import type { AgyQuotaBucket, AgyQuotaSummaryResponse } from '../proxy/agy-codeassist.js';
 
 const GEMINI_MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
@@ -55,11 +56,59 @@ interface AgyQuotaRow {
  * over two shared pools (same shape OpenUsage reports): every `gemini-*`
  * model drains the Gemini pool and every non-Gemini model (claude-*, gpt-oss,
  * …) drains the second pool. Per-model rows would be 23 copies of two meters,
- * so buckets collapse into `Session` (Gemini) and `Claude` (non-Gemini) rows.
+ * so buckets collapse into `gemini` and `claude` (non-Gemini) rows.
  * `used` is the consumed fraction (1 - remainingFraction) in percent — the
  * pool row takes the worst member and the earliest reset, and a distinct
  * `tokenType` splits a pool row further (e.g. a future weekly window).
  */
+
+export function agyQuotaSummaryRows(summary: AgyQuotaSummaryResponse | null | undefined): AgyQuotaRow[] {
+  if (!summary) return [];
+  const out: AgyQuotaRow[] = [];
+  const groups = summary.groups || [];
+  for (const g of groups) {
+    const groupName = g.displayName || "";
+    const isGemini = /gemini/i.test(groupName) || !/claude|gpt/i.test(groupName);
+    const pool = isGemini ? "gemini" : "claude";
+    for (const b of g.buckets || []) {
+      const frac = typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction)
+        ? b.remainingFraction
+        : typeof (b as any).remaining_fraction === "number" && Number.isFinite((b as any).remaining_fraction)
+          ? (b as any).remaining_fraction
+          : undefined;
+      if (frac == null) continue;
+      const used = Math.max(0, Math.min(100, (1 - frac) * 100));
+      const roundedUsed = Math.round(used * 10) / 10;
+      const desc = (b.displayName || (b as any).display_name || b.window || "").toLowerCase();
+      let winLabel = "5h";
+      if (/week|7d/i.test(desc)) {
+        winLabel = "7d";
+      } else if (/five|5h|5-hour/i.test(desc)) {
+        winLabel = "5h";
+      } else if (b.window) {
+        winLabel = b.window.toLowerCase();
+      }
+      const resetTime = b.resetTime || (b as any).reset_time;
+      out.push({
+        label: `${pool} (${winLabel})`,
+        used: roundedUsed,
+        limit: 100,
+        ...(resetTime ? { resetsAt: resetTime } : {}),
+      });
+    }
+  }
+  const rank = (label: string) => {
+    const l = label.toLowerCase();
+    if (l.startsWith("gemini (5h)")) return 0;
+    if (l.startsWith("gemini (7d)")) return 1;
+    if (l.startsWith("gemini")) return 2;
+    if (l.startsWith("claude (5h)")) return 3;
+    if (l.startsWith("claude (7d)")) return 4;
+    return 5;
+  };
+  return out.sort((a, b) => rank(a.label) - rank(b.label) || a.label.localeCompare(b.label));
+}
+
 export function agyQuotaRows(buckets: AgyQuotaBucket[] | null | undefined): AgyQuotaRow[] {
   const pools = new Map<string, { used: number; resetsAt?: string; types: Set<string> }>();
   for (const b of buckets || []) {
@@ -67,7 +116,7 @@ export function agyQuotaRows(buckets: AgyQuotaBucket[] | null | undefined): AgyQ
     if (typeof id !== 'string' || !id || /^(chat_|tab_)/.test(id)) continue;
     const frac = b.remainingFraction;
     if (typeof frac !== 'number' || !Number.isFinite(frac)) continue;
-    const pool = /^gemini/i.test(id) ? 'Session' : 'Claude';
+    const pool = /^gemini/i.test(id) ? 'gemini' : 'claude';
     const used = Math.max(0, Math.min(100, (1 - frac) * 100));
     const key = `${pool}${b.tokenType ? `|${b.tokenType}` : ''}`;
     const e = pools.get(key) ?? { used: 0, types: new Set<string>() };
@@ -86,8 +135,8 @@ export function agyQuotaRows(buckets: AgyQuotaBucket[] | null | undefined): AgyQ
     const label = (typesPerPool.get(pool) ?? 0) > 1 && tokenType ? `${pool} (${tokenType})` : pool;
     out.push({ label, used: e.used, limit: 100, ...(e.resetsAt ? { resetsAt: e.resetsAt } : {}) });
   }
-  // Session (the Gemini pool) leads — it is the pool most requests drain.
-  const rank = (label: string) => (label.startsWith('Session') ? 0 : label.startsWith('Claude') ? 1 : 2);
+  // gemini leads — it is the pool most requests drain.
+  const rank = (label: string) => (label.startsWith('gemini') || label.startsWith('Session') ? 0 : label.toLowerCase().startsWith('claude') ? 1 : 2);
   return out.sort((a, b) => rank(a.label) - rank(b.label) || a.label.localeCompare(b.label));
 }
 
@@ -103,6 +152,11 @@ function agyExpiryMs(v: string | undefined): number | null {
 
 async function fetchAgyQuotaRows(accessToken: string): Promise<AgyQuotaRow[]> {
   const project = await resolveAgyProject(accessToken);
+  const summary = await retrieveAgyUserQuotaSummary(accessToken, project);
+  if (summary?.groups?.length) {
+    const summaryRows = agyQuotaSummaryRows(summary);
+    if (summaryRows.length) return summaryRows;
+  }
   const buckets = await retrieveAgyUserQuota(accessToken, project);
   return agyQuotaRows(buckets);
 }
@@ -211,15 +265,11 @@ export const agyAdapter: ProviderAdapter = {
       const rows = await fetchAgyQuotaRows(oauth.accessToken);
       if (!rows.length) return 'Antigravity OAuth\n  ⚠ Unable to fetch quota — no buckets returned.';
       const now = Date.now();
-      const consumed = rows.filter((r) => r.used > 0);
-      const shown = consumed.length ? consumed : rows.slice(0, 5);
       let out = 'Antigravity OAuth';
-      for (const r of shown) {
+      for (const r of rows) {
         const reset = r.resetsAt ? ` - ${formatReset(r.resetsAt, now)}` : '';
         out += `\n  ${r.label}: ${renderUsageBar(r.used)} used ${r.used.toFixed(1)}%${reset}`;
       }
-      const rest = rows.length - shown.length;
-      if (rest > 0) out += `\n  …${rest} more at 100% remaining`;
       return out;
     } catch {
       return 'Antigravity OAuth\n  ⚠ Unable to fetch quota.';

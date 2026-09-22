@@ -41,12 +41,13 @@ export function parseQuotaFromUsageText(text: string, now = Date.now()): QuotaWi
   };
 }
 
-// Window label from the first quota line's `xxx:` prefix (e.g. `5h:`, `total:`).
+// Window label from the first quota line's `xxx:` prefix (e.g. `5h:`, `gemini (7d):`, `total:`).
 function labelFromUsageText(text: string): string {
   for (const line of text.split('\n')) {
-    const m = line.match(/^\s*([^:\s]+):/);
-    if (!m) continue;
-    if (/used\s+\d|%\s*\/\s*\d|\(\d+(?:\.\d+)?\/\d+(?:\.\d+)?\)/.test(line)) return m[1];
+    const m = line.match(/^\s*([^:]+?)\s*:/);
+    if (m && /used\s+\d|%\s*\/\s*\d|\(\d+(?:\.\d+)?\/\d+(?:\.\d+)?\)/.test(line)) return m[1].trim();
+    const fallback = line.match(/^\s*([^:\s]+):/);
+    if (fallback && /used\s+\d|%\s*\/\s*\d|\(\d+(?:\.\d+)?\/\d+(?:\.\d+)?\)/.test(line)) return fallback[1];
   }
   return '';
 }
@@ -124,6 +125,15 @@ export class UsageQuotaCache {
     }
     this.entries.set(key, { at: t, quotas });
     return quotas;
+  }
+}
+
+/** Menubar icon reads `?cached=1` so its 30s poll does not refresh provider quotas. */
+export function isCachedUsageRequest(url: string | undefined): boolean {
+  try {
+    return new URL(url || '/', 'http://127.0.0.1').searchParams.get('cached') === '1';
+  } catch {
+    return false;
   }
 }
 

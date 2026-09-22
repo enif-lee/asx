@@ -38,8 +38,13 @@ export function formatTs(ts: number): string {
 export function pickWindowLabel(labels: string[]): string | undefined {
   if (!labels.length) return undefined;
   const find = (re: RegExp) => labels.find((l) => re.test(l.toLowerCase()));
-  return find(/^(7d|7-day|week|weekly)$/)
+  return find(/gemini.*(week|7d)|(week|7d).*gemini/)
+    ?? find(/^(7d|7-day|week|weekly)$/)
     ?? find(/week|7d/)
+    ?? find(/^gemini$/)
+    ?? find(/^session$/)
+    ?? find(/gemini/)
+    ?? find(/session/)
     ?? find(/month|30d|total|billing|period/)
     ?? labels[0];
 }
@@ -56,6 +61,16 @@ export interface ChartSeries {
  * Group history rows into one series per account. `window` forces a label;
  * without it each account uses pickWindowLabel over its own labels.
  */
+function matchesSeriesLabel(rowLabel: string, targetLabel: string): boolean {
+  if (rowLabel === targetLabel) return true;
+  const a = rowLabel.toLowerCase();
+  const b = targetLabel.toLowerCase();
+  if (a === b) return true;
+  if ((a === 'gemini' || a === 'session' || a === 'gemini (7d)') &&
+      (b === 'gemini' || b === 'session' || b === 'gemini (7d)')) return true;
+  return false;
+}
+
 export function buildChartSeries(rows: UsageHistoryRow[], window?: string): ChartSeries[] {
   const byAccount = new Map<string, UsageHistoryRow[]>();
   for (const r of rows) {
@@ -77,7 +92,7 @@ export function buildChartSeries(rows: UsageHistoryRow[], window?: string): Char
       label = pickWindowLabel(labels);
     }
     const pts = acctRows
-      .filter((r) => r.label === label)
+      .filter((r) => matchesSeriesLabel(r.label, label!))
       .map((r) => ({ ts: r.ts, pct: r.pct }))
       .sort((a, b) => a.ts - b.ts);
     if (pts.length) series.push({ name: account, label: label || '', points: pts });

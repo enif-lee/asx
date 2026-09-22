@@ -22,7 +22,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | Z.AI | `zai` (`glm`) | ❌ | ✅ | ✅ `/paas/v4/models` | ✅ 5h 토큰 쿼터 |
 | Cursor | `cursor` | ⚠️ `asx cursor` — `agent-local` only | ✅ experimental | ✅ `AiService/AvailableModels` | ✅ total / auto / api |
 | Pi | `pi` | ✅ `asx pi` — Chat Completions (grok wire 재사용) | ❌ | — | ❌ (레이블만) |
-| Antigravity | `agy` (`gemini`) | ✅ `asx agy` — Gemini generateContent | ✅ | ✅ `fetchAvailableModels` / `/v1beta/models` | ✅ Session + Claude 풀 |
+| Antigravity | `agy` (`gemini`) | ✅ `asx agy` — Gemini generateContent | ✅ | ✅ `fetchAvailableModels` / `/v1beta/models` | ✅ gemini (7d/5h) + claude (7d/5h) 풀 |
 | Devin | `devin` | ⚠️ `asx devin` — Connect-RPC surface | ✅ | ✅ `GetCliModelConfigs` + 팀 설정 캐시 | ✅ daily + weekly + credits |
 
 범례: ✅ 지원 · ⚠️ 부분 지원 · ❌ 미지원 · — 해당 없음
@@ -156,7 +156,7 @@ ASX가 지원하는 프로바이더별 기능 매트릭스. **구현 이유·역
 | Frontend | ✅ `asx agy`. Agent wire: Gemini `generateContent` (`POST /v1beta/models/<m>:generateContent` · `:streamGenerateContent`; `/generateContent` 경로로 감지). Injection: 격리 `HOME` + `GOOGLE_GEMINI_BASE_URL` + `~/.gemini/antigravity-cli/settings.json`의 `customModels`(`gemini-api://<host>/models/<id>`) + `agy models` 셸 래퍼 + macOS `security` stub |
 | Backend | credential로 분기. OAuth → `POST https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` + `{project,model,userAgent,requestId,request}` 봉투 + `User-Agent: antigravity/<ver>` (없으면 403). API key → `POST generativelanguage.googleapis.com/v1beta/models/<m>:streamGenerateContent` + `x-goog-api-key`. OAuth SSE는 `{"response":{…}}` 봉투 — 파이프는 `createSseUnwrapper`, 파서는 `j.response ?? j`. gemini-3+ `functionCall` 재생엔 `thoughtSignature` 필수 — `agy1.` 태그 + call_id stash + `skip_thought_signature_validator` fallback |
 | Models API | OAuth: `POST /v1internal:fetchAvailableModels` (`isInternal`/`chat_*`/`tab_*` 제외, `recommended` 우선 + variant 정렬). API key: `GET generativelanguage.googleapis.com/v1beta/models`. 기본값: `gemini-2.5-pro`, `2.5-flash`, `2.0-flash`, `1.5-pro` |
-| Usage | ✅ OAuth: `POST /v1internal:retrieveUserQuota` → 공유 풀 2개로 집계 — `Session`(gemini-*) + `Claude`(비-Gemini), 풀당 최악 버킷/가장 이른 reset. API key 계정은 마스킹된 키만 표시 |
+| Usage | ✅ OAuth: `POST /v1internal:retrieveUserQuota` → 공유 풀 2개로 집계 — `gemini`(gemini-*) + `Claude`(비-Gemini), 풀당 최악 버킷/가장 이른 reset. API key 계정은 마스킹된 키만 표시 |
 | Credential | **vault-only**: `/home/<u>/.gemini/antigravity-cli/antigravity-oauth-token` (OAuth) 또는 `/home/<u>/.gemini/oauth_creds.json` (API key). host Keychain/파일/env는 읽지 않음 |
 | Refresh | `isExpired` = `token.expiry` 파싱. `refresh`: `POST oauth2.googleapis.com/token` (Antigravity 공개 client) → 회전 토큰을 `antigravity-oauth-token`에 merge 기록. `invalid_grant` → needsRelogin |
 | Vault login | bare `agy` 대화형 TUI — 미인증 시 "Select login method" 표시 → Google OAuth 선택 → URL + 코드 붙여넣기 (브라우저 불필요). `agy auth login` 서브커맨드는 없음. 종료 후 `antigravity-oauth-token` capture |

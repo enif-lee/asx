@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseQuotaFromUsageText, UsageQuotaCache, USAGE_CACHE_TTL_MS } from './quota-cache.js';
+import { isCachedUsageRequest, parseQuotaFromUsageText, UsageQuotaCache, USAGE_CACHE_TTL_MS } from './quota-cache.js';
 
 describe('parseQuotaFromUsageText', () => {
   it('reads remaining%/used% windows from Claude/Codex getUsage lines', () => {
@@ -89,5 +89,16 @@ describe('UsageQuotaCache', () => {
     expect(await cache.quotaForStructured(a, fetchFn)).toEqual(quotas);
     expect(calls).toBe(1);
     expect(cache.peek('personal.codex')).toEqual(quotas);
+  });
+});
+
+describe('isCachedUsageRequest', () => {
+  it('is only the menubar cache read', () => {
+    expect(isCachedUsageRequest('/api/usage?cached=1')).toBe(true);
+    expect(isCachedUsageRequest('/api/usage?cached=1&x=2')).toBe(true);
+    expect(isCachedUsageRequest('/api/usage')).toBe(false);
+    expect(isCachedUsageRequest('/api/usage?refresh=1')).toBe(false);
+    expect(isCachedUsageRequest('/api/usage?cached=0')).toBe(false);
+    expect(isCachedUsageRequest('/api/usage?notcached=1')).toBe(false);
   });
 });

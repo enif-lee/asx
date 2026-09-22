@@ -25,7 +25,7 @@ Frontend + backend. Google 쪽은 **Gemini `generateContent`** 와이어다. Cha
 | OAuth 형태 | `{token: {access_token, refresh_token, token_type, expiry}, auth_method, id_token}` (`expiry`는 RFC3339 나노초) |
 | 로그인 | `asx login agy`는 vault 안에서 bare `agy`를 interactive로 실행한다. `agy auth login` 같은 서브커맨드는 **없다** — TUI가 미인증 시 "Select login method" 화면(Google OAuth / GCP project)을 띄우고, OAuth는 URL 출력 + 코드 붙여넣기 방식이다(브라우저 불필요) |
 | Refresh | `POST https://oauth2.googleapis.com/token` (refresh_token grant, Antigravity 공개 client_id/secret — 바이너리 내장). 회전된 토큰은 `antigravity-oauth-token` 파일에 merge 기록 (id_token·auth_method 보존). `invalid_grant` → `needsRelogin` |
-| Quota | `POST /v1internal:retrieveUserQuota {project}` → `buckets[]`의 `remainingFraction`/`resetTime`. 버킷은 모델별이지만 실제로는 **공유 풀 2개의 뷰**다 (OpenUsage와 동일 해석): `gemini-*` → `Session` 풀, 비-Gemini(claude/gpt-oss) → `Claude` 풀. `chat_*`/`tab_*` 제외, 풀당 최악 버킷 + 가장 이른 reset으로 집계, `tokenType`이 갈라지면 풀을 추가 분할 (`Session (WEEKLY)` 등) |
+| Quota | `POST /v1internal:retrieveUserQuota {project}` → `buckets[]`의 `remainingFraction`/`resetTime`. 버킷은 모델별이지만 실제로는 **공유 풀 2개의 뷰**다 (OpenUsage와 동일 해석): `gemini-*` → `gemini` 풀, 비-Gemini(claude/gpt-oss) → `Claude` 풀. `chat_*`/`tab_*` 제외, 풀당 최악 버킷 + 가장 이른 reset으로 집계, `tokenType`이 갈라지면 풀을 추가 분할 (`gemini (WEEKLY)` 등) |
 
 구현: `src/providers/agy.ts`, `src/proxy/agy-codeassist.ts`.
 
@@ -76,6 +76,10 @@ x-goog-api-key: <key>
 ## COMMON / passthrough
 
 agy→agy/gemini passthrough. OAuth면 Code Assist 봉투 + `response` unwrap 파이프, API key면 generativelanguage 직행. non-stream `:generateContent`(OAuth)는 봉투 이점이 없어 COMMON 폴백. 교차 시 모르는 builtin은 drop (가짜 function 금지). `sniffUsage`는 봉투형(`j.response.usageMetadata`)도 읽는다.
+
+교차 와이어의 tool `parameters`는 proto `Schema`가 못 받는 JSON-Schema 구문을 `sanitizeGeminiSchema`로 정규화한다: `type` 배열(union) → 첫 non-null 타입 + `nullable`, `anyOf`/`oneOf` → 첫 non-null 변형 merge, `allOf` → 병합, `const` → `enum`, properties pair-list(`[{name,value}]`) → map, 미지원 키(`additionalProperties`, `$schema`, `$ref`, vendor 필드) → strip. 모든 키가 빠진 노드는 `{type:'object'}`로 폴백. Codex/MCP 툴이 내보내는 `cannot start list` / `Unknown name` 400 방지용.
+
+또한 Code Assist는 서버측 builtin(`google_search` 등)과 function calling을 혼용할 수 없다 — `tool_config.include_server_side_tool_invocations`를 요구하는 400을 내지만 해당 필드를 어떤 형태로 보내도 거부한다. `geminiToolsFromCommon`은 functionDeclarations가 있으면 builtin을 drop한다(함수가 없을 때만 방출). same-family agy passthrough는 원본 tools를 그대로 파이프하므로 영향 없음.
 
 ## Models
 

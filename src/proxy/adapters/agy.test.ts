@@ -186,6 +186,64 @@ describe('Gemini tool converters', () => {
     expect(gemini![0].functionDeclarations).toHaveLength(1);
     expect(gemini![0].functionDeclarations[0].name).toBe('test_tool');
   });
+
+  it('sanitizes JSON-Schema constructs the proto Schema rejects', () => {
+    const common = [
+      {
+        name: 'mcp_tool',
+        description: 'MCP-style schema',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          properties: {
+            // type list — "Proto field is not repeating, cannot start list"
+            mode: { type: ['string', 'null'], description: 'opt' },
+            // bare array union where a Schema was expected
+            target: [{ type: 'string' }, { type: 'null' }],
+            // pair-list properties form
+            nested: {
+              type: 'object',
+              properties: [{ name: 'inner', value: { type: 'number' } }],
+            },
+            // anyOf union
+            pick: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+            // const -> enum
+            fixed: { const: 'x', description: 'fixed val' },
+            // vendor/custom keys stripped
+            msg: { type: 'string', encrypted: true },
+          },
+          required: ['mode'],
+        },
+      },
+    ];
+    const fn = geminiToolsFromCommon(common)![0].functionDeclarations[0];
+    const p = fn.parameters;
+    expect(p.additionalProperties).toBeUndefined();
+    expect(p.$schema).toBeUndefined();
+    expect(p.properties.mode).toEqual({ type: 'string', nullable: true, description: 'opt' });
+    expect(p.properties.target).toEqual({ type: 'string', nullable: true });
+    expect(p.properties.nested).toEqual({ type: 'object', properties: { inner: { type: 'number' } } });
+    expect(p.properties.pick.type).toBe('string');
+    expect(p.properties.fixed).toEqual({ enum: ['x'], description: 'fixed val' });
+    expect(p.properties.msg).toEqual({ type: 'string' });
+    expect(p.required).toEqual(['mode']);
+  });
+
+  it('falls back to a generic object when a schema node loses all keys', () => {
+    const common = [
+      {
+        name: 'ref_only',
+        parameters: {
+          type: 'object',
+          properties: { ext: { $ref: '#/definitions/x' }, bare: { additionalProperties: true } },
+        },
+      },
+    ];
+    const fn = geminiToolsFromCommon(common)![0].functionDeclarations[0];
+    expect(fn.parameters.properties.ext).toEqual({ type: 'object' });
+    expect(fn.parameters.properties.bare).toEqual({ type: 'object' });
+  });
 });
 
 describe('geminiAgent (Frontend agy wire -> COMMON)', () => {

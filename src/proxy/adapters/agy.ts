@@ -178,23 +178,112 @@ export function geminiToolsToCommon(tools: any): CommonToolDef[] | undefined {
   return out.length ? out : undefined;
 }
 
+// Gemini's function_declarations.parameters maps to a proto `Schema` — strict
+// JSON->proto parsing rejects JSON-Schema constructs Codex/MCP tools emit:
+// `type` arrays ("cannot start list"), `anyOf`/`oneOf`/`allOf`/`const`,
+// `additionalProperties`, `$schema`, `encrypted`, etc. Normalize to the proto
+// subset. Cross-wire is lossy by design: unions collapse to their first
+// non-null member and set `nullable` when "null" was an option.
+const GEMINI_SCHEMA_KEYS = new Set([
+  'type', 'format', 'description', 'title', 'nullable', 'enum',
+  'items', 'properties', 'required', 'propertyOrdering',
+  'minItems', 'maxItems', 'minProperties', 'maxProperties',
+  'minimum', 'maximum', 'pattern', 'example', 'default',
+]);
+
+export function sanitizeGeminiSchema(node: any): any {
+  if (Array.isArray(node)) {
+    // Bare union ([{type:'string'},{type:'null'}]) where a Schema was expected.
+    const hasNull = node.some((n) => n && (n.type === 'null' || n.type === 'NULL' || n.const === null));
+    const nonNull = node.filter((n) => n && !(n.type === 'null' || n.type === 'NULL' || n.const === null));
+    const picked = sanitizeGeminiSchema(nonNull[0]);
+    const out = picked && typeof picked === 'object' ? picked : { type: 'object' };
+    if (hasNull) out.nullable = true;
+    return out;
+  }
+  if (!node || typeof node !== 'object') return { type: 'object' };
+
+  const src: Record<string, any> = { ...node };
+
+  // Merge combinators the proto Schema cannot express.
+  if (Array.isArray(src.allOf)) {
+    const merged = src.allOf.filter((m) => m && typeof m === 'object');
+    for (const m of merged) Object.assign(src, m);
+    delete src.allOf;
+  }
+  for (const key of ['anyOf', 'oneOf'] as const) {
+    if (Array.isArray(src[key])) {
+      const variants = src[key] as any[];
+      const hasNull = variants.some((v) => v && (v.type === 'null' || v.type === 'NULL' || v.const === null));
+      const nonNull = variants.filter((v) => v && !(v.type === 'null' || v.type === 'NULL' || v.const === null));
+      const picked = nonNull[0];
+      if (picked && typeof picked === 'object') Object.assign(src, picked);
+      if (hasNull) src.nullable = true;
+      delete src[key];
+    }
+  }
+  if ('const' in src) {
+    src.enum = [src.const];
+    delete src.const;
+  }
+  if (Array.isArray(src.type)) {
+    const types = src.type as any[];
+    const nonNull = types.filter((t) => t !== 'null' && t !== 'NULL');
+    src.type = nonNull[0] ?? 'string';
+    if (nonNull.length !== types.length) src.nullable = true;
+  }
+
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (!GEMINI_SCHEMA_KEYS.has(k)) continue;
+    if (k === 'properties') {
+      const props: Record<string, any> = {};
+      if (Array.isArray(v)) {
+        // Pair-list form: [{name|key: "x", value: {...}}] — some generators emit
+        // properties as a list, which the proto map rejects ("cannot start list").
+        for (const entry of v) {
+          const name = entry?.name ?? entry?.key;
+          if (typeof name === 'string' && name) props[name] = sanitizeGeminiSchema(entry.value);
+        }
+      } else if (v && typeof v === 'object') {
+        for (const [pk, pv] of Object.entries(v)) props[pk] = sanitizeGeminiSchema(pv);
+      }
+      out.properties = props;
+    } else if (k === 'items') {
+      out.items = sanitizeGeminiSchema(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  // A node that lost every key (e.g. only $ref/additionalProperties) must still
+  // be a valid Schema — fall back to a generic object.
+  if (!Object.keys(out).length) out.type = 'object';
+  return out;
+}
+
 export function geminiToolsFromCommon(tools?: CommonToolDef[]): any[] | undefined {
   if (!tools || !tools.length) return undefined;
   const out: any[] = [];
   const fns: any[] = [];
+  const builtins: any[] = [];
   for (const t of tools) {
     if (t.native) {
-      if (t.native.kind === 'gemini_builtin') { out.push(t.native.raw); continue; }
-      if (t.native.kind === 'web_search') { out.push({ google_search: {} }); continue; }
+      if (t.native.kind === 'gemini_builtin') { builtins.push(t.native.raw); continue; }
+      if (t.native.kind === 'web_search') { builtins.push({ google_search: {} }); continue; }
       continue; // unknown builtin — dropped, never faked as a function
     }
     fns.push({
       name: t.name,
       description: t.description || '',
-      parameters: t.parameters || { type: 'OBJECT', properties: {} },
+      parameters: sanitizeGeminiSchema(t.parameters || { type: 'object', properties: {} }),
     });
   }
   if (fns.length) out.unshift({ functionDeclarations: fns });
+  // Server-side builtins (google_search etc.) cannot mix with function calling on
+  // the Code Assist endpoint — it 400s asking for tool_config.include_server_side_
+  // tool_invocations, which it does not actually accept. Drop them when functions
+  // are present rather than fail every cross-wire request.
+  if (!fns.length) out.push(...builtins);
   return out.length ? out : undefined;
 }
 

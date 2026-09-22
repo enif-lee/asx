@@ -41,6 +41,11 @@ describe('pickWindowLabel', () => {
     expect(pickWindowLabel(['5h', 'monthly'])).toBe('monthly');
     expect(pickWindowLabel(['total', 'auto'])).toBe('total');
     expect(pickWindowLabel(['credits'])).toBe('credits');
+    expect(pickWindowLabel(['claude (7d)', 'gemini (7d)'])).toBe('gemini (7d)');
+    expect(pickWindowLabel(['gemini (5h)', 'gemini (7d)'])).toBe('gemini (7d)');
+    expect(pickWindowLabel(['claude', 'gemini'])).toBe('gemini');
+    expect(pickWindowLabel(['claude', 'Session'])).toBe('Session');
+    expect(pickWindowLabel(['claude', 'Session', 'gemini'])).toBe('gemini');
     expect(pickWindowLabel([])).toBeUndefined();
   });
 });
@@ -63,6 +68,19 @@ describe('buildChartSeries', () => {
     const series = buildChartSeries(rows, '5h');
     expect(series).toHaveLength(1);
     expect(series[0].name).toBe('a');
+  });
+  it('prefers gemini (7d) over Claude and joins historical Session/gemini snapshots', () => {
+    const rows = [
+      row(1, 'my.agy', 'claude (7d)', 20),
+      row(1, 'my.agy', 'gemini (7d)', 40),
+      row(2, 'my.agy', 'gemini (5h)', 85),
+      row(2, 'my.agy', 'gemini (7d)', 50),
+    ];
+    const series = buildChartSeries(rows);
+    expect(series).toHaveLength(1);
+    expect(series[0].name).toBe('my.agy');
+    expect(series[0].label).toBe('gemini (7d)');
+    expect(series[0].points.map((p) => p.pct)).toEqual([40, 50]);
   });
 });
 
