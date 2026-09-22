@@ -170,8 +170,11 @@ export function recordAgyCallSignature(id: string | undefined, sig: string | und
 }
 
 export function agySignatureForCall(id: string | undefined, nameArgsKey?: string): string | undefined {
-  if (id && sigByCallId.has(id)) return sigByCallId.get(id);
+  // Prefer the specific name:args key when available: a repeated or generic
+  // id (e.g. bare tool name "exec_command") will have been overwritten by
+  // later turns, whereas nameArgsKey is unique to the exact invocation!
   if (nameArgsKey && sigByCallKey.has(nameArgsKey)) return sigByCallKey.get(nameArgsKey);
+  if (id && sigByCallId.has(id)) return sigByCallId.get(id);
   return undefined;
 }
 
