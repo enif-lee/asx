@@ -14,6 +14,16 @@
 import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { dlog } from '../utils/log.js';
 
+// undici emits UNDICI-H2 once per process on the first h2 connection; on
+// stderr it tears through CLI spinners. Drop only that code.
+const originalEmitWarning = process.emitWarning.bind(process);
+process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+  const opt = args[0];
+  const code = typeof opt === 'object' && opt ? (opt as { code?: string }).code : args[1];
+  if (code === 'UNDICI-H2' || (warning instanceof Error && (warning as NodeJS.ErrnoException).code === 'UNDICI-H2')) return;
+  return (originalEmitWarning as (...a: unknown[]) => void)(warning, ...args);
+}) as typeof process.emitWarning;
+
 let agent: Agent | undefined;
 
 export function upstreamDispatcher(): Dispatcher {
