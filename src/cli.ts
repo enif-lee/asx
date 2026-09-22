@@ -530,47 +530,58 @@ program
     }
   });
 
+async function startStack(port: number) {
+  const { startGatewayDaemon } = await import('./gateway/daemon.js');
+  console.log(chalk.cyan(`Starting ASX gateway on port ${port}...`));
+  const ok = await startGatewayDaemon(port);
+  if (!ok) {
+    console.error(chalk.red('Failed to start gateway. Is Docker running?'));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(chalk.green(`✓ Gateway running at http://127.0.0.1:${port}`));
+  console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
+
+  const { launchMenubar } = await import('./gateway/menubar.js');
+  const res = await launchMenubar(port, __dirname);
+  if (res.status === 'launched') {
+    console.log(chalk.green(`✓ Menubar app launched (pid ${res.pid}). Click the [asx] icon in the top menu bar.`));
+  } else if (res.status === 'already-running') {
+    console.log(chalk.gray(`Menubar app already running (pid ${res.pid}).`));
+  } else if (res.status === 'missing-binary') {
+    console.log(chalk.yellow('Menubar app not built yet (npm run build:desktop). Dashboard stays available in the browser.'));
+  }
+  // Non-macOS: no menubar app; the gateway + dashboard are the full stack.
+}
+
+async function stopStack(port: number) {
+  const { stopMenubar } = await import('./gateway/menubar.js');
+  const mb = await stopMenubar();
+  if (mb.status === 'stopped') console.log(chalk.yellow('✓ Menubar app stopped.'));
+  const { stopGatewayDaemon } = await import('./gateway/daemon.js');
+  console.log(chalk.cyan('Stopping ASX gateway...'));
+  const stopped = await stopGatewayDaemon(port);
+  if (stopped) console.log(chalk.yellow('✓ Gateway stopped.'));
+  else console.log(chalk.gray('Gateway was not running.'));
+}
+
 program
   .command('start')
   .description('Start the full ASX stack: Docker vault + gateway + menubar app (macOS)')
-  .action(async () => {
-    const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
-    const { startGatewayDaemon } = await import('./gateway/daemon.js');
-    console.log(chalk.cyan(`Starting ASX gateway on port ${port}...`));
-    const ok = await startGatewayDaemon(port);
-    if (!ok) {
-      console.error(chalk.red('Failed to start gateway. Is Docker running?'));
-      process.exitCode = 1;
-      return;
-    }
-    console.log(chalk.green(`✓ Gateway running at http://127.0.0.1:${port}`));
-    console.log(chalk.cyan(`Dashboard: http://127.0.0.1:${port}/dashboard`));
-
-    const { launchMenubar } = await import('./gateway/menubar.js');
-    const res = await launchMenubar(port, __dirname);
-    if (res.status === 'launched') {
-      console.log(chalk.green(`✓ Menubar app launched (pid ${res.pid}). Click the [asx] icon in the top menu bar.`));
-    } else if (res.status === 'already-running') {
-      console.log(chalk.gray(`Menubar app already running (pid ${res.pid}).`));
-    } else if (res.status === 'missing-binary') {
-      console.log(chalk.yellow('Menubar app not built yet (npm run build:desktop). Dashboard stays available in the browser.'));
-    }
-    // Non-macOS: no menubar app; the gateway + dashboard are the full stack.
-  });
+  .action(() => startStack(Number(process.env.ASX_GATEWAY_PORT) || 8080));
 
 program
   .command('stop')
   .description('Stop the full ASX stack: menubar app + Docker vault + gateway')
+  .action(() => stopStack(Number(process.env.ASX_GATEWAY_PORT) || 8080));
+
+program
+  .command('restart')
+  .description('Restart the full ASX stack (stop + start)')
   .action(async () => {
     const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
-    const { stopMenubar } = await import('./gateway/menubar.js');
-    const mb = await stopMenubar();
-    if (mb.status === 'stopped') console.log(chalk.yellow('✓ Menubar app stopped.'));
-    const { stopGatewayDaemon } = await import('./gateway/daemon.js');
-    console.log(chalk.cyan('Stopping ASX gateway...'));
-    const stopped = await stopGatewayDaemon(port);
-    if (stopped) console.log(chalk.yellow('✓ Gateway stopped.'));
-    else console.log(chalk.gray('Gateway was not running.'));
+    await stopStack(port);
+    await startStack(port);
   });
 
 program

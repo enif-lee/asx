@@ -74,6 +74,7 @@ describe('asx CLI surface', () => {
     expect(names).toContain('cursor-agent');
     expect(names).toContain('start');
     expect(names).toContain('stop');
+    expect(names).toContain('restart');
     expect(names).toContain('status');
   });
 });

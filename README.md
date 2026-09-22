@@ -86,7 +86,7 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 
 | Command | Description |
 |---------|-------------|
-| `asx start` / `asx stop` / `asx status` | Start, stop, or check the full stack (Docker vault + gateway + macOS menubar app). `status` also reports menubar state. |
+| `asx start` / `asx stop` / `asx restart` / `asx status` | Start, stop, restart, or check the full stack (Docker vault + gateway + macOS menubar app). `status` also reports menubar state. |
 | `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` / `asx cursor` / `asx devin` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. `asx cursor` uses `agent-local` and installs it on first launch if missing. |
 | `asx list [provider] [-d/-v/-s]` | List stored accounts in a compact table, sorted by account alias. `-d/--debug` shows vault credential presence (never content). `-v/--vault` shows the Linux username. `-s/--system` shows the Active marker. |
 | `asx usage [provider]` | Live quota bars with window-pace shading per account, sorted by alias (was `asx list -u`). |
