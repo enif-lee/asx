@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SearchIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
@@ -21,8 +21,9 @@ import {
   type UsageRow,
 } from '@/lib/api';
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
-import { loadSnapshot, saveSnapshot } from '@/lib/snapshot';
+import { loadSnapshot, saveSnapshot, type DashboardSnapshot } from '@/lib/snapshot';
 import { filterModelGroups } from '@/lib/search';
+import { useUsagePoll } from '@/lib/useUsagePoll';
 import { formatCompactCount } from '@/lib/utils';
 
 const emptyPolicy: RoutePriorityPolicy = { enabled: true, families: {}, models: {}, catalog: {} };
@@ -42,8 +43,19 @@ export function App() {
   const [booting, setBooting] = useState(!cached);
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
+  const snapRef = useRef<DashboardSnapshot>({
+    rows: cached?.rows ?? [],
+    groups: cached?.groups ?? [],
+    policy: cached?.policy ?? emptyPolicy,
+    familyLabels: cached?.familyLabels ?? {},
+  });
 
-  const refresh = useCallback(async (force = false) => {
+  const remember = useCallback((patch: Partial<DashboardSnapshot>) => {
+    snapRef.current = { ...snapRef.current, ...patch };
+    saveSnapshot(snapRef.current);
+  }, []);
+
+  const pollUsage = useCallback(async (force = false) => {
     const ok = await fetchHealth();
     setOnline(ok);
     if (!ok) {
@@ -52,38 +64,48 @@ export function App() {
       return;
     }
     setError(null);
-    const usageP = fetchUsage(force).then((usage) => {
+    try {
+      const usage = await fetchUsage(force);
       setRows(usage.rows);
       if (usage.usageRefreshInMs != null) setUsageRefreshAt(Date.now() + usage.usageRefreshInMs);
-      return usage.rows;
-    });
-    const modelsP = fetchModelGroups(force).then((models) => {
-      setGroups(models.groups);
-      setPolicy(models.policy);
-      setFamilyLabels(models.families);
-      return models;
-    });
-    void fetchStatsSummary(30).then(setSummary);
-    try {
-      const [usageRows, models] = await Promise.all([usageP, modelsP]);
-      saveSnapshot({
-        rows: usageRows,
-        groups: models.groups,
-        policy: models.policy,
-        familyLabels: models.families,
-      });
+      remember({ rows: usage.rows });
     } catch (e) {
       console.error(e);
     } finally {
       setBooting(false);
     }
-  }, []);
+  }, [remember]);
+
+  const refreshModels = useCallback(async () => {
+    const ok = await fetchHealth();
+    setOnline(ok);
+    if (!ok) {
+      setError('Gateway unreachable. Start Docker, then asx start.');
+      setBooting(false);
+      return;
+    }
+    setError(null);
+    try {
+      const models = await fetchModelGroups(false);
+      setGroups(models.groups);
+      setPolicy(models.policy);
+      setFamilyLabels(models.families);
+      void fetchStatsSummary(30).then(setSummary);
+      remember({ groups: models.groups, policy: models.policy, familyLabels: models.families });
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setBooting(false);
+    }
+  }, [remember]);
+
+  const usagePoll = useUsagePoll(pollUsage);
 
   useEffect(() => {
-    void refresh(false);
-    const id = setInterval(() => void refresh(false), 30_000);
+    void refreshModels();
+    const id = setInterval(() => void refreshModels(), 30_000);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refreshModels]);
 
   useEffect(() => {
     const id = setInterval(() => setTick((t) => t + 1), 1_000);
@@ -91,9 +113,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    window.__asxRefresh = () => { void refresh(false); };
+    window.__asxRefresh = () => {
+      void refreshModels();
+      usagePoll.pollNow(false);
+    };
     return () => { delete window.__asxRefresh; };
-  }, [refresh]);
+  }, [refreshModels, usagePoll.pollNow]);
 
   useEffect(() => {
     function onKey(ev: KeyboardEvent) {
@@ -133,7 +158,9 @@ export function App() {
     };
   }, [summary, rows, groups]);
 
-  const refreshRemaining = usageRefreshAt != null ? Math.max(0, usageRefreshAt - Date.now()) : null;
+  const refreshRemaining = usagePoll.phase === 'idle'
+    ? Math.max(0, usagePoll.nextAt - Date.now())
+    : (usageRefreshAt != null ? Math.max(0, usageRefreshAt - Date.now()) : null);
 
   async function persistPolicy(next: RoutePriorityPolicy) {
     const saved = await saveRoutePriority(next);
@@ -142,6 +169,7 @@ export function App() {
     setGroups(models.groups);
     setPolicy(models.policy);
     setFamilyLabels(models.families);
+    remember({ groups: models.groups, policy: models.policy, familyLabels: models.families });
   }
 
   async function onPrefer(modelId: string, provider: string) {
@@ -151,6 +179,7 @@ export function App() {
     setGroups(models.groups);
     setPolicy(models.policy);
     setFamilyLabels(models.families);
+    remember({ groups: models.groups, policy: models.policy, familyLabels: models.families });
   }
 
   function onToggle(modelId: string, provider: string, family?: string) {
@@ -292,7 +321,7 @@ export function App() {
           className="cursor-pointer tabular-nums transition-colors hover:text-foreground"
           data-testid="usage-refresh-in"
           title="Refresh usage now"
-          onClick={() => void refresh(true)}
+          onClick={() => usagePoll.pollNow(true)}
         >
           {refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
         </button>
@@ -303,6 +332,11 @@ export function App() {
 
 function formatRefreshIn(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
   return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
 }
 

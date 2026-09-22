@@ -26,10 +26,15 @@ describe('menubar status icon', () => {
     expect(swift).toContain('asteriskImage');
     expect(swift).toContain('static func statusImage');
     expect(swift).toContain('providerColor');
-    expect(swift).toContain('/api/usage');
+    expect(swift).toContain('/api/usage?cached=1');
     expect(swift).toContain('isTemplate');
     expect(swift).toContain('loadDashboard');
     expect(swift).toContain('__asxRefresh');
+    expect(swift).toContain('__asxSetIdleSeconds');
+    expect(swift).toContain('__asxOnSystemWake');
+    expect(swift).toContain('CGEventSource');
+    expect(swift).toContain('userInitiatedAllowingIdleSystemSleep');
+    expect(swift).toContain('didWakeNotification');
     expect(swift).toContain('isDashboardLoaded');
     // The old arrow mark is gone: no embedded SVG, no disk icon lookup.
     expect(swift).not.toContain('embeddedIconSVG');

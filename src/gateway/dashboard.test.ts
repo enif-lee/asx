@@ -99,6 +99,10 @@ describe('React dashboard surface', () => {
     expect(app).toContain('loadSnapshot');
     expect(app).toContain('saveSnapshot');
     expect(app).toContain('__asxRefresh');
+    expect(app).toContain('useUsagePoll');
+    expect(read('lib/useUsagePoll.ts')).toContain('__asxSetIdleSeconds');
+    expect(read('lib/useUsagePoll.ts')).toContain('__asxOnSystemWake');
+    expect(read('lib/usage-poll.ts')).toContain('IDLE_USAGE_POLL_MS');
     expect(api).toContain('/api/usage?refresh=1');
     expect(api).toContain('/api/model-groups?refresh=1');
   });

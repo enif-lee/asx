@@ -3,7 +3,7 @@ import WebKit
 
 // MARK: - Gateway payloads
 
-/// Per-account usage snapshot from GET /api/usage (polled every 30s).
+/// Per-account usage snapshot from GET /api/usage?cached=1 (icon poll, every 30s).
 struct UsageRow: Decodable {
     struct Window: Decodable { let usedPct: Double }
     let accountName: String
@@ -68,7 +68,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var usageInFlight = false
     var statusTimer: Timer?
     var usageTimer: Timer?
+    var idleTimer: Timer?
     var animationTimer: Timer?
+    /// Keeps the hidden dashboard's timers on schedule while the Mac is idle. Does not block system sleep.
+    var usagePollActivity: NSObjectProtocol?
+    var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -109,6 +113,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         loadDashboard()
         pollGatewayStatus()
         pollUsage()
+        usagePollActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep,
+            reason: "Keep dashboard usage polling on schedule while the Mac is idle"
+        )
         let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollGatewayStatus() }
         statusTimer.tolerance = 0.2
         RunLoop.main.add(statusTimer, forMode: .common)
@@ -117,6 +125,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         usageTimer.tolerance = 2
         RunLoop.main.add(usageTimer, forMode: .common)
         self.usageTimer = usageTimer
+        let idleTimer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.publishIdleSeconds() }
+        idleTimer.tolerance = 1
+        RunLoop.main.add(idleTimer, forMode: .common)
+        self.idleTimer = idleTimer
+        publishIdleSeconds()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.systemDidWake()
+        }
     }
 
     // MARK: - Polling
@@ -138,8 +158,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         }.resume()
     }
 
+    /// Seconds since the last keyboard, mouse, or trackpad event.
+    static func hidIdleSeconds() -> CFTimeInterval {
+        // ~0 is kCGAnyInputEventType: keyboard, mouse, and trackpad, not a named CGEventType case.
+        CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~UInt32(0))!)
+    }
+
+    func publishIdleSeconds() {
+        let seconds = Self.hidIdleSeconds()
+        guard seconds.isFinite, seconds >= 0 else { return }
+        webView.evaluateJavaScript(
+            "window.__asxIdleSeconds=\(seconds);window.__asxSetIdleSeconds&&window.__asxSetIdleSeconds(\(seconds))",
+            completionHandler: nil
+        )
+    }
+
+    func systemDidWake() {
+        webView.evaluateJavaScript("window.__asxOnSystemWake&&window.__asxOnSystemWake()", completionHandler: nil)
+        publishIdleSeconds()
+    }
+
     func pollUsage() {
-        guard !usageInFlight, let url = URL(string: "http://127.0.0.1:\(gatewayPort())/api/usage") else { return }
+        guard !usageInFlight, let url = URL(string: "http://127.0.0.1:\(gatewayPort())/api/usage?cached=1") else { return }
         usageInFlight = true
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
@@ -504,6 +544,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         </body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        publishIdleSeconds()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

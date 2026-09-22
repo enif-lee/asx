@@ -108,6 +108,15 @@ describe('Central Gateway Server', () => {
     expect(Array.isArray(stats)).toBe(true);
   });
 
+  it('serves a cached usage read without a refresh query', async () => {
+    const res = await fetch(`${gateway.url}/api/usage?cached=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-usage-refresh-in')).not.toBeNull();
+    const body = await res.json();
+    const rows = Array.isArray(body) ? body : body.rows;
+    expect(Array.isArray(rows)).toBe(true);
+  }, 20_000);
+
   it('serves /api/usage as account rows with windows/na fields', async () => {
     const res = await fetch(`${gateway.url}/api/usage`);
     expect(res.status).toBe(200);

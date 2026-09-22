@@ -22,7 +22,7 @@ import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sort
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
-import { defaultUsageQuotaCache } from './quota-cache.js';
+import { defaultUsageQuotaCache, isCachedUsageRequest } from './quota-cache.js';
 import { getAdapter, normalizeProvider } from '../providers/index.js';
 import { groupModelsByRealId } from './dashboard-models.js';
 import { tryServeDashboard } from './dashboard-static.js';
@@ -261,38 +261,42 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     if (req.method === 'GET' && urlPath === '/api/usage') {
       const accounts = await defaultTokenManager.listAllAccounts();
-      const force = (req.url || '').includes('refresh=1');
-      await Promise.all(accounts.map(async (a) => {
-        // Structured quotas when the adapter offers them (real windowStarts
-        // for pace shading); otherwise parse getUsage text as before.
-        let quotas: import('./types.js').QuotaWindow[] = [];
-        try {
-          const adapter = getAdapter(a.provider);
-          if (adapter.getQuotas) {
-            quotas = await defaultUsageQuotaCache.quotaForStructured(
-              { accountName: a.accountName, provider: a.provider },
-              (acc) => adapter.getQuotas!(acc.accountName),
-              force,
-            );
-          } else {
-            quotas = await defaultUsageQuotaCache.quotaFor(
-              { accountName: a.accountName, provider: a.provider },
-              async (acc) => {
-                try {
-                  return (await adapter.getUsage?.(acc.accountName)) || '';
-                } catch {
-                  return '';
-                }
-              },
-              force,
-            );
+      // The menubar icon polls with cached=1. Provider usage refresh stays on the dashboard poll.
+      const cachedOnly = isCachedUsageRequest(req.url);
+      if (!cachedOnly) {
+        const force = (req.url || '').includes('refresh=1');
+        await Promise.all(accounts.map(async (a) => {
+          // Structured quotas when the adapter offers them (real windowStarts
+          // for pace shading); otherwise parse getUsage text as before.
+          let quotas: import('./types.js').QuotaWindow[] = [];
+          try {
+            const adapter = getAdapter(a.provider);
+            if (adapter.getQuotas) {
+              quotas = await defaultUsageQuotaCache.quotaForStructured(
+                { accountName: a.accountName, provider: a.provider },
+                (acc) => adapter.getQuotas!(acc.accountName),
+                force,
+              );
+            } else {
+              quotas = await defaultUsageQuotaCache.quotaFor(
+                { accountName: a.accountName, provider: a.provider },
+                async (acc) => {
+                  try {
+                    return (await adapter.getUsage?.(acc.accountName)) || '';
+                  } catch {
+                    return '';
+                  }
+                },
+                force,
+              );
+            }
+          } catch {
+            quotas = [];
           }
-        } catch {
-          quotas = [];
-        }
-        if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
-        else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
-      }));
+          if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
+          else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
+        }));
+      }
       const rows = buildUsageRows(accounts, stats.getAll());
       res.writeHead(200, {
         'Content-Type': 'application/json',
