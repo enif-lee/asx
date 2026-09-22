@@ -150,16 +150,29 @@ export const AGY_SIG_PREFIX = 'agy1.';
 export const AGY_SIG_BYPASS = 'skip_thought_signature_validator';
 
 const sigByCallId = new Map<string, string>();
-const SIG_CACHE_CAP = 2000;
+const sigByCallKey = new Map<string, string>();
+const SIG_CACHE_CAP = 5000;
 
-export function recordAgyCallSignature(id: string | undefined, sig: string | undefined): void {
-  if (!id || !sig) return;
-  if (sigByCallId.size >= SIG_CACHE_CAP) sigByCallId.delete(sigByCallId.keys().next().value!);
-  sigByCallId.set(id, sig);
+export function recordAgyCallSignature(id: string | undefined, sig: string | undefined, nameArgsKey?: string): void {
+  if (!sig) return;
+  if (id) {
+    if (sigByCallId.size >= SIG_CACHE_CAP) sigByCallId.delete(sigByCallId.keys().next().value!);
+    sigByCallId.set(id, sig);
+  }
+  if (nameArgsKey) {
+    if (sigByCallKey.size >= SIG_CACHE_CAP) sigByCallKey.delete(sigByCallKey.keys().next().value!);
+    // Do not overwrite an existing callKey signature: preserve the historical turn's signature
+    // so prefix cache stays stable across subsequent turns!
+    if (!sigByCallKey.has(nameArgsKey)) {
+      sigByCallKey.set(nameArgsKey, sig);
+    }
+  }
 }
 
-export function agySignatureForCall(id: string | undefined): string | undefined {
-  return id ? sigByCallId.get(id) : undefined;
+export function agySignatureForCall(id: string | undefined, nameArgsKey?: string): string | undefined {
+  if (id && sigByCallId.has(id)) return sigByCallId.get(id);
+  if (nameArgsKey && sigByCallKey.has(nameArgsKey)) return sigByCallKey.get(nameArgsKey);
+  return undefined;
 }
 
 /** Tag a signature minted by the agy upstream so it survives foreign carriers. */

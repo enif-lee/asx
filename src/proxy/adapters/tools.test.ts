@@ -127,7 +127,7 @@ describe('codex agent tools', () => {
     expect(r.messages).toEqual([
       { role: 'user', content: 'weather?' },
       { role: 'assistant', content: '', toolCalls: [{ id: 'call_1', name: 'get_weather', arguments: '{"city":"seoul"}' }] },
-      { role: 'tool', content: 'sunny', toolCallId: 'call_1' },
+      { role: 'tool', content: 'sunny', toolCallId: 'call_1', toolName: 'get_weather' },
     ]);
   });
   it('folds the codex "developer" role into system (real codex sends it; Anthropic rejects it)', () => {
@@ -519,5 +519,19 @@ describe('codex custom (freeform) tools', () => {
     expect(resp.output).toContainEqual({
       id: 'ctc_call_9', type: 'custom_tool_call', call_id: 'call_9', name: 'apply_patch', input: 'raw patch text',
     });
+  });
+
+  it("restores toolName onto function_call_output items from matching function_call in input", () => {
+    const r = codexAgent.parseRequest("/v1/responses", {
+      model: "gpt-5.5",
+      input: [
+        { type: "function_call", id: "fc_1", call_id: "call_abc", name: "exec_command", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_abc", output: "ok" },
+      ],
+    });
+    const toolMsg = r.messages.find((m) => m.role === "tool");
+    expect(toolMsg).toBeDefined();
+    expect(toolMsg!.toolName).toBe("exec_command");
+    expect(toolMsg!.toolCallId).toBe("call_abc");
   });
 });

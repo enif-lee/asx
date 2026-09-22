@@ -268,28 +268,45 @@ export const codexBackend: BackendAdapter = {
 function responsesInputToMessages(input: any): CommonMessage[] {
   const items = Array.isArray(input) ? input : input ? [input] : [];
   const out: CommonMessage[] = [];
+  const callIdToName = new Map<string, string>();
+
+  // First pass: collect call_id -> tool name mapping so function_call_output
+  // items can carry the original tool name downstream for backends (Gemini etc.)
+  for (const it of items) {
+    if (it && (it.type === 'function_call' || it.type === 'custom_tool_call')) {
+      const callId = it.call_id || it.id || '';
+      const name = (it.namespace ? `${it.namespace}__` : '') + (it.name || '');
+      if (callId && name) callIdToName.set(callId, name);
+    }
+  }
+
   for (const it of items) {
     if (typeof it === 'string') { out.push({ role: 'user', content: it }); continue; }
     if (!it) continue;
     if (it.type === 'function_call') {
+      const callId = it.call_id || it.id || '';
+      const name = (it.namespace ? `${it.namespace}__` : '') + (it.name || '');
       out.push({
         role: 'assistant',
         content: '',
         toolCalls: [{
-          id: it.call_id || it.id || '',
+          id: callId,
           // Replayed namespaced calls carry {name, namespace} — re-flatten so history
           // matches the flattened tool defs the backend saw.
-          name: (it.namespace ? `${it.namespace}__` : '') + (it.name || ''),
+          name,
           arguments: typeof it.arguments === 'string' ? it.arguments : JSON.stringify(it.arguments ?? {}),
         }],
       });
       continue;
     }
     if (it.type === 'function_call_output') {
+      const callId = it.call_id || it.id || '';
+      const toolName = it.name || callIdToName.get(callId) || '';
       out.push({
         role: 'tool',
+        toolName: toolName || undefined,
         content: typeof it.output === 'string' ? it.output : JSON.stringify(it.output ?? ''),
-        toolCallId: it.call_id || it.id || '',
+        toolCallId: callId,
       });
       continue;
     }

@@ -394,4 +394,36 @@ describe('geminiBackend (COMMON -> Upstream Gemini API)', () => {
     expect(out).toContain('"thoughtSignature":"sig-x"');
     expect(out).toContain('"thought":true');
   });
+
+  it("preserves stable thoughtSignatures across turns using callKey to prevent cache invalidation", () => {
+    recordAgyCallSignature(undefined, "sig_t1", "exec:{\"cmd\":\"ls\"}");
+    recordAgyCallSignature(undefined, "sig_t2", "exec:{\"cmd\":\"cat\"}");
+
+    const contents = geminiContentsFromCommon([
+      { role: "assistant", toolCalls: [{ id: "c1", name: "exec", arguments: JSON.stringify({ cmd: "ls" }) }] },
+      { role: "tool", toolName: "exec", toolCallId: "c1", content: "ok" },
+      { role: "assistant", toolCalls: [{ id: "c2", name: "exec", arguments: JSON.stringify({ cmd: "cat" }) }] },
+      { role: "tool", toolName: "exec", toolCallId: "c2", content: "done" },
+    ]);
+
+    const fcParts = contents.flatMap((c) => c.parts).filter((p) => p.functionCall);
+    expect(fcParts[0].thoughtSignature).toBe("sig_t1");
+    expect(fcParts[1].thoughtSignature).toBe("sig_t2");
+  });
+
+  it("merges consecutive tool and user responses into single alternating user turns", () => {
+    const contents = geminiContentsFromCommon([
+      { role: "assistant", toolCalls: [{ id: "c1", name: "a", arguments: "{}" }] },
+      { role: "tool", toolName: "a", toolCallId: "c1", content: "res1" },
+      { role: "tool", toolName: "b", toolCallId: "c2", content: "res2" },
+      { role: "user", content: "followup" },
+    ]);
+    expect(contents).toHaveLength(2); // model -> user
+    expect(contents[0].role).toBe("model");
+    expect(contents[1].role).toBe("user");
+    expect(contents[1].parts).toHaveLength(3); // 2 functionResponses + 1 text
+    expect(contents[1].parts[0].functionResponse.name).toBe("a");
+    expect(contents[1].parts[1].functionResponse.name).toBe("b");
+    expect(contents[1].parts[2].text).toBe("followup");
+  });
 });

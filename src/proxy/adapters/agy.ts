@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
 import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -84,47 +85,48 @@ export function geminiContentsToCommon(contents: any[]): CommonMessage[] {
 export function geminiContentsFromCommon(messages: CommonMessage[], opts: { preserveSignatures?: boolean } = {}): any[] {
   const keepSigs = opts.preserveSignatures === true;
   const out: any[] = [];
+
+  const appendUserParts = (parts: any[]) => {
+    const last = out[out.length - 1];
+    if (last && last.role === "user") {
+      last.parts.push(...parts);
+    } else {
+      out.push({ role: "user", parts: [...parts] });
+    }
+  };
+
   for (const m of messages) {
-    if (m.role === 'system') continue; // handled by systemInstruction
-    if (m.role === 'tool') {
+    if (m.role === "system") continue; // handled by systemInstruction
+    if (m.role === "tool") {
       let responseObj: any = { output: m.content };
       try { responseObj = JSON.parse(m.content); } catch {}
-      out.push({
-        role: 'user',
-        parts: [{
-          functionResponse: {
-            name: m.toolName || m.toolCallId || 'tool',
-            response: responseObj,
-          },
-        }],
-      });
+      appendUserParts([{
+        functionResponse: {
+          name: m.toolName || m.toolCallId || "tool",
+          response: responseObj,
+        },
+      }]);
       continue;
     }
-    if (m.role === 'assistant') {
+    if (m.role === "assistant") {
       const parts: any[] = [];
       if (m.parts?.length) {
         for (const p of m.parts) {
-          if (p.type === 'text' && p.text) parts.push({ text: p.text });
-          else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
-          else if (p.type === 'thinking') {
-            // Tagged signatures (agy1.) are agy-minted and valid on any path;
-            // raw signatures only when replaying inside the same family.
+          if (p.type === "text" && p.text) parts.push({ text: p.text });
+          else if (p.type === "image") parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+          else if (p.type === "thinking") {
             const sig = resolveAgySignature(p.signature, keepSigs);
-            if (sig) parts.push({ text: p.text || '', thought: true, thoughtSignature: sig });
+            if (sig) parts.push({ text: p.text || "", thought: true, thoughtSignature: sig });
           }
-          // Unsigned thinking parts: Gemini CoT is output-only — replaying it
-          // would be forged chain-of-thought, so it is dropped.
         }
       } else if (m.content) parts.push({ text: m.content });
       if (m.toolCalls?.length) {
         for (const tc of m.toolCalls) {
           let args: any = {};
           try { args = JSON.parse(tc.arguments); } catch { args = { raw: tc.arguments }; }
-          // gemini-3+ 400s on a replayed functionCall without thoughtSignature.
-          // Order: signature the agent carried → the gateway stash (keyed by the
-          // call id the agent echoes) → Google's documented bypass sentinel.
+          const callKey = `${tc.name}:${tc.arguments}`;
           const sig = resolveAgySignature(tc.signature, keepSigs)
-            ?? agySignatureForCall(tc.id)
+            ?? agySignatureForCall(tc.id, callKey)
             ?? AGY_SIG_BYPASS;
           parts.push({
             functionCall: {
@@ -135,19 +137,19 @@ export function geminiContentsFromCommon(messages: CommonMessage[], opts: { pres
           });
         }
       }
-      out.push({ role: 'model', parts: parts.length ? parts : [{ text: '' }] });
+      out.push({ role: "model", parts: parts.length ? parts : [{ text: "" }] });
       continue;
     }
     // user
     if (m.parts?.length) {
       const parts: any[] = [];
       for (const p of m.parts) {
-        if (p.type === 'text' && p.text) parts.push({ text: p.text });
-        else if (p.type === 'image') parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
+        if (p.type === "text" && p.text) parts.push({ text: p.text });
+        else if (p.type === "image") parts.push({ inlineData: { mimeType: p.mime, data: p.data } });
       }
-      if (parts.length) { out.push({ role: 'user', parts }); continue; }
+      if (parts.length) { appendUserParts(parts); continue; }
     }
-    out.push({ role: 'user', parts: [{ text: m.content }] });
+    appendUserParts([{ text: m.content }]);
   }
   return out;
 }
@@ -567,10 +569,11 @@ export const agyBackend: BackendAdapter = {
           if (p.functionCall) {
             const fn = p.functionCall;
             const args = typeof fn.args === 'string' ? fn.args : JSON.stringify(fn.args || {});
+            const callKey = `${fn.name}:${args}`;
             const id = fn.id || fn.name;
-            // Stash the upstream signature under the id agents echo back so
-            // cross-family replays (which cannot carry it on the wire) recover it.
-            recordAgyCallSignature(id, p.thoughtSignature);
+            // Stash the upstream signature under both unique id and callKey so
+            // cross-family replays deterministically recover it across all subsequent turns.
+            recordAgyCallSignature(id, p.thoughtSignature, callKey);
             out.push({
               type: 'tool_call',
               id,
