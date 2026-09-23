@@ -31,7 +31,7 @@ import { reportHarnessEnsure } from './utils/progress.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
-import { PACE_PROVIDERS, recolorUsageLine, renderCompactUsage } from './cli-usage-compact.js';
+import { isMinorWindow, PACE_PROVIDERS, recolorUsageLine, renderCompactUsage } from './cli-usage-compact.js';
 import { parseQuotaFromUsageText, USAGE_CACHE_TTL_MS } from './gateway/quota-cache.js';
 import { defaultUsageStore } from './usage-store.js';
 import { dlog } from './utils/log.js';
@@ -155,13 +155,16 @@ const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 async function renderUsageChart(o: {
   account?: string; provider?: string; window?: string;
   fromMs: number; toMs: number; width?: number; height: number; cols: number;
+  /** Leave out the windows compact mode hides (isMinorWindow). */
+  hideMinor?: boolean;
 }): Promise<string[] | null> {
   const { formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
   const { fromMs: from, toMs: to, height, cols: termW } = o;
-  const rows = await defaultUsageStore.getUsageHistory({
+  let rows = await defaultUsageStore.getUsageHistory({
     account: o.account, provider: o.provider, label: o.window,
     sinceMs: from, untilMs: to,
   });
+  if (o.hideMinor) rows = rows.filter((r) => !isMinorWindow(r.provider, r.label));
   const series = buildChartSeries(rows, o.window);
   // Wide terminals split into chart + right-side account panel; narrow
   // ones keep end-of-line labels. Shrink labels then cap the plot so
@@ -719,6 +722,7 @@ usageCmd
         toMs: now,
         height,
         cols,
+        hideMinor: compact,
       });
     };
     const { runUsageLive } = await import('./cli-usage-live.js');

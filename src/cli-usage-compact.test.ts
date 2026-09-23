@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import chalk from 'chalk';
 import { renderUsageBar } from './utils/bar.js';
 import {
-  parseCompactAccount, parseUsageWindowLine, recolorUsageLine, renderCompactUsage, renderWindowBar, windowSecsFromLabel,
+  isMinorWindow, parseCompactAccount, parseUsageWindowLine, recolorUsageLine, renderCompactUsage, renderWindowBar, windowSecsFromLabel,
 } from './cli-usage-compact.js';
 
 const strip = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
@@ -67,11 +67,21 @@ describe('parseCompactAccount', () => {
     expect(parseCompactAccount({ name: 'y', provider: 'zai', usage: 'plan: max' }).plan).toBe('max');
     expect(parseCompactAccount({ name: 'z', provider: 'agy', usage: 'token expired — run asx login' }).note).toBe('token expired — run asx login');
   });
+
+  it('leaves out minor windows per provider', () => {
+    const labels = (provider: string, ls: string[]) =>
+      parseCompactAccount({ name: 'a', provider, usage: ls.map((l) => line(l, 10, null)).join('\n') }).windows.map((w) => w.label);
+    expect(labels('agy', ['gemini (5h)', 'gemini (7d)', 'claude (5h)', 'claude (7d)'])).toEqual(['gemini (5h)', 'gemini (7d)']);
+    expect(labels('claude', ['5h', '7d', 'Fable', 'Extra'])).toEqual(['5h', '7d']);
+    expect(labels('codex', ['7d', 'credits $0.00'])).toEqual(['7d']);
+    expect(labels('cursor', ['total', 'auto', 'api'])).toEqual(['total', 'auto']);
+    expect(labels('zai', ['5h', 'web/mo'])).toEqual(['5h', 'web/mo']);
+  });
 });
 
 describe('renderCompactUsage', () => {
   const rows = [
-    { name: 'ed.claude', provider: 'claude', usage: ['subscription=max', line('5h', 0, null, ''), line('7d', 100, 0.5, '3d 13h left'), line('Fable', 83, 0.5, '3d 13h left')].join('\n') },
+    { name: 'ed.claude', provider: 'claude', usage: ['subscription=max', line('5h', 0, null, ''), line('7d', 100, 0.5, '3d 13h left'), line('Sonnet', 83, 0.5, '3d 13h left')].join('\n') },
     { name: 'pz', provider: 'zai', usage: ['plan: max', line('5h', 1, 0.1, '2h 44m left')].join('\n') },
     { name: 'pd', provider: 'devin', usage: '' },
   ];
@@ -79,7 +89,7 @@ describe('renderCompactUsage', () => {
   it('prints one aligned line per account', () => {
     const out = renderCompactUsage(rows, { cols: 200 }).map(strip);
     expect(out).toHaveLength(3);
-    expect(out[0]).toMatch(/^ed\.claude {2}claude {2}max {3}5h {4}░{10} {3}0% {6} {3}7d {4}█{10} 100% 3d13h {3}Fable █{8}░{2} {2}83% 3d13h$/);
+    expect(out[0]).toMatch(/^ed\.claude {2}claude {2}max {3}5h {5}░{10} {3}0% {6} {3}7d {5}█{10} 100% 3d13h {3}Sonnet █{8}░{2} {2}83% 3d13h$/);
     expect(out[1].indexOf('5h')).toBe(out[0].indexOf('5h'));
     expect(out[2]).toBe(`${'pd'.padEnd(9)}  ${'devin'.padEnd(6)}  ${''.padEnd(3)}  —`);
   });
@@ -87,8 +97,8 @@ describe('renderCompactUsage', () => {
   it('wraps at window boundaries onto the same grid', () => {
     const out = renderCompactUsage(rows, { cols: 90 }).map(strip);
     expect(out).toHaveLength(4);
-    expect(out[1].trimStart().startsWith('Fable')).toBe(true);
-    expect(out[1].indexOf('Fable')).toBe(out[0].indexOf('5h'));
+    expect(out[1].trimStart().startsWith('Sonnet')).toBe(true);
+    expect(out[1].indexOf('Sonnet')).toBe(out[0].indexOf('5h'));
     expect(out.every((l) => l.length <= 90)).toBe(true);
   });
 });

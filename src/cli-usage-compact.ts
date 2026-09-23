@@ -19,6 +19,23 @@ const DIM = '\u001b[2m';
 /** Providers whose usage bars shade elapsed window time (pace-aware). */
 export const PACE_PROVIDERS = new Set(['codex', 'claude', 'cursor', 'grok', 'devin']);
 
+/**
+ * Windows compact views (compact lines, the live chart) leave out: side
+ * quotas that crowd the line without saying how much of the plan is left —
+ * Antigravity's Claude pool, Claude's per-model Fable and Extra (API spend),
+ * Codex API credits, Cursor's api pool.
+ */
+export function isMinorWindow(provider: string, label: string): boolean {
+  const l = stripAnsi(label).trim().toLowerCase();
+  switch (provider) {
+    case 'agy': return /^claude\b/.test(l);
+    case 'claude': return l === 'fable' || l === 'extra' || l.startsWith('api');
+    case 'codex': return l.startsWith('credits') || l.startsWith('api');
+    case 'cursor': return l === 'api';
+    default: return false;
+  }
+}
+
 export interface UsageWindowCell {
   label: string;
   usedPct: number;
@@ -128,7 +145,10 @@ export function parseCompactAccount(row: { name: string; provider: string; usage
   const other: string[] = [];
   for (const line of lines) {
     const w = parseUsageWindowLine(line, row.provider);
-    if (w) { windows.push(w); continue; }
+    if (w) {
+      if (!isMinorWindow(row.provider, w.label)) windows.push(w);
+      continue;
+    }
     const plain = stripAnsi(line).trim();
     const p = plain.match(/\b(?:plan|subscription)\s*[=:]\s*([^\s(]+)/i);
     if (p && !plan) plan = p[1];
