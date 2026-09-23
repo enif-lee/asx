@@ -14,6 +14,7 @@ import {
   claudeSessionIdForMessages,
   claudeUuidFromSeed,
   stripClaudeThinkingForForcedTools,
+  claudeAdaptiveOnly,
   CLAUDE_CLI_VERSION,
 } from './claude.js';
 
@@ -140,5 +141,47 @@ describe('thinking/tool_choice guard (L5)', () => {
     expect(named.thinking).toBeUndefined();
     const auto = stripClaudeThinkingForForcedTools({ ...body, tool_choice: { type: 'auto' } });
     expect(auto.thinking).toBeDefined();
+  });
+});
+
+describe('adaptive-only models (Opus 5.x / Fable)', () => {
+  const cred = 'tok';
+  const build = (over: any) => JSON.parse(claudeBackend.buildRequest(baseReq(over), cred).body);
+
+  it('classifies model generations', () => {
+    for (const m of ['claude-opus-5-5', 'claude-opus-5.5', 'claude-opus-5', 'claude-sonnet-5', 'claude-fable-5-1', 'claude-5-fable']) {
+      expect(claudeAdaptiveOnly(m)).toBe(true);
+    }
+    for (const m of ['claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001']) {
+      expect(claudeAdaptiveOnly(m)).toBe(false);
+    }
+  });
+
+  it('never sends thinking.disabled cross-wire and forwards effort', () => {
+    const b = build({ model: 'claude-opus-5-5', reasoningEffort: 'medium', sourceFamily: 'responses' });
+    expect(b.thinking).toBeUndefined();
+    expect(b.output_config).toEqual({ effort: 'medium' });
+  });
+
+  it('maps same-family enabled/auto to adaptive, never budget_tokens', () => {
+    for (const thinking of ['enabled', 'auto']) {
+      const b = build({ model: 'claude-opus-5-5', thinking, sourceFamily: 'messages' });
+      expect(b.thinking).toEqual({ type: 'adaptive' });
+    }
+    expect(build({ model: 'claude-opus-5-5', thinking: 'disabled', sourceFamily: 'messages' }).thinking).toBeUndefined();
+  });
+
+  it('normalizes codex efforts and drops output_config on forced tool use', () => {
+    expect(build({ model: 'claude-opus-5-5', reasoningEffort: 'minimal' }).output_config).toEqual({ effort: 'low' });
+    const tools = [{ name: 'bash', parameters: { type: 'object', properties: {} } }];
+    const b = build({ model: 'claude-opus-5-5', reasoningEffort: 'high', tools, toolChoice: 'required' });
+    expect(b.output_config).toBeUndefined();
+  });
+
+  it('keeps pre-5 behavior: cross-wire disabled, effort only on Opus 4.5+', () => {
+    const opus48 = build({ model: 'claude-opus-4-8', reasoningEffort: 'high', sourceFamily: 'responses' });
+    expect(opus48.thinking).toEqual({ type: 'disabled' });
+    expect(opus48.output_config).toEqual({ effort: 'high' });
+    expect(build({ model: 'claude-sonnet-4-6', reasoningEffort: 'high' }).output_config).toBeUndefined();
   });
 });

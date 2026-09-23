@@ -336,6 +336,34 @@ export function stripClaudeThinkingForForcedTools(body: any): any {
   return next;
 }
 
+/**
+ * Models that reject `thinking: {type:'disabled'}` / `{type:'enabled', budget_tokens}`
+ * and only accept `thinking: {type:'adaptive'}` + `output_config.effort`:
+ * Fable and every claude-<tier>-5+ generation (Opus 5.5 400s on `disabled`).
+ */
+export function claudeAdaptiveOnly(model: string): boolean {
+  const id = (model || '').toLowerCase();
+  if (/fable/.test(id)) return true;
+  const m = /claude-(?:opus|sonnet|haiku)-(\d+)/.exec(id) || /claude-(\d+)(?:[-.]\d+)?-(?:opus|sonnet|haiku)/.exec(id);
+  return !!m && Number(m[1]) >= 5;
+}
+
+/** Models that accept `output_config.effort` (Opus 4.5+ and the adaptive-only line). */
+export function claudeSupportsEffort(model: string): boolean {
+  if (claudeAdaptiveOnly(model)) return true;
+  return /claude-opus-4[-.][5-9]/i.test(model || '');
+}
+
+const CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+/** COMMON effort (codex minimal/none, grok, ...) -> an Anthropic `output_config.effort` value. */
+export function claudeEffortValue(effort: string | undefined): string | undefined {
+  if (!effort) return undefined;
+  const e = effort.toLowerCase();
+  if (CLAUDE_EFFORTS.has(e)) return e;
+  if (e === 'none' || e === 'minimal') return 'low';
+  return undefined;
+}
+
 // COMMON parts -> Anthropic content blocks. thinking parts are dropped on this
 // cross-wire path: a replayed thinking block needs its provider signature, which
 // only the same-family passthrough path can preserve.
@@ -447,9 +475,12 @@ export const claudeBackend: BackendAdapter = {
     // 400 ("thinking blocks ... cannot be modified") — keep forcing it off on cross-wire
     // paths. A same-family fallback may honor an explicit request (the blocks it replays
     // carry their signatures); an unmarked request keeps the model default. Fable 5
-    // cannot disable thinking, so we omit the field there.
+    // and the claude-*-5+ line reject both `disabled` and budgeted `enabled` — they
+    // only take `adaptive` + output_config.effort, so cross-wire we omit the field.
     // We also never send temperature/top_p/top_k — Opus 4.7/4.8 and Fable 5 reject them (400).
-    if (!/fable/i.test(choice.model)) {
+    if (claudeAdaptiveOnly(choice.model)) {
+      if (sameFamily && (req.thinking === 'enabled' || req.thinking === 'auto')) body.thinking = { type: 'adaptive' };
+    } else {
       if (sameFamily && req.thinking === 'enabled') {
         body.max_tokens = Math.max(body.max_tokens, 16384);
         body.thinking = { type: 'enabled', budget_tokens: 10000 };
@@ -459,6 +490,8 @@ export const claudeBackend: BackendAdapter = {
         body.thinking = { type: 'disabled' };
       }
     }
+    const effort = claudeSupportsEffort(choice.model) ? claudeEffortValue(req.reasoningEffort || choice.effort) : undefined;
+    if (effort) body.output_config = { effort };
     const tools = (req.tools || [])
       .map((t: CommonToolDef) => {
         if (t.native) {
@@ -477,7 +510,10 @@ export const claudeBackend: BackendAdapter = {
       if (tc) body.tool_choice = req.parallelToolCalls === false ? { ...tc, disable_parallel_tool_use: true } : tc;
     }
     // Anthropic 400s when thinking is combined with forced tool use (any/tool).
-    if (body.tool_choice?.type === 'any' || body.tool_choice?.type === 'tool') delete body.thinking;
+    if (body.tool_choice?.type === 'any' || body.tool_choice?.type === 'tool') {
+      delete body.thinking;
+      delete body.output_config;
+    }
     return {
       // OAuth subscription inference (verified): Bearer token + claude-code beta, ?beta=true.
       url: `${CLAUDE_API_BASE}/v1/messages?beta=true`,
