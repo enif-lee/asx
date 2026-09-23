@@ -192,7 +192,8 @@ export async function runUsageLive(opts: LiveUsageOptions): Promise<void> {
     const height = chartHeightFor(out.rows || 24, st.body.length);
     let chart: string[] | undefined;
     if (height) {
-      try { chart = (await opts.renderChart(cols, height)) ?? undefined; } catch { chart = undefined; }
+      // A failed render (e.g. gateway restarting) keeps the last chart on screen.
+      try { chart = (await opts.renderChart(cols, height)) ?? undefined; } catch { chart = st.chart; }
     }
     if (seq !== chartSeq) return;
     st.chart = chart;

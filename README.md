@@ -80,7 +80,7 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 - **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
 - **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
 - **Virtual models (`GET /v1/models`)**: Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
-- **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`.
+- **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`. While the gateway runs it is the only process that opens this file (the vault bind mount shares no file locks with the host); `asx usage` reads and writes its cache and history through `/api/usage/cache`, `/api/usage/snapshot` and `/api/usage/history`.
 
 ## 📋 Commands
 

@@ -331,6 +331,34 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    // `asx usage` 5-minute text cache and CLI-fetched quota snapshots. The
+    // gateway is the only writer of stats.sqlite while it runs (see
+    // src/usage-store.ts), so host CLIs read and write these through here.
+    if (req.method === 'GET' && urlPath === '/api/usage/cache') {
+      const account = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('account') || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(account ? stats.getUsageText(account) ?? null : null));
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/usage/snapshot') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        const account = String(body.account || '');
+        const provider = String(body.provider || '');
+        if (!account) throw new Error('account required');
+        const now = Number.isFinite(body.ts) ? Number(body.ts) : Date.now();
+        if (Array.isArray(body.quotas) && body.quotas.length) stats.recordUsageSnapshot(account, provider, body.quotas, now);
+        if (typeof body.text === 'string' && body.text) stats.setUsageText(account, provider, body.text, now);
+        res.writeHead(204);
+        res.end();
+      } catch (err: any) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err?.message || 'invalid snapshot' }));
+      }
+      return;
+    }
+
     // 5. Desktop / Dashboard REST API: Manual Token Refresh
     if (req.method === 'POST' && urlPath.startsWith('/api/refresh/')) {
       const accountName = decodeURIComponent(urlPath.replace('/api/refresh/', ''));

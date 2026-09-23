@@ -149,6 +149,23 @@ describe('RequestLog', () => {
     }
   });
 
+  it('never moves aside a file that still has the SQLite header', () => {
+    log.close();
+    // A torn read of a concurrent writer: real header, garbage after it.
+    const torn = Buffer.alloc(4096, 0xff);
+    Buffer.from('SQLite format 3\0', 'latin1').copy(torn);
+    fs.writeFileSync(dbPath, torn);
+    const opened = new RequestLog(dbPath);
+    try {
+      expect(opened.ready).toBe(false);
+      expect(fs.readdirSync(path.dirname(dbPath)).filter((f) => f.includes('.corrupt-'))).toEqual([]);
+      expect(fs.readFileSync(dbPath).equals(torn)).toBe(true);
+    } finally {
+      opened.close();
+      log = new RequestLog(tmpDb());
+    }
+  });
+
   it('migrates the legacy gateway-stats.json once', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-legacy-'));
     const legacy = path.join(dir, 'gateway-stats.json');

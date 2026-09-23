@@ -4,7 +4,6 @@ import chalk from 'chalk';
 import Table from 'cli-table3';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,7 +33,8 @@ import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
 import { PACE_PROVIDERS, recolorUsageLine, renderCompactUsage } from './cli-usage-compact.js';
 import { parseQuotaFromUsageText, USAGE_CACHE_TTL_MS } from './gateway/quota-cache.js';
-import { defaultStatsManager } from './gateway/stats.js';
+import { defaultUsageStore } from './usage-store.js';
+import { dlog } from './utils/log.js';
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -120,8 +120,10 @@ async function fetchAccountUsage(provider: string, accountName: string): Promise
     const qs = usage.split('\n')
       .map((l) => parseQuotaFromUsageText(l, nowMs))
       .filter((q): q is NonNullable<typeof q> => q != null);
-    if (qs.length) defaultStatsManager.recordUsageSnapshot(accountName, provider, qs, nowMs);
-    if (usage) defaultStatsManager.setUsageText(accountName, provider, usage, nowMs);
+    if (qs.length || usage) {
+      await defaultUsageStore.saveUsage(accountName, provider, usage, qs, nowMs)
+        .catch((e) => dlog(`[usage] save ${accountName}: ${e?.message || e}`));
+    }
     return usage;
   } catch {
     return '';
@@ -136,7 +138,7 @@ async function refreshStaleUsage(provider?: string, account?: string): Promise<v
   for (const p of provider ? [provider] : listKnownProviders()) {
     for (const a of listAccounts(p)) {
       if (account && a.name !== account) continue;
-      const cached = defaultStatsManager.getUsageText(a.name);
+      const cached = await defaultUsageStore.getUsageText(a.name);
       if (!cached || Date.now() - cached.ts >= USAGE_CACHE_TTL_MS) targets.push({ p, name: a.name });
     }
   }
@@ -154,66 +156,49 @@ async function renderUsageChart(o: {
   account?: string; provider?: string; window?: string;
   fromMs: number; toMs: number; width?: number; height: number; cols: number;
 }): Promise<string[] | null> {
-  const { RequestLog } = await import('./gateway/request-log.js');
   const { formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
   const { fromMs: from, toMs: to, height, cols: termW } = o;
-  const log = new RequestLog();
-  try {
-    const rows = log.getUsageHistory({
-      account: o.account, provider: o.provider, label: o.window,
-      sinceMs: from, untilMs: to,
-    });
-    const series = buildChartSeries(rows, o.window);
-    // Wide terminals split into chart + right-side account panel; narrow
-    // ones keep end-of-line labels. Shrink labels then cap the plot so
-    // nothing wraps.
-    const wide = termW >= 80;
-    const labelSpace = (ls: Array<{ text: string }>) =>
-      Math.max(0, ...ls.map((l) => l.text.length)) + (wide ? 2 : 0); // '■ ' prefix in panel mode
-    const chrome = wide ? 6 : 5; // y gutter (4) + gap before labels/panel
-    let width = o.width || termW - 4;
-    let spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
-    let labels = spec?.endLabels ?? [];
-    if (spec) {
-      let maxPlot = termW - chrome - labelSpace(labels);
-      if (maxPlot < 20) {
-        labels = labels.map((l) => ({ ...l, text: `${l.name}${Number.isNaN(l.pct) ? '' : ` ${Math.round(l.pct)}%`}` }));
-        maxPlot = termW - chrome - labelSpace(labels);
-      }
-      if (maxPlot < 10) {
-        labels = labels.map((l) => ({ ...l, text: l.name }));
-        maxPlot = termW - chrome - labelSpace(labels);
-      }
-      if (width > maxPlot) {
-        width = Math.max(10, maxPlot);
-        spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
-      }
+  const rows = await defaultUsageStore.getUsageHistory({
+    account: o.account, provider: o.provider, label: o.window,
+    sinceMs: from, untilMs: to,
+  });
+  const series = buildChartSeries(rows, o.window);
+  // Wide terminals split into chart + right-side account panel; narrow
+  // ones keep end-of-line labels. Shrink labels then cap the plot so
+  // nothing wraps.
+  const wide = termW >= 80;
+  const labelSpace = (ls: Array<{ text: string }>) =>
+    Math.max(0, ...ls.map((l) => l.text.length)) + (wide ? 2 : 0); // '■ ' prefix in panel mode
+  const chrome = wide ? 6 : 5; // y gutter (4) + gap before labels/panel
+  let width = o.width || termW - 4;
+  let spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+  let labels = spec?.endLabels ?? [];
+  if (spec) {
+    let maxPlot = termW - chrome - labelSpace(labels);
+    if (maxPlot < 20) {
+      labels = labels.map((l) => ({ ...l, text: `${l.name}${Number.isNaN(l.pct) ? '' : ` ${Math.round(l.pct)}%`}` }));
+      maxPlot = termW - chrome - labelSpace(labels);
     }
-    if (!spec) return null;
-    const [{ createElement }, { render }, { LineGraph }] = await Promise.all([
-      import('react'), import('ink'), import('@pppp606/ink-chart'),
-    ]);
-    // Render into a sink so the frame can be annotated with per-line
-    // end labels (account at the row of each series' last point).
-    let frame = '';
-    const sink = new Writable({
-      write(chunk, _enc, cb) { frame += String(chunk); cb(); },
-    }) as Writable & { columns: number; rows: number };
-    sink.columns = width + 30;
-    sink.rows = 60;
-    const inst = render(createElement(LineGraph as any, spec.props), {
-      stdout: sink as unknown as NodeJS.WriteStream, exitOnCtrlC: false, patchConsole: false,
-    });
-    await new Promise((r) => setTimeout(r, 80)); // let ink paint a frame
-    inst.unmount();
-    await new Promise((r) => setTimeout(r, 20));
-    const output = wide
-      ? renderChartWithPanel(frame, 4 + width, spec.props.height, labels)
-      : annotateChartFrame(frame, spec.props.height, labels);
-    return [chalk.gray(`usage %  ${formatTs(from)} → ${formatTs(to)}`), ...output.replace(/\n+$/, '').split('\n')];
-  } finally {
-    log.close();
+    if (maxPlot < 10) {
+      labels = labels.map((l) => ({ ...l, text: l.name }));
+      maxPlot = termW - chrome - labelSpace(labels);
+    }
+    if (width > maxPlot) {
+      width = Math.max(10, maxPlot);
+      spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+    }
   }
+  if (!spec) return null;
+  const [{ createElement }, { renderToString }, { LineGraph }] = await Promise.all([
+    import('react'), import('ink'), import('@pppp606/ink-chart'),
+  ]);
+  // Render to a string so the frame can be annotated with per-line
+  // end labels (account at the row of each series' last point).
+  const frame = renderToString(createElement(LineGraph as any, spec.props), { columns: width + 30 });
+  const output = wide
+    ? renderChartWithPanel(frame, 4 + width, spec.props.height, labels)
+    : annotateChartFrame(frame, spec.props.height, labels);
+  return [chalk.gray(`usage %  ${formatTs(from)} → ${formatTs(to)}`), ...output.replace(/\n+$/, '').split('\n')];
 }
 
 /** Shared by `asx list` and `asx usage`: renders the account table; `opts.usage` adds live quota bars. */
@@ -293,7 +278,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
 
         let usage = '';
         if (opts.usage) {
-          const cached = opts.force ? undefined : defaultStatsManager.getUsageText(a.name);
+          const cached = opts.force ? undefined : await defaultUsageStore.getUsageText(a.name);
           if (cached && Date.now() - cached.ts < USAGE_CACHE_TTL_MS) {
             usage = cached.text;
             if (cached.ts > cachedNewest) cachedNewest = cached.ts;
@@ -763,36 +748,30 @@ usageCmd
   .option('--to <when>', 'Range end (default: now)')
   .option('--limit <n>', 'Max rows', '200')
   .action(async (opts: UsageQueryOpts) => {
-    const { RequestLog } = await import('./gateway/request-log.js');
     const { parseTimeArg, formatTs } = await import('./cli-usage.js');
     await refreshStaleUsage(opts.provider, opts.account);
     const now = Date.now();
     const from = parseTimeArg(opts.from, now) ?? now - 14 * 86_400_000;
     const to = parseTimeArg(opts.to, now) ?? now;
-    const log = new RequestLog();
-    try {
-      const rows = log.getUsageHistory({
-        account: opts.account, provider: opts.provider, label: opts.window,
-        sinceMs: from, untilMs: to, limit: Number(opts.limit) || undefined,
-      }).reverse(); // table reads newest-first
-      if (!rows.length) {
-        console.log(chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
-        return;
-      }
-      const table = new Table({
-        head: ['Time', 'Account', 'Provider', 'Window', 'Used', 'Resets'].map((h) => chalk.cyan(h)),
-        style: { head: [], border: ['gray'], compact: true, 'padding-left': 1, 'padding-right': 1 },
-      });
-      for (const r of rows) {
-        const used = r.limit > 0 && r.limit !== 100
-          ? `${r.pct.toFixed(1)}% (${r.used}/${r.limit})`
-          : `${r.pct.toFixed(1)}%`;
-        table.push([formatTs(r.ts), r.account, r.provider, r.label, used, r.resetsAt ? formatTs(Date.parse(r.resetsAt)) : '']);
-      }
-      console.log(table.toString());
-    } finally {
-      log.close();
+    const rows = (await defaultUsageStore.getUsageHistory({
+      account: opts.account, provider: opts.provider, label: opts.window,
+      sinceMs: from, untilMs: to, limit: Number(opts.limit) || undefined,
+    })).reverse(); // table reads newest-first
+    if (!rows.length) {
+      console.log(chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
+      return;
     }
+    const table = new Table({
+      head: ['Time', 'Account', 'Provider', 'Window', 'Used', 'Resets'].map((h) => chalk.cyan(h)),
+      style: { head: [], border: ['gray'], compact: true, 'padding-left': 1, 'padding-right': 1 },
+    });
+    for (const r of rows) {
+      const used = r.limit > 0 && r.limit !== 100
+        ? `${r.pct.toFixed(1)}% (${r.used}/${r.limit})`
+        : `${r.pct.toFixed(1)}%`;
+      table.push([formatTs(r.ts), r.account, r.provider, r.label, used, r.resetsAt ? formatTs(Date.parse(r.resetsAt)) : '']);
+    }
+    console.log(table.toString());
   });
 
 usageCmd

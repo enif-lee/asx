@@ -190,6 +190,25 @@ export function legacyStatsJsonPath(): string {
   return path.join(os.homedir(), '.asx', 'gateway-stats.json');
 }
 
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
+
+function hasSqliteHeader(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(SQLITE_MAGIC.length);
+    return fs.readSync(fd, buf, 0, buf.length, 0) === buf.length && buf.equals(SQLITE_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 type Db = {
   exec(sql: string): void;
   prepare(sql: string): { get(...p: any[]): any; all(...p: any[]): any[]; run(...p: any[]): unknown };
@@ -218,32 +237,44 @@ export class RequestLog {
       dlog(`[stats] node:sqlite unavailable (${e?.message || e}) — stats memory-only`);
       return;
     }
-    try {
-      this.db = this.tryOpen(DatabaseSync);
-      this.maybeMigrateLegacy();
-    } catch (e: any) {
-      try { (this.db as any)?.close?.(); } catch {}
-      this.db = null;
-      // A file that isn't a sqlite DB (e.g. zero-filled by a crashed or
-      // preallocated write) can never recover — move it aside once and
-      // recreate, rather than silently running memory-only forever.
-      if (!this.memoryOnly && /not a database/i.test(e?.message || '') && fs.existsSync(this.dbPath)) {
-        try {
-          const aside = `${this.dbPath}.corrupt-${Date.now()}`;
-          for (const suffix of ['', '-wal', '-shm']) {
-            const f = this.dbPath + suffix;
-            if (fs.existsSync(f)) fs.renameSync(f, aside + suffix);
-          }
-          dlog(`[stats] ${this.dbPath} is not a sqlite database — moved aside, recreating`);
-          this.db = this.tryOpen(DatabaseSync);
-          this.maybeMigrateLegacy();
-        } catch (e2: any) {
-          dlog(`[stats] recreate failed (${e2?.message || e2}) — stats memory-only`);
-          this.db = null;
-        }
-      } else {
-        dlog(`[stats] cannot open ${this.dbPath} (${e?.message || e}) — stats memory-only`);
+    let lastErr: any;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        this.db = this.tryOpen(DatabaseSync);
+        this.maybeMigrateLegacy();
+        return;
+      } catch (e: any) {
+        try { (this.db as any)?.close?.(); } catch {}
+        this.db = null;
+        lastErr = e;
+        // "not a database" on a file that still starts with the SQLite magic is
+        // a torn read of a concurrent write (the host CLI and the vault
+        // container share this file without shared locks) — retry, never
+        // treat it as corruption.
+        if (this.memoryOnly || !/not a database/i.test(e?.message || '') || !hasSqliteHeader(this.dbPath)) break;
+        sleepSync(250);
       }
+    }
+    const msg = String(lastErr?.message || lastErr);
+    // A file that isn't a sqlite DB (e.g. zero-filled by a crashed or
+    // preallocated write) can never recover — move it aside once and
+    // recreate, rather than silently running memory-only forever.
+    if (!this.memoryOnly && /not a database/i.test(msg) && fs.existsSync(this.dbPath) && !hasSqliteHeader(this.dbPath)) {
+      try {
+        const aside = `${this.dbPath}.corrupt-${Date.now()}`;
+        for (const suffix of ['', '-wal', '-shm']) {
+          const f = this.dbPath + suffix;
+          if (fs.existsSync(f)) fs.renameSync(f, aside + suffix);
+        }
+        dlog(`[stats] ${this.dbPath} is not a sqlite database — moved aside, recreating`);
+        this.db = this.tryOpen(DatabaseSync);
+        this.maybeMigrateLegacy();
+      } catch (e2: any) {
+        dlog(`[stats] recreate failed (${e2?.message || e2}) — stats memory-only`);
+        this.db = null;
+      }
+    } else {
+      dlog(`[stats] cannot open ${this.dbPath} (${msg}) — stats memory-only`);
     }
   }
 
