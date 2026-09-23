@@ -133,6 +133,9 @@ describe('grok adapter (vault-only)', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       new Response(JSON.stringify(livePayload), { status: 200 }),
     );
+    // The captured resets are fixed instants; keep "now" before the earliest one.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-20T00:00:00Z'));
 
     try {
       const windows = zaiQuotasFromMonitorPayload(livePayload);
@@ -168,6 +171,7 @@ describe('grok adapter (vault-only)', () => {
         { label: 'web/mo', used: 0.25, limit: 100, resetsAt: new Date(1790072506971).toISOString(), windowStart: new Date(1790072506971 - 30 * 86400 * 1000).toISOString() },
       ]);
     } finally {
+      vi.useRealTimers();
       fetchSpy.mockRestore();
     }
   });
