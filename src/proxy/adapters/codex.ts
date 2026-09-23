@@ -14,6 +14,7 @@ import { responsesUsage } from '../usage-events.js';
 import { resolveChoice, normalizeDevinEffort } from '../models.js';
 import { contextWindowForModelId } from '../model-id.js';
 import { sseEvent as resp, sseHeaders, toText, chatContentParts } from './util.js';
+import { crossWireFunctionTool } from '../native-tools.js';
 import { decodeJwtClaims } from '../../utils/jwt.js';
 
 export const CODEX_URL = 'https://chatgpt.com/backend-api/codex/responses';
@@ -39,12 +40,11 @@ export function codexAuthFromCred(cred: string): { token: string; account: strin
 // through for the kinds Codex knows; the rest are dropped, never faked as functions.
 function toResponsesTools(tools?: CommonToolDef[]): any[] {
   return (tools || [])
-    .map((t) => {
-      if (t.native) {
-        if (t.native.kind === 'web_search') return { type: 'web_search' };
-        if (t.native.kind === 'codex_builtin' || t.native.kind === 'codex_custom') return t.native.raw as any;
-        return null;
-      }
+    .map((declared) => {
+      if (declared.native?.kind === 'web_search') return { type: 'web_search' };
+      if (declared.native?.kind === 'codex_builtin' || declared.native?.kind === 'codex_custom') return declared.native.raw as any;
+      const t = crossWireFunctionTool(declared);
+      if (!t) return null;
       return {
         type: 'function',
         name: t.name,

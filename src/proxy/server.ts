@@ -1,8 +1,9 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import type { ProxyHandle, ProxyStartOptions, CommonEvent, StreamCtx } from './types.js';
+import type { ProxyHandle, ProxyStartOptions, CommonEvent, CommonToolDef, StreamCtx } from './types.js';
 import { pickAgent, pickBackend } from './adapters/index.js';
 import { normalizeToolArguments } from './adapters/util.js';
+import { repairToolArguments } from './native-tools.js';
 import { backendChoices, refreshBackendChoices, resolveChoice } from './models.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
@@ -182,7 +183,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         res.writeHead(200, agent.streamHeaders());
         let sawDone = false;
         let terminated = false;
-        const tools = toolAccumulator();
+        const tools = toolAccumulator(common.tools);
         // Write to the client honoring socket backpressure so a slow downstream
         // pauses upstream reads instead of buffering the whole stream.
         // Also resolve on close/error — a dead client must not wedge the loop.
@@ -243,7 +244,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         // Agent wanted non-stream; backend still streams — accumulate, then format once.
         let text = '';
         let finishReason: string | undefined;
-        const tools = toolAccumulator();
+        const tools = toolAccumulator(common.tools);
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'text') text += ev.text;
@@ -425,8 +426,9 @@ export async function forEachUpstreamEvent(
 // Merge streamed tool_call_delta fragments (keyed by wire index) into complete tool calls,
 // preserving first-seen order. id/name land on the opening fragment; args arrive in pieces.
 // Finalized arguments pass through normalizeToolArguments so backend float-style integers
-// (e.g. Grok's `timeout_ms: 30000.0`) become agent-safe integer JSON for Codex multi-agent.
-export function toolAccumulator() {
+// (e.g. Grok's `timeout_ms: 30000.0`) become agent-safe integer JSON for Codex multi-agent,
+// then repairToolArguments maps backend-habit arg names onto the declared schema.
+export function toolAccumulator(declared?: CommonToolDef[]) {
   const byIndex = new Map<number, { id: string; name: string; args: string }>();
   const order: number[] = [];
   return {
@@ -440,7 +442,7 @@ export function toolAccumulator() {
     list(): Array<CommonEvent & { type: 'tool_call' }> {
       return order.map((i) => {
         const t = byIndex.get(i)!;
-        return { type: 'tool_call' as const, id: t.id, name: t.name, arguments: normalizeToolArguments(t.args) };
+        return { type: 'tool_call' as const, id: t.id, name: t.name, arguments: repairToolArguments(t.name, normalizeToolArguments(t.args), declared) };
       });
     },
     clear() { byIndex.clear(); order.length = 0; },

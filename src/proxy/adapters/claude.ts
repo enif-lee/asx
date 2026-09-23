@@ -13,6 +13,7 @@ import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonRe
 import { anthropicUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseEvent as anthEvent, sseHeaders, toText } from './util.js';
+import { crossWireFunctionTool } from '../native-tools.js';
 
 const ZERO_USAGE = { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 };
 
@@ -493,12 +494,11 @@ export const claudeBackend: BackendAdapter = {
     const effort = claudeSupportsEffort(choice.model) ? claudeEffortValue(req.reasoningEffort || choice.effort) : undefined;
     if (effort) body.output_config = { effort };
     const tools = (req.tools || [])
-      .map((t: CommonToolDef) => {
-        if (t.native) {
-          if (t.native.kind === 'anthropic_builtin') return t.native.raw as any;
-          if (t.native.kind === 'web_search') return { type: 'web_search_20250305', name: 'web_search' };
-          return null; // unknown builtin — drop rather than fake a function schema
-        }
+      .map((declared: CommonToolDef) => {
+        if (declared.native?.kind === 'anthropic_builtin') return declared.native.raw as any;
+        if (declared.native?.kind === 'web_search') return { type: 'web_search_20250305', name: 'web_search' };
+        const t = crossWireFunctionTool(declared);
+        if (!t) return null; // other providers' builtins — drop rather than fake a function schema
         return t.builtinType
           ? { type: t.builtinType, name: t.name } // built-in tool (bash/text_editor/...) — no input_schema
           : { name: t.name, description: t.description || '', input_schema: t.parameters || { type: 'object', properties: {} } };

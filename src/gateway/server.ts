@@ -729,7 +729,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         let lastError = '';
         let terminated = false;
         let usage = newUsageAcc();
-        const tools = toolAccumulator();
+        const tools = toolAccumulator(common.tools);
         // Honor downstream socket backpressure so a slow/stalled client pauses
         // upstream reads instead of the gateway buffering the whole stream.
         // Also resolve on close/error — a dead client must not wedge the loop.
@@ -785,7 +785,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         let sawError = false;
         let lastError = '';
         let usage = newUsageAcc();
-        const tools = toolAccumulator();
+        const tools = toolAccumulator(common.tools);
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }

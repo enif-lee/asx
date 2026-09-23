@@ -40,6 +40,7 @@ import {
 } from '../../providers/devin.js';
 import { resolveChoice } from '../models.js';
 import { restoreDevinWireModel } from '../model-id.js';
+import { crossWireTools } from '../native-tools.js';
 import {
   concat,
   decodeFields,
@@ -244,8 +245,9 @@ export function devinMessagesFromCommon(req: CommonRequest): DevinPromptMessage[
 
 /** Cognition tool definition: name / description / parameters (JSON schema). */
 export function devinToolsFromCommon(tools?: CommonToolDef[]): Array<{ name: string; description: string; parameters: any }> | undefined {
-  if (!tools?.length) return undefined;
-  return tools.map((t) => ({
+  const fns = crossWireTools(tools);
+  if (!fns) return undefined;
+  return fns.map((t) => ({
     name: t.name,
     description: scrubDevinScreenedText(t.description || ''),
     parameters: t.parameters || { type: 'object', properties: {} },

@@ -331,12 +331,22 @@ describe('native builtins (Phase 4)', () => {
 
   it('unknown builtins never become fake function schemas on chat-completions backends', () => {
     const r = claudeAgent.parseRequest('/v1/messages', {
-      messages: [], tools: [{ type: 'bash_20250124', name: 'bash' }],
+      messages: [], tools: [{ type: 'computer_20250124', name: 'computer', display_width_px: 1024 }],
     });
     const grok = JSON.parse(grokBackend.buildRequest({ model: 'grok-build', stream: true, messages: [], tools: r.tools } as any, 'k').body);
     expect(grok.tools).toBeUndefined(); // native-only tool list -> dropped entirely
     const zai = JSON.parse(zaiBackend.buildRequest({ model: 'glm-5.2', stream: true, messages: [], tools: r.tools } as any, 'k').body);
     expect(zai.tools).toBeUndefined();
+  });
+
+  it('anthropic bash builtin crosses wire with its published input schema', () => {
+    const r = claudeAgent.parseRequest('/v1/messages', {
+      messages: [], tools: [{ type: 'bash_20250124', name: 'bash' }],
+    });
+    const grok = JSON.parse(grokBackend.buildRequest({ model: 'grok-build', stream: true, messages: [], tools: r.tools } as any, 'k').body);
+    expect(grok.tools).toHaveLength(1);
+    expect(grok.tools[0].function.name).toBe('bash');
+    expect(Object.keys(grok.tools[0].function.parameters.properties)).toEqual(['command', 'restart']);
   });
 
   it('anthropic builtins replay verbatim on a claude backend', () => {

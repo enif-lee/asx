@@ -1,5 +1,6 @@
 // Shared helpers for the wire-format adapters.
 import type { CommonMessage, CommonToolDef, CommonEvent } from '../types.js';
+import { crossWireTools } from '../native-tools.js';
 
 // SSE line builders.
 export const sseData = (obj: any): string => `data: ${JSON.stringify(obj)}\n\n`;
@@ -85,8 +86,7 @@ export function chatMessagesFromCommon(system: string | undefined, messages: Com
 // function shape are dropped — never faked into `{type:'function'}` schemas.
 export function chatToolsFromCommon(tools?: CommonToolDef[]): any[] | undefined {
   if (!tools || !tools.length) return undefined;
-  const out = tools
-    .filter((t) => !t.native)
+  const out = (crossWireTools(tools) || [])
     .map((t) => {
       const fn: any = { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } };
       if (t.strict != null) fn.strict = t.strict;

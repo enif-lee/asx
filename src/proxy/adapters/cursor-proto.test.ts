@@ -7,7 +7,13 @@ import {
   buildHeartbeatFrame,
   buildKvReplies,
   buildMcpResultFrame,
+  buildMcpStateFrames,
+  buildNativeResultFrames,
   buildSubagentErrorFrame,
+  captureExecNativeCall,
+  encodeProtobufValue,
+  encodeValueMap,
+  execNativeCall,
   buildRequestContextReply,
   buildStreamCloseControl,
   captureExecMcpCall,
@@ -713,5 +719,135 @@ describe('exec op decline', () => {
 
   it('returns null when the message carries no op field', () => {
     expect(buildExecDeclineFrame(encodeField(19, 2, 'x'), 'm')).toBeNull();
+  });
+});
+
+describe('native exec ops through agent tools', () => {
+  const CLAUDE_TOOLS = [
+    { name: 'Bash', parameters: { type: 'object', properties: { command: { type: 'string' }, description: { type: 'string' }, timeout: { type: 'number' } } } },
+    { name: 'Read', parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'number' }, limit: { type: 'number' } } } },
+  ];
+  const exec = (opField: number, args: Uint8Array) => concat(
+    encodeField(1, 0, 42),
+    encodeField(15, 2, 'exec-9'),
+    encodeField(opField, 2, args),
+  );
+  // ShellArgs {1 command, 2 working_directory, 15 description}
+  const shellArgs = concat(encodeField(1, 2, 'npm test'), encodeField(2, 2, '/repo'), encodeField(15, 2, 'run tests'));
+  const replies = (frames: Uint8Array[]) => frames.map((f) => splitFrames(f).frames[0].payload);
+
+  it('decodes exec args into canonical calls', () => {
+    expect(execNativeCall(exec(2, shellArgs))).toEqual({
+      opField: 2, call: { op: 'shell', command: 'npm test', cwd: '/repo', timeoutMs: undefined, description: 'run tests' },
+    });
+    const grep = concat(encodeField(1, 2, 'foo'), encodeField(4, 2, 'content'), encodeField(8, 0, 1));
+    expect(execNativeCall(exec(5, grep))?.call).toMatchObject({ op: 'grep', pattern: 'foo', mode: 'content', caseInsensitive: true });
+    expect(execNativeCall(exec(28, new Uint8Array(0)))).toBeNull(); // subagent: no canonical form
+  });
+
+  it('treats a pattern-less grep (Cursor glob tool, seen live) as a file search', () => {
+    const glob = concat(encodeField(2, 2, '/repo/src'), encodeField(3, 2, '**/*'), encodeField(4, 2, 'files_with_matches'), encodeField(14, 2, 'tool_x'));
+    const call = captureExecNativeCall(exec(5, glob), CLAUDE_TOOLS as any)!;
+    expect(call.native?.plan.call).toMatchObject({ op: 'grep', pattern: undefined, glob: '**/*', mode: 'files_with_matches' });
+    expect(JSON.parse(call.native!.plan.arguments).command).toBe("rg --files --color never --glob '**/*' -- '/repo/src'");
+    const res = fieldBytes(fieldBytes(replies(buildNativeResultFrames(call, '/repo/src/a.ts\n/repo/src/b.ts\n', false))[0], 2)[0], 5)[0];
+    const files = fieldBytes(fieldBytes(fieldBytes(fieldBytes(res, 1)[0], 4)[0], 2)[0], 2)[0];
+    expect(fieldBytes(files, 1).map((b) => new TextDecoder().decode(b))).toEqual(['/repo/src/a.ts', '/repo/src/b.ts']);
+  });
+
+  it('emits the op downstream as a call to the agent tool', () => {
+    const call = captureExecNativeCall(exec(14, shellArgs), CLAUDE_TOOLS as any)!;
+    expect(call.callId).toBe('asxn_exec-9');
+    expect(call.native?.plan.tool).toBe('Bash');
+    const events = new CursorRunParser().push(synthPartialToolCall(call));
+    expect(events).toEqual([{
+      type: 'tool_call_delta', index: 0, id: 'asxn_exec-9', name: 'Bash',
+      argsDelta: JSON.stringify({ command: "cd '/repo' && npm test", description: 'run tests' }),
+    }]);
+    expect(captureExecNativeCall(exec(14, shellArgs), [])).toBeNull();
+  });
+
+  it('answers shell with a typed success/failure and stream_close', () => {
+    const call = captureExecNativeCall(exec(2, shellArgs), CLAUDE_TOOLS as any)!;
+    const [reply, close] = replies(buildNativeResultFrames(call, 'Exit code 3\nfailed', true));
+    const msg = fieldBytes(reply, 2)[0];
+    expect(fieldVarint(msg, 1)).toBe(42);
+    expect(fieldString(msg, 15)).toBe('exec-9');
+    const failure = fieldBytes(fieldBytes(msg, 2)[0], 2)[0]; // shell_result.failure
+    expect(fieldString(failure, 1)).toBe('npm test');
+    expect(fieldVarint(failure, 3)).toBe(3);
+    expect(fieldString(failure, 5)).toBe('failed');
+    expect(fieldVarint(fieldBytes(fieldBytes(close, 5)[0], 1)[0], 1)).toBe(42); // stream_close{id}
+  });
+
+  it('answers shell_stream with start / stdout / exit events', () => {
+    const call = captureExecNativeCall(exec(14, shellArgs), CLAUDE_TOOLS as any)!;
+    const payloads = replies(buildNativeResultFrames(call, 'ok\n', false));
+    const events = payloads.slice(0, -1).map((p) => fieldBytes(fieldBytes(p, 2)[0], 14)[0]);
+    expect(events.map((e) => decodeFields(e)[0].field)).toEqual([4, 1, 3]);
+    expect(fieldString(fieldBytes(events[1], 1)[0], 1)).toBe('ok\n');
+    const exit = fieldBytes(events[2], 3)[0];
+    expect(fieldVarint(exit, 1)).toBe(0);
+    expect(fieldString(exit, 2)).toBe('/repo');
+  });
+
+  it('answers read with content (gutter stripped) or file_not_found', () => {
+    const call = captureExecNativeCall(exec(7, encodeField(1, 2, '/repo/a.ts')), CLAUDE_TOOLS as any)!;
+    expect(call.native?.plan.tool).toBe('Read');
+    const ok = fieldBytes(fieldBytes(replies(buildNativeResultFrames(call, '     1\tconst a = 1;', false))[0], 2)[0], 7)[0];
+    expect(fieldString(fieldBytes(ok, 1)[0], 2)).toBe('const a = 1;');
+    const missing = fieldBytes(fieldBytes(replies(buildNativeResultFrames(call, 'File does not exist.', true))[0], 2)[0], 7)[0];
+    expect(fieldString(fieldBytes(missing, 4)[0], 1)).toBe('/repo/a.ts');
+  });
+
+  it('answers grep content mode with per-file matches; rg exit 1 is an empty success', () => {
+    const call = captureExecNativeCall(exec(5, concat(encodeField(1, 2, 'foo'), encodeField(4, 2, 'content'))), CLAUDE_TOOLS as any)!;
+    expect(call.native?.plan.tool).toBe('Bash');
+    const res = fieldBytes(fieldBytes(replies(buildNativeResultFrames(call, './a.ts:3:foo()\n./a.ts:9:foo(1)', false))[0], 2)[0], 5)[0];
+    const success = fieldBytes(res, 1)[0];
+    const entry = fieldBytes(success, 4)[0]; // workspace_results map entry
+    const content = fieldBytes(fieldBytes(entry, 2)[0], 3)[0];
+    const file = fieldBytes(content, 1)[0];
+    expect(fieldString(file, 1)).toBe('./a.ts');
+    expect(fieldBytes(file, 2).map((m) => [fieldVarint(m, 1), fieldString(m, 2)])).toEqual([[3, 'foo()'], [9, 'foo(1)']]);
+    const empty = fieldBytes(fieldBytes(replies(buildNativeResultFrames(call, 'Exit code 1\n', true))[0], 2)[0], 5)[0];
+    expect(fieldBytes(empty, 1)).toHaveLength(1);
+  });
+
+  it('answers mcp_state with the declared tools as one server', () => {
+    const [reply] = replies(buildMcpStateFrames(exec(36, new Uint8Array(0)), [{ name: 'Bash', description: 'run' }]));
+    const server = fieldBytes(fieldBytes(fieldBytes(fieldBytes(reply, 2)[0], 36)[0], 1)[0], 1)[0];
+    expect(fieldString(server, 1)).toBe('asx');
+    expect(fieldString(fieldBytes(server, 5)[0], 5)).toBe('Bash');
+  });
+
+  it('round-trips nested JSON through protobuf Value maps', () => {
+    const obj = { a: 'x', n: 3, b: false, l: [1, 'y'], o: { k: null } };
+    expect(decodeValueMap(encodeValueMap(obj, 2), 2)).toEqual(obj);
+    expect(decodeProtobufValue(encodeProtobufValue('s'))).toBe('s');
+  });
+
+  it('cursorBackend answers a pending native call with its typed result', () => {
+    resetCursorConversations();
+    const CRED = JSON.stringify({ accessToken: TOKEN });
+    const req = { model: 'muse-spark-1.3', messages: [{ role: 'user', content: 'hi' }], tools: CLAUDE_TOOLS, stream: true } as any;
+    cursorBackend.buildRequest(req, CRED);
+    const conv = conversations.get(cursorConversationKey(req, 'muse-spark-1.3'))!;
+    conv.consumedCount = 1;
+    conv.consumedHash = transcriptHash(req.messages);
+    const call = captureExecNativeCall(exec(2, shellArgs), CLAUDE_TOOLS as any)!;
+    conv.run = { closed: false, pendingCalls: new Map([[call.callId, call]]), close() { this.closed = true; } } as any;
+    const up = cursorBackend.buildRequest({
+      ...req,
+      messages: [
+        ...req.messages,
+        { role: 'assistant', content: '', toolCalls: [{ id: call.callId, name: 'Bash', arguments: '{}' }] },
+        { role: 'tool', toolCallId: call.callId, content: 'all passed' },
+      ],
+    }, CRED);
+    const payloads = splitFrames(up.body as Uint8Array).frames.map((f) => f.payload);
+    const success = fieldBytes(fieldBytes(fieldBytes(payloads[0], 2)[0], 2)[0], 1)[0];
+    expect(fieldString(success, 5)).toBe('all passed');
+    expect(fieldBytes(payloads[1], 5)).toHaveLength(1); // stream_close
   });
 });

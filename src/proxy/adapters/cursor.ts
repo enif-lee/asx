@@ -18,7 +18,8 @@
 // into base + params.
 
 import { createHash, randomUUID } from 'node:crypto';
-import type { BackendAdapter, CommonEvent, CommonRequest } from '../types.js';
+import type { BackendAdapter, CommonEvent, CommonRequest, CommonToolDef } from '../types.js';
+import { crossWireTools } from '../native-tools.js';
 import { cursorTokenFromCred } from '../../providers/cursor.js';
 import { backendChoices, resolveChoice, cursorBaseForVariant } from '../models.js';
 import {
@@ -26,6 +27,7 @@ import {
   buildAgentRunFrame,
   buildConversationActionFrame,
   buildMcpResultFrame,
+  buildNativeResultFrames,
   concat,
   cursorAgentBaseUrl,
   cursorRunHeaders,
@@ -112,15 +114,16 @@ export function resolveCursorModel(req: CommonRequest): CursorResolvedModel {
  * be delivered.
  *
  * When tools are declared, an explicit tool manifest leads the message: the
- * model otherwise prefers its built-in shell/read/edit tools, which the proxy
- * cannot execute. Only calls to the listed MCP tools can run.
+ * model otherwise prefers its built-in shell/read/edit tools. The proxy maps
+ * the common ones onto the agent's tools (native-tools.ts), but direct calls
+ * to the listed MCP tools are the reliable path.
  */
 export function flattenTranscript(req: CommonRequest): string {
   const parts: string[] = [];
-  const tools = req.tools || [];
+  const tools = crossWireTools(req.tools) || [];
   if (tools.length > 0) {
     const lines = tools.map((t) => `- ${t.name}${t.description ? `: ${t.description.split('\n')[0].slice(0, 160)}` : ''}`);
-    parts.push(`[available tools — these are your ONLY tools]\n${lines.join('\n')}\n\nCall ONLY these tools by exact name with JSON arguments. Built-in shell, file, edit, search, task, or any other non-listed tool DOES NOT EXIST here: calling one fails the turn. If no listed tool fits, say so in text.`);
+    parts.push(`[available tools — these are your ONLY tools]\n${lines.join('\n')}\n\nCall ONLY these tools by exact name with JSON arguments. Built-in task, subagent, or any other non-listed tool is unavailable here. If no listed tool fits, say so in text.`);
   }
   if (req.system) {
     parts.push(`[system]\n${req.system}`);
@@ -268,6 +271,8 @@ export function resetCursorConversations() {
 interface FreshPlan {
   kind: 'fresh';
   conv: CursorConv;
+  /** Tools the agent declared (native exec ops run through them). */
+  tools?: CommonToolDef[];
   commit: () => void;
 }
 
@@ -280,6 +285,8 @@ interface ContinuePlan {
   delivered: boolean;
   /** Re-encoded run request used when the open run died before delivery. */
   fallback: { body: Uint8Array };
+  /** Tools the agent declared (native exec ops run through them). */
+  tools?: CommonToolDef[];
   commit: () => void;
 }
 
@@ -294,7 +301,9 @@ export const cursorBackend = {
     const requestId = randomUUID();
     const url = `${cursorAgentBaseUrl()}${CURSOR_RUN_PATH}`;
     const headers = cursorRunHeaders(token, requestId);
-    const hasTools = (req.tools?.length || 0) > 0;
+    // Cursor sees function-shaped tools only; home-provider builtins are dropped.
+    const mcpTools = crossWireTools(req.tools)?.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+    const hasTools = (mcpTools?.length || 0) > 0;
     const { conv, tail } = conversationFor(cursorConversationKey(req, sel.modelId), req);
     const commit = () => {
       conv.consumedCount = req.messages.length;
@@ -312,7 +321,7 @@ export const cursorBackend = {
       for (const m of tail) {
         const call = m.role === 'tool' && m.toolCallId ? run.pendingCalls.get(m.toolCallId) : undefined;
         if (call) {
-          frames.push(buildMcpResultFrame(call, m.content, !!m.isError));
+          frames.push(...(call.native ? buildNativeResultFrames(call, m.content, !!m.isError) : [buildMcpResultFrame(call, m.content, !!m.isError)]));
           resolved.push(m.toolCallId!);
         } else if (m.role === 'assistant') {
           // Echo of upstream output (text + the very tool calls being answered):
@@ -332,12 +341,12 @@ export const cursorBackend = {
           modelParams: sel.params,
           isVariantString: sel.isVariantString,
           messages: [{ role: 'user', content: renderTail(tail, hasTools) }],
-          tools: req.tools?.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+          tools: mcpTools,
           conversationId: conv.conversationId,
           conversationState: conv.state ? stripConversationStateForSend(conv.state) : undefined,
           includeHistory: false,
         });
-        plans.set(body, { kind: 'continue', conv, run, frames, resolved, delivered: false, fallback: { body: fallbackBody }, commit });
+        plans.set(body, { kind: 'continue', conv, run, frames, resolved, delivered: false, fallback: { body: fallbackBody }, tools: req.tools, commit });
         dlog(`[cursor-backend] continue run conv=${conv.conversationId.slice(0, 8)} results=${resolved.length} extra=${rest.length}`);
         return { url, headers, body };
       }
@@ -360,12 +369,12 @@ export const cursorBackend = {
       modelParams: sel.params,
       isVariantString: sel.isVariantString,
       messages: [{ role: 'user', content: userText }],
-      tools: req.tools?.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+      tools: mcpTools,
       conversationId: conv.conversationId,
       conversationState: conv.state ? stripConversationStateForSend(conv.state) : undefined,
       includeHistory: false,
     });
-    plans.set(body, { kind: 'fresh', conv, commit });
+    plans.set(body, { kind: 'fresh', conv, tools: req.tools, commit });
     dlog(`[cursor-backend] run conv=${conv.conversationId.slice(0, 8)} model=${sel.modelId} params=${JSON.stringify(sel.params)} state=${conv.state?.length || 0}B tail=${tail.length} tools=${req.tools?.length || 0} bytes=${body.length}`);
     return { url, headers, body };
   },
@@ -390,7 +399,7 @@ export const cursorBackend = {
       const { run: revived, res } = await CursorRun.start(
         { url: req.url, headers: req.headers, body: plan.fallback.body },
         { blobs: conv.blobs, onCheckpoint: (s) => { conv.state = s; } },
-        { onLog },
+        { onLog, tools: plan.tools },
       );
       conv.run = revived;
       plan.commit();
@@ -401,7 +410,7 @@ export const cursorBackend = {
     const deps = conv
       ? { blobs: conv.blobs, onCheckpoint: (s: Uint8Array) => { conv.state = s; } }
       : { blobs: new CursorBlobStore() };
-    const { run, res } = await CursorRun.start({ url: req.url, headers: req.headers, body }, deps, { onLog });
+    const { run, res } = await CursorRun.start({ url: req.url, headers: req.headers, body }, deps, { onLog, tools: plan?.tools });
     if (conv) conv.run = run;
     plan?.commit();
     return res;

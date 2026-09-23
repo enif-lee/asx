@@ -3,6 +3,7 @@ import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonRe
 import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseData as sse, sseHeaders, toText } from './util.js';
+import { crossWireFunctionTool } from '../native-tools.js';
 import {
   AGY_CODEASSIST_BASE,
   AGY_SIG_BYPASS,
@@ -268,12 +269,11 @@ export function geminiToolsFromCommon(tools?: CommonToolDef[]): any[] | undefine
   const out: any[] = [];
   const fns: any[] = [];
   const builtins: any[] = [];
-  for (const t of tools) {
-    if (t.native) {
-      if (t.native.kind === 'gemini_builtin') { builtins.push(t.native.raw); continue; }
-      if (t.native.kind === 'web_search') { builtins.push({ google_search: {} }); continue; }
-      continue; // unknown builtin — dropped, never faked as a function
-    }
+  for (const declared of tools) {
+    if (declared.native?.kind === 'gemini_builtin') { builtins.push(declared.native.raw); continue; }
+    if (declared.native?.kind === 'web_search') { builtins.push({ google_search: {} }); continue; }
+    const t = crossWireFunctionTool(declared);
+    if (!t) continue; // other providers' builtins — dropped, never faked as a function
     fns.push({
       name: t.name,
       description: t.description || '',

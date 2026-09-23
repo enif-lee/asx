@@ -45,7 +45,7 @@ export async function runCommonInference(opts: {
     return;
   }
 
-  const tools = toolAccumulator();
+  const tools = toolAccumulator(opts.common.tools);
   let sawDone = false;
   let terminated = false;
   let lastError = '';

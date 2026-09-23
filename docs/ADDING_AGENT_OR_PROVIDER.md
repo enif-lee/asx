@@ -92,12 +92,13 @@ CommonToolDef = {
 | kind | 출처 | 아는 백엔드 |
 |---|---|---|
 | `web_search` | Claude `web_search_*`, Codex `web_search`, Gemini `google_search` | claude / codex / agy (각자 와이어로 replay) |
-| `anthropic_builtin` | `bash_20250124` 등 | claude only — raw replay |
+| `anthropic_builtin` | `bash_20250124` 등 | claude raw replay. `bash_*`/`text_editor_*`는 다른 백엔드에 공개 스키마 function으로 |
 | `codex_builtin` | Responses builtin | codex only |
+| `codex_custom` | `apply_patch` (freeform) | codex raw. 다른 백엔드는 `{input: string}` function |
 | `codex_namespace` | `multi_agent_v1` 그룹 | 교차 시 `${ns}__${name}` flatten |
 | `gemini_builtin` | Gemini 기타 builtin | agy only |
 
-모르는 `native.kind`는 **빼고** 요청한다. 빈 function으로 위장하지 않는다. Chat Completions(grok/zai/pi)는 function만 통과.
+같은 family가 아닌 백엔드는 **`crossWireTools` / `crossWireFunctionTool`만** 쓴다 (`src/proxy/native-tools.ts`). function 형태가 없는 builtin은 빼고 요청한다. 빈 function으로 위장하지 않는다. 백엔드 모델의 내장 op(Cursor exec op)를 하네스 툴로 바꾸는 규칙도 같은 모듈에 있다 — [NATIVE_TOOLS.md](NATIVE_TOOLS.md).
 
 ### Events
 

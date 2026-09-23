@@ -17,6 +17,19 @@
 // slugs (`base-high`, `base-thinking-high`) are translated to parameters.
 
 import { randomUUID } from 'node:crypto';
+import type { CommonToolDef } from '../types.js';
+import {
+  DELETE_NOT_FOUND_EXIT,
+  crossWireTools,
+  decodeNativeResult,
+  isNotFound,
+  parseLsOutput,
+  parseRgOutput,
+  planNativeCall,
+  type NativeCall,
+  type NativeOutcome,
+  type NativePlan,
+} from '../native-tools.js';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import http2 from 'node:http2';
 
@@ -228,6 +241,22 @@ export function decodeProtobufValue(msg: Uint8Array): unknown {
     else break;
   }
   return null;
+}
+
+/** Encode plain JSON as a google.protobuf.Value (inverse of decodeProtobufValue). */
+export function encodeProtobufValue(v: unknown): Uint8Array {
+  if (v === null || v === undefined) return encVar(1, 0);
+  if (typeof v === 'number') return encodeField(2, 1, v);
+  if (typeof v === 'string') return encStr(3, v);
+  if (typeof v === 'boolean') return encBool(4, v);
+  if (Array.isArray(v)) return encMsg(6, concat(...v.map((x) => encMsg(1, encodeProtobufValue(x)))));
+  if (typeof v === 'object') return encMsg(5, encodeValueMap(v as Record<string, unknown>, 1));
+  return encStr(3, String(v));
+}
+
+/** Encode a plain object as repeated map<string, Value> entries on field `num`. */
+export function encodeValueMap(obj: Record<string, unknown>, num: number): Uint8Array {
+  return concat(...Object.entries(obj).map(([k, v]) => encMsg(num, concat(encStr(1, k), encMsg(2, encodeProtobufValue(v))))));
 }
 
 /** Decode a map<string, Value> field (repeated entries) into a plain object. */
@@ -457,21 +486,22 @@ function encodeHistoryTool(toolCallId: string, toolName: string, content: string
 
 export interface CursorToolDef { name: string; description?: string; parameters?: unknown }
 
+/** McpToolDefinition {1 name, 2 description, 4 provider_identifier, 5 tool_name, 6 input_schema_json}. */
+function encodeMcpToolDef(t: CursorToolDef): Uint8Array {
+  const schema = (t.parameters && typeof t.parameters === 'object' ? t.parameters : { type: 'object', properties: {} });
+  return concat(
+    encStr(1, t.name),
+    encStr(2, t.description || ''),
+    // NOTE: field 3 (input_schema) intentionally omitted — it is not a Struct
+    // and the server rejects Struct bytes here. input_schema_json carries it.
+    encStr(4, 'asx'), // provider_identifier
+    encStr(5, t.name), // tool_name
+    encStr(6, JSON.stringify(schema)), // input_schema_json
+  );
+}
+
 function encodeMcpTools(tools: CursorToolDef[]): Uint8Array {
-  const defs: Uint8Array[] = [];
-  for (const t of tools) {
-    const schema = (t.parameters && typeof t.parameters === 'object' ? t.parameters : { type: 'object', properties: {} });
-    defs.push(encMsg(1, concat(
-      encStr(1, t.name),
-      encStr(2, t.description || ''),
-      // NOTE: field 3 (input_schema) intentionally omitted — it is not a Struct
-      // and the server rejects Struct bytes here. input_schema_json carries it.
-      encStr(4, 'asx'), // provider_identifier
-      encStr(5, t.name), // tool_name
-      encStr(6, JSON.stringify(schema)), // input_schema_json
-    )));
-  }
-  return concat(...defs); // McpTools{1: mcp_tools[]}
+  return concat(...tools.map((t) => encMsg(1, encodeMcpToolDef(t)))); // McpTools{1: mcp_tools[]}
 }
 
 function encodeRequestedModel(modelId: string, params: Record<string, string>, isVariant: boolean): Uint8Array {
@@ -633,11 +663,9 @@ export function parseAgentServerMessage(payload: Uint8Array): CursorRunItem[] {
               continue;
             }
           }
-          // Native (non-MCP) tool call the proxy cannot execute: note it once
-          // (on started), never emit a nameless tool delta (poisons agents).
-          if (callId && toolCall && !mcp && f.field === 2) {
-            out.push({ kind: 'text', text: `\n[cursor] model requested a native tool call (${callId.split('\n')[0]}) the proxy cannot execute; continuing as text.\n` });
-          }
+          // Native (non-MCP) tool call: never emit a nameless tool delta (poisons
+          // agents) nor a visible note — the bidi run declines the matching exec op
+          // and the model falls back to a declared tool.
         } else if (f.field === 14) { // turn_ended
           out.push({ kind: 'done' });
         }
@@ -810,6 +838,8 @@ export interface BidiTurnOpts {
   maxTurnMs?: number;
   /** Reject (vs empty-success) the request-context handshake (experiments). */
   rejectContext?: boolean;
+  /** Tools the agent declared: native exec ops run through them; unmapped declines name them. */
+  tools?: CommonToolDef[];
   onLog?: (msg: string) => void;
 }
 
@@ -859,6 +889,8 @@ export interface CapturedMcpCall {
   msgId?: number;
   /** ExecServerMessage.exec_id (field 15) — echoed back on the mcp_result reply. */
   execId?: string;
+  /** Set when the call is a native exec op run through an agent tool (reply is the op's typed result, not mcp_result). */
+  native?: CapturedNativeOp;
 }
 
 /**
@@ -998,6 +1030,245 @@ export function buildExecDeclineFrame(execMsg: Uint8Array, message: string): Uin
     encMsg(resultField, encMsg(variantField, inner)),
   );
   return frameMessage(encMsg(2, execReply), false); // AgentClientMessage{2: exec_client_message}
+}
+
+// --- native exec ops through the agent's own tools ------------------------------
+// The model calls Cursor's built-in client tools (shell, read_file, grep, ...)
+// even when MCP tools are declared. Ops with a canonical form (native-tools.ts)
+// run through the agent's matching declared tool: the call goes downstream as a
+// synthetic MCP call, and the agent's result comes back as the op's typed
+// success/failure result, followed by stream_close like the CLI sends.
+
+export interface CapturedNativeOp {
+  /** ExecServerMessage op field (2 shell, 14 shell_stream, 7 read, ...). */
+  opField: number;
+  plan: NativePlan;
+}
+
+/** Reject implausible (sign-mangled int32 / zero) numeric args. */
+const posInt = (n: number | undefined): number | undefined => (n !== undefined && n > 0 && n < 1e8 ? n : undefined);
+
+/** Decode an exec op's args into a canonical native call (null = no canonical form). */
+export function execNativeCall(execMsg: Uint8Array): { opField: number; call: NativeCall } | null {
+  const opField = execOpField(execMsg);
+  if (opField === null) return null;
+  const a = fieldBytes(execMsg, opField)[0];
+  if (!a) return null;
+  const str = (n: number) => fieldString(a, n) || undefined;
+  const num = (n: number) => posInt(fieldVarint(a, n));
+  const bool = (n: number) => (fieldVarint(a, n) ?? 0) !== 0;
+  let call: NativeCall | null = null;
+  switch (opField) {
+    case 2: case 14: // ShellArgs {1 command, 2 working_directory, 3 timeout, 15 description}
+      if (str(1)) call = { op: 'shell', command: str(1)!, cwd: str(2), timeoutMs: num(3), description: str(15) };
+      break;
+    case 7: case 29: // ReadArgs {1 path, 4 offset, 5 limit}
+      if (str(1)) call = { op: 'read', path: str(1)!, offset: num(4), limit: num(5) };
+      break;
+    case 3: { // WriteArgs {1 path, 2 file_text, 5 file_bytes}
+      const bytes = fieldBytes(a, 5)[0];
+      const content = str(2) ?? (bytes?.length ? new TextDecoder().decode(bytes) : '');
+      if (str(1)) call = { op: 'write', path: str(1)!, content };
+      break;
+    }
+    case 4: // DeleteArgs {1 path}
+      if (str(1)) call = { op: 'delete', path: str(1)! };
+      break;
+    case 5: { // GrepArgs {1 pattern, 2 path, 3 glob, 4 output_mode, 5 -B, 6 -A, 7 -C, 8 -i, 9 type, 10 head_limit, 11 multiline}
+      // No pattern + glob is Cursor's glob (file search) tool riding the grep op.
+      const mode = str(4);
+      if (str(1) || str(3) || str(9)) {
+        call = {
+          op: 'grep', pattern: str(1), path: str(2), glob: str(3),
+          mode: str(1) && (mode === 'content' || mode === 'count') ? mode : 'files_with_matches',
+          before: num(5), after: num(6), context: num(7), caseInsensitive: bool(8),
+          type: str(9), headLimit: num(10), multiline: bool(11),
+        };
+      }
+      break;
+    }
+    case 8: // LsArgs {1 path}
+      call = { op: 'ls', path: str(1) || '.' };
+      break;
+    case 20: // FetchArgs {1 url}
+      if (str(1)) call = { op: 'fetch', url: str(1)! };
+      break;
+  }
+  return call ? { opField, call } : null;
+}
+
+/** Debug summary of a message's top-level fields: `1:"text" 4:7 9:<12b>`. */
+function summarizeFields(msg: Uint8Array | undefined): string {
+  if (!msg) return '-';
+  try {
+    return decodeFields(msg).map((f) => {
+      if (typeof f.value === 'number') return `${f.field}:${f.value}`;
+      const bytes = f.value as Uint8Array;
+      const text = new TextDecoder('utf-8', { fatal: true });
+      try { return `${f.field}:${JSON.stringify(text.decode(bytes).slice(0, 80))}`; } catch { return `${f.field}:<${bytes.length}b>`; }
+    }).join(' ') || '(empty)';
+  } catch { return '<undecodable>'; }
+}
+
+/**
+ * Plan a native exec op onto the agent's declared tools. Returns the pending
+ * call (emitted downstream like an MCP call) or null when nothing can run it.
+ */
+export function captureExecNativeCall(execMsg: Uint8Array, tools: CommonToolDef[] | undefined): CapturedMcpCall | null {
+  const decoded = execNativeCall(execMsg);
+  if (!decoded) return null;
+  const plan = planNativeCall(decoded.call, tools);
+  if (!plan) return null;
+  const msgId = fieldVarint(execMsg, 1);
+  const execId = fieldString(execMsg, 15);
+  const callId = `asxn_${(execId || String(msgId ?? '') || randomUUID()).replace(/[^A-Za-z0-9_-]/g, '_')}`;
+  let args: Record<string, unknown> = {};
+  try { args = JSON.parse(plan.arguments); } catch { /* planner always emits JSON */ }
+  const mcpArgs = concat(encStr(1, plan.tool), encodeValueMap(args, 2), encStr(3, callId), encStr(5, plan.tool));
+  return {
+    callId,
+    toolCallBytes: encMsg(15, encMsg(1, mcpArgs)), // ToolCall{15: mcp_tool_call{1: args}}
+    msgId,
+    execId,
+    native: { opField: decoded.opField, plan },
+  };
+}
+
+/** AgentClientMessage{2: ExecClientMessage{1 id, 15 exec_id, <field>: result}}. */
+function execReplyFrame(msgId: number | undefined, execId: string | undefined, field: number, result: Uint8Array): Uint8Array {
+  return frameMessage(encMsg(2, concat(
+    ...(msgId !== undefined ? [encVar(1, msgId)] : []),
+    ...(execId ? [encStr(15, execId)] : []),
+    encMsg(field, result),
+  )), false);
+}
+
+/** AgentClientMessage{5: ExecClientControlMessage{1: stream_close{1 id}}} — sent after every exec reply. */
+export function buildExecStreamClose(msgId: number | undefined): Uint8Array {
+  return frameMessage(encMsg(5, encMsg(1, msgId ? encVar(1, msgId) : new Uint8Array(0))), false);
+}
+
+const utf8Len = (s: string) => new TextEncoder().encode(s).length;
+const lineCount = (s: string) => (s ? s.split('\n').length - (s.endsWith('\n') ? 1 : 0) : 0);
+
+/** Typed result payload (the op's Result oneof) for a canonical outcome. */
+function nativeResultPayload(call: NativeCall, o: NativeOutcome, cwd: string): Uint8Array {
+  const fail = o.output.trim() || 'tool failed';
+  switch (call.op) {
+    case 'shell': {
+      // ShellResult {1 success | 2 failure}: {1 command, 2 working_directory, 3 exit_code, 5 stdout, 6 stderr}
+      const code = Math.max(0, o.exitCode ?? (o.ok ? 0 : 1));
+      const body = concat(encStr(1, call.command), encStr(2, cwd), encVar(3, code), encStr(5, o.output), encStr(6, ''));
+      return encMsg(code === 0 ? 1 : 2, body);
+    }
+    case 'read': {
+      if (!o.ok) {
+        return isNotFound(fail)
+          ? encMsg(4, encStr(1, call.path)) // file_not_found{1 path}
+          : encMsg(2, concat(encStr(1, call.path), encStr(2, fail))); // error{1 path, 2 error}
+      }
+      // ReadSuccess {1 path, 2 content, 3 total_lines, 4 file_size, 8 range_applied}
+      return encMsg(1, concat(
+        encStr(1, call.path), encStr(2, o.output), encVar(3, lineCount(o.output)), encVar(4, utf8Len(o.output)),
+        encBool(8, !!(call.offset || call.limit)),
+      ));
+    }
+    case 'write':
+      // WriteSuccess {1 path, 2 lines_created, 3 file_size} | error{1 path, 2 error}
+      return o.ok
+        ? encMsg(1, concat(encStr(1, call.path), encVar(2, lineCount(call.content)), encVar(3, utf8Len(call.content))))
+        : encMsg(5, concat(encStr(1, call.path), encStr(2, fail)));
+    case 'delete':
+      if (o.ok) return encMsg(1, concat(encStr(1, call.path), encStr(2, call.path))); // success{1 path, 2 deleted_file}
+      return o.exitCode === DELETE_NOT_FOUND_EXIT || isNotFound(fail)
+        ? encMsg(2, encStr(1, call.path)) // file_not_found{1 path}
+        : encMsg(7, concat(encStr(1, call.path), encStr(2, fail))); // error{1 path, 2 error}
+    case 'grep': {
+      // rg exits 1 for "no matches" — an empty success, not an error.
+      if (!o.ok && !(o.exitCode === 1 && !o.output.trim())) return encMsg(2, encStr(1, fail)); // error{1 error}
+      const mode = call.mode || 'files_with_matches';
+      const hits = parseRgOutput(mode, o.ok ? o.output : '');
+      let union: Uint8Array;
+      if (mode === 'content') {
+        const byFile = new Map<string, Uint8Array[]>();
+        for (const m of hits.matches) {
+          const arr = byFile.get(m.file) || [];
+          arr.push(encMsg(2, concat(encVar(1, m.line), encStr(2, m.content)))); // GrepContentMatch{1 line_number, 2 content}
+          byFile.set(m.file, arr);
+        }
+        const files = [...byFile].map(([file, ms]) => encMsg(1, concat(encStr(1, file), ...ms))); // GrepFileMatch
+        union = encMsg(3, concat(...files, encVar(2, hits.matches.length), encVar(3, hits.matches.length)));
+      } else if (mode === 'count') {
+        const total = hits.counts.reduce((n, c) => n + c.count, 0);
+        const counts = hits.counts.map((c) => encMsg(1, concat(encStr(1, c.file), encVar(2, c.count)))); // GrepFileCount
+        union = encMsg(1, concat(...counts, encVar(2, hits.counts.length), encVar(3, total)));
+      } else {
+        union = encMsg(2, concat(...hits.files.map((f) => encStr(1, f)), encVar(2, hits.files.length)));
+      }
+      const root = call.path || '.';
+      // GrepSuccess {1 pattern, 2 path, 3 output_mode, 4 workspace_results: map<string, GrepUnionResult>}
+      return encMsg(1, concat(
+        encStr(1, call.pattern || ''), encStr(2, root), encStr(3, mode),
+        encMsg(4, concat(encStr(1, root), encMsg(2, union))),
+      ));
+    }
+    case 'ls': {
+      if (!o.ok) return encMsg(2, concat(encStr(1, call.path), encStr(2, fail))); // error{1 path, 2 error}
+      const ls = parseLsOutput(o.output);
+      const abs = ls.absPath || call.path;
+      // LsDirectoryTreeNode {1 abs_path, 2 children_dirs[], 3 children_files[] {1 name}, 4 children_were_processed, 6 num_files}
+      const node = concat(
+        encStr(1, abs),
+        ...ls.dirs.map((d) => encMsg(2, concat(encStr(1, `${abs.replace(/\/$/, '')}/${d}`), encBool(4, false)))),
+        ...ls.files.map((f) => encMsg(3, encStr(1, f))),
+        encBool(4, true),
+        encVar(6, ls.files.length),
+      );
+      return encMsg(1, encMsg(1, node)); // success{1 directory_tree_root}
+    }
+    case 'fetch':
+      // FetchSuccess {1 url, 2 content, 3 status_code} | error{1 url, 2 error}
+      return o.ok
+        ? encMsg(1, concat(encStr(1, call.url), encStr(2, o.output), encVar(3, 200)))
+        : encMsg(2, concat(encStr(1, call.url), encStr(2, fail)));
+  }
+}
+
+/**
+ * The agent's result for a captured native op -> the op's typed exec reply
+ * frames. shell_stream answers with start/stdout/exit events instead of one
+ * result message.
+ */
+export function buildNativeResultFrames(call: CapturedMcpCall, text: string, isError: boolean): Uint8Array[] {
+  const native = call.native!;
+  const outcome = decodeNativeResult(native.plan, text, isError);
+  const cwd = native.plan.call.op === 'shell' ? native.plan.call.cwd || '' : '';
+  const frames: Uint8Array[] = [];
+  if (native.opField === 14) {
+    // ShellStream {1 stdout{1 data}, 3 exit{1 code, 2 cwd}, 4 start{}}
+    const code = Math.max(0, outcome.exitCode ?? (outcome.ok ? 0 : 1));
+    frames.push(execReplyFrame(call.msgId, call.execId, 14, encMsg(4, new Uint8Array(0))));
+    if (outcome.output) frames.push(execReplyFrame(call.msgId, call.execId, 14, encMsg(1, encStr(1, outcome.output))));
+    frames.push(execReplyFrame(call.msgId, call.execId, 14, encMsg(3, concat(encVar(1, code), encStr(2, cwd)))));
+  } else {
+    frames.push(execReplyFrame(call.msgId, call.execId, native.opField, nativeResultPayload(native.plan.call, outcome, cwd)));
+  }
+  frames.push(buildExecStreamClose(call.msgId));
+  return frames;
+}
+
+/**
+ * mcp_state asks which MCP servers/tools the client has: answer with one
+ * server carrying the declared tools, so the model stops probing and calls them.
+ * McpStateExecResult{1 success: McpStateSuccess{1 servers[]: McpStateServer{1 server_name, 2 server_identifier, 5 tools[]}}}
+ */
+export function buildMcpStateFrames(execMsg: Uint8Array, tools: CursorToolDef[]): Uint8Array[] {
+  const server = concat(encStr(1, 'asx'), encStr(2, 'asx'), ...tools.map((t) => encMsg(5, encodeMcpToolDef(t))));
+  const msgId = fieldVarint(execMsg, 1);
+  return [
+    execReplyFrame(msgId, fieldString(execMsg, 15), 36, encMsg(1, encMsg(1, server))),
+    buildExecStreamClose(msgId),
+  ];
 }
 
 /** AgentClientMessage{4: conversation_action{1: user_message_action{1: user_message}}} — the CLI's mid-run user-message channel. */
@@ -1355,6 +1626,13 @@ export class CursorRun {
     return new Response(webBody, { status: this.status, headers: this.resHeaders });
   }
 
+  /** Decline reason the model reads back: steer it to the tools that do run. */
+  private declineMessage(opName: string): string {
+    const names = (this.opts.tools || []).map((t) => t.name).slice(0, 12);
+    const hint = names.length ? ` Use one of the declared tools instead: ${names.join(', ')}.` : '';
+    return `tool '${opName}' is not available in this environment.${hint}`;
+  }
+
   private emit(bytes: Uint8Array) {
     if (this.closed) return;
     if (this.reader) {
@@ -1471,21 +1749,39 @@ export class CursorRun {
       if (fieldBytes(exec, 28).length > 0) {
         this.log('[cursor-bidi] subagent exec op — replying SubagentError, run continues');
         try { this.stream.write(buildSubagentErrorFrame(exec, 'subagents are not available through this proxy')); } catch { /* stream gone */ }
-        this.emit(synthTextFrame('\n[cursor] subagent execution is not available through the proxy; continuing inline.\n'));
         continue;
       }
-      // 4. Native exec op the proxy cannot run (read_file, shell, ...): decline
-      // it with the op's typed rejected/error result on the same stream — the
-      // CLI's own "client refused" signal — so the run continues and the model
-      // falls back to a declared MCP tool or a text answer.
+      // 4. Native exec op with a canonical form (shell, read_file, grep, ...):
+      // run it through the agent's own declared tool. Downstream it looks like
+      // any MCP call; the result returns as the op's typed exec reply.
+      const native = captureExecNativeCall(exec, this.opts.tools);
+      if (native) {
+        this.log(`[cursor-bidi] native exec op ${EXEC_OP_NAME[native.native!.opField]} -> agent tool ${native.native!.plan.tool}`);
+        this.pendingCalls.set(native.callId, native);
+        this.emittedCalls.add(native.callId);
+        this.emit(synthPartialToolCall(native));
+        continue;
+      }
+      // 5. mcp_state probe: report the declared tools as one MCP server.
+      const mcpTools = crossWireTools(this.opts.tools);
+      if (fieldBytes(exec, 36).length > 0 && mcpTools) {
+        this.log('[cursor-bidi] answering mcp_state with declared tools');
+        for (const f of buildMcpStateFrames(exec, mcpTools)) {
+          try { this.stream.write(f); } catch { /* stream gone */ }
+        }
+        continue;
+      }
+      // 6. Native exec op the agent has no tool for: decline it with the op's
+      // typed rejected/error result on the same stream — the CLI's own "client
+      // refused" signal — so the run continues and the model falls back to a
+      // declared MCP tool or a text answer.
       const opField = execOpField(exec);
       const opName = opField !== null ? (EXEC_OP_NAME[opField] || `field ${opField}`) : 'unknown';
       this.declinedOps++;
-      this.log(`[cursor-bidi] declining native exec op ${opName} (field ${opField ?? '?'})`);
-      const decline = opField !== null ? buildExecDeclineFrame(exec, `tool '${opName}' is not available through this proxy`) : null;
+      this.log(`[cursor-bidi] declining native exec op ${opName} (field ${opField ?? '?'}) args=${opField !== null ? summarizeFields(fieldBytes(exec, opField)[0]) : '-'}`);
+      const decline = opField !== null ? buildExecDeclineFrame(exec, this.declineMessage(opName)) : null;
       if (decline) {
         try { this.stream.write(decline); } catch { /* stream gone */ }
-        this.emit(synthTextFrame(`\n[cursor] native tool '${opName}' is not available through the proxy; declined.\n`));
         // A model that keeps calling unavailable native tools would loop
         // forever — after a few declines, end the turn instead.
         if (this.declinedOps < 6) continue;
