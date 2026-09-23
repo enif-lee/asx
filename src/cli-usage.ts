@@ -54,7 +54,7 @@ export interface ChartSeries {
   name: string;
   /** Window label this series plots (e.g. `7d`). */
   label: string;
-  points: Array<{ ts: number; pct: number }>;
+  points: Array<{ ts: number; pct: number; resetsAt?: number }>;
 }
 
 /**
@@ -93,7 +93,10 @@ export function buildChartSeries(rows: UsageHistoryRow[], window?: string): Char
     }
     const pts = acctRows
       .filter((r) => matchesSeriesLabel(r.label, label!))
-      .map((r) => ({ ts: r.ts, pct: r.pct }))
+      .map((r) => {
+        const resetsAt = r.resetsAt ? Date.parse(r.resetsAt) : NaN;
+        return Number.isFinite(resetsAt) ? { ts: r.ts, pct: r.pct, resetsAt } : { ts: r.ts, pct: r.pct };
+      })
       .sort((a, b) => a.ts - b.ts);
     if (pts.length) series.push({ name: account, label: label || '', points: pts });
   }
@@ -238,9 +241,14 @@ export function renderChartWithPanel(frame: string, chartWidth: number, height: 
  * spaced columns — ink-chart's LineGraph takes only uniform `values`, no
  * x positions. Columns with no observed data (before the first sample or
  * after the last) are 0, not an invented edge value.
+ *
+ * Usage only grows within a window, so a drop between samples is a reset and
+ * is never interpolated: the line holds the old value until the window's
+ * known reset time, then climbs from 0 to the next sample. Without a known
+ * reset time in the gap it holds until the next sample and drops there.
  */
 export function resampleSeries(
-  points: Array<{ ts: number; pct: number }>,
+  points: Array<{ ts: number; pct: number; resetsAt?: number }>,
   fromMs: number,
   toMs: number,
   width: number,
@@ -256,7 +264,17 @@ export function resampleSeries(
     while (i + 1 < points.length && points[i + 1].ts <= t) i++;
     const a = points[i];
     const b = points[i + 1];
-    out[c] = clamp(!b || b.ts === a.ts ? a.pct : a.pct + ((b.pct - a.pct) * (t - a.ts)) / (b.ts - a.ts));
+    if (!b || b.ts === a.ts) { out[c] = clamp(a.pct); continue; }
+    if (b.pct < a.pct) {
+      const r = a.resetsAt;
+      if (r != null && r > a.ts && r < b.ts) {
+        out[c] = clamp(t < r ? a.pct : (b.pct * (t - r)) / (b.ts - r));
+      } else {
+        out[c] = clamp(a.pct);
+      }
+      continue;
+    }
+    out[c] = clamp(a.pct + ((b.pct - a.pct) * (t - a.ts)) / (b.ts - a.ts));
   }
   return out;
 }

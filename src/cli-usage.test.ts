@@ -101,6 +101,19 @@ describe('resampleSeries', () => {
   it('clamps to 0..100 and leaves a single point as a lone spike', () => {
     expect(resampleSeries([{ ts: 0, pct: 140 }], 0, 100, 4)).toEqual([100, 0, 0, 0]);
   });
+  it('never draws a sloped line into a reset: holds, then drops at the next sample', () => {
+    const v = resampleSeries([{ ts: 0, pct: 90 }, { ts: 100, pct: 10 }], 0, 100, 5);
+    expect(v).toEqual([90, 90, 90, 90, 10]);
+  });
+  it('drops to 0 at a known reset time, then climbs to the next sample', () => {
+    const v = resampleSeries([{ ts: 0, pct: 90, resetsAt: 50 }, { ts: 100, pct: 20 }], 0, 100, 5);
+    expect(v).toEqual([90, 90, 0, 10, 20]);
+    // A reset time outside the gap is ignored (fallback step).
+    expect(resampleSeries([{ ts: 0, pct: 90, resetsAt: 500 }, { ts: 100, pct: 20 }], 0, 100, 3)).toEqual([90, 90, 20]);
+  });
+  it('keeps interpolating rising and flat segments', () => {
+    expect(resampleSeries([{ ts: 0, pct: 10, resetsAt: 50 }, { ts: 100, pct: 30 }], 0, 100, 3)).toEqual([10, 20, 30]);
+  });
 });
 
 describe('buildLineGraphSpec', () => {

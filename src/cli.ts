@@ -32,6 +32,7 @@ import { reportHarnessEnsure } from './utils/progress.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
+import { PACE_PROVIDERS, recolorUsageLine, renderCompactUsage } from './cli-usage-compact.js';
 import { parseQuotaFromUsageText, USAGE_CACHE_TTL_MS } from './gateway/quota-cache.js';
 import { defaultStatsManager } from './gateway/stats.js';
 
@@ -93,7 +94,17 @@ program
   // Keep `-v` free for `asx list -v` (vault columns). Version is `--version` only.
   .version('0.3.0', '--version');
 
-interface ListOpts { usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean; force?: boolean }
+interface ListOpts {
+  usage?: boolean; debug?: boolean; vault?: boolean; system?: boolean; force?: boolean;
+  /** One line per account instead of the table (usage only). */
+  compact?: boolean;
+  /** Width for compact wrapping (default: terminal width). */
+  cols?: number;
+  /** Collect output lines here instead of printing (no spinner). */
+  sink?: string[];
+  /** Called with each account name before its usage is fetched. */
+  onFetch?: (name: string) => void;
+}
 
 /** Refetch live usage for one account: normalize lines, persist the quota
  * snapshot (history/chart source) and the 5-minute text cache. '' on failure. */
@@ -138,8 +149,76 @@ async function refreshStaleUsage(provider?: string, account?: string): Promise<v
 
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
+/** `asx usage chart` frame as lines (header first); null when there is no history in range. */
+async function renderUsageChart(o: {
+  account?: string; provider?: string; window?: string;
+  fromMs: number; toMs: number; width?: number; height: number; cols: number;
+}): Promise<string[] | null> {
+  const { RequestLog } = await import('./gateway/request-log.js');
+  const { formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
+  const { fromMs: from, toMs: to, height, cols: termW } = o;
+  const log = new RequestLog();
+  try {
+    const rows = log.getUsageHistory({
+      account: o.account, provider: o.provider, label: o.window,
+      sinceMs: from, untilMs: to,
+    });
+    const series = buildChartSeries(rows, o.window);
+    // Wide terminals split into chart + right-side account panel; narrow
+    // ones keep end-of-line labels. Shrink labels then cap the plot so
+    // nothing wraps.
+    const wide = termW >= 80;
+    const labelSpace = (ls: Array<{ text: string }>) =>
+      Math.max(0, ...ls.map((l) => l.text.length)) + (wide ? 2 : 0); // '■ ' prefix in panel mode
+    const chrome = wide ? 6 : 5; // y gutter (4) + gap before labels/panel
+    let width = o.width || termW - 4;
+    let spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+    let labels = spec?.endLabels ?? [];
+    if (spec) {
+      let maxPlot = termW - chrome - labelSpace(labels);
+      if (maxPlot < 20) {
+        labels = labels.map((l) => ({ ...l, text: `${l.name}${Number.isNaN(l.pct) ? '' : ` ${Math.round(l.pct)}%`}` }));
+        maxPlot = termW - chrome - labelSpace(labels);
+      }
+      if (maxPlot < 10) {
+        labels = labels.map((l) => ({ ...l, text: l.name }));
+        maxPlot = termW - chrome - labelSpace(labels);
+      }
+      if (width > maxPlot) {
+        width = Math.max(10, maxPlot);
+        spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
+      }
+    }
+    if (!spec) return null;
+    const [{ createElement }, { render }, { LineGraph }] = await Promise.all([
+      import('react'), import('ink'), import('@pppp606/ink-chart'),
+    ]);
+    // Render into a sink so the frame can be annotated with per-line
+    // end labels (account at the row of each series' last point).
+    let frame = '';
+    const sink = new Writable({
+      write(chunk, _enc, cb) { frame += String(chunk); cb(); },
+    }) as Writable & { columns: number; rows: number };
+    sink.columns = width + 30;
+    sink.rows = 60;
+    const inst = render(createElement(LineGraph as any, spec.props), {
+      stdout: sink as unknown as NodeJS.WriteStream, exitOnCtrlC: false, patchConsole: false,
+    });
+    await new Promise((r) => setTimeout(r, 80)); // let ink paint a frame
+    inst.unmount();
+    await new Promise((r) => setTimeout(r, 20));
+    const output = wide
+      ? renderChartWithPanel(frame, 4 + width, spec.props.height, labels)
+      : annotateChartFrame(frame, spec.props.height, labels);
+    return [chalk.gray(`usage %  ${formatTs(from)} → ${formatTs(to)}`), ...output.replace(/\n+$/, '').split('\n')];
+  } finally {
+    log.close();
+  }
+}
+
 /** Shared by `asx list` and `asx usage`: renders the account table; `opts.usage` adds live quota bars. */
 async function runAccountList(provider: string | undefined, opts: ListOpts): Promise<void> {
+    const print = (s: string) => { if (opts.sink) opts.sink.push(...s.split('\n')); else console.log(s); };
     let provs: string[] = [];
     let singleName: string | undefined;
 
@@ -155,11 +234,11 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
             provs = [acct.provider];
             singleName = provider;
           } else {
-            console.log(chalk.red(`Unknown provider or name: ${provider}`));
+            print(chalk.red(`Unknown provider or name: ${provider}`));
             return;
           }
         } catch {
-          console.log(chalk.red(`Unknown provider: ${provider}`));
+          print(chalk.red(`Unknown provider: ${provider}`));
           return;
         }
       }
@@ -181,7 +260,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
     const drawSpinner = () =>
       process.stdout.write(`\r\x1b[K${chalk.cyan(SPINNER[spinFrame++ % SPINNER.length])} ${chalk.gray(`Loading usage — ${spinLabel}`)}`);
     const startSpinner = () => {
-      if (!process.stdout.isTTY || spinTimer) return;
+      if (!process.stdout.isTTY || opts.sink || spinTimer) return;
       drawSpinner();
       spinTimer = setInterval(drawSpinner, 80);
     };
@@ -220,6 +299,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
             if (cached.ts > cachedNewest) cachedNewest = cached.ts;
           } else {
             spinLabel = a.name;
+            opts.onFetch?.(a.name);
             startSpinner();
             usage = await fetchAccountUsage(p, a.name);
           }
@@ -240,88 +320,94 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
     }
 
     if (rows.length === 0) {
-      if (singleName) console.log(chalk.gray(`No account '${singleName}'.`));
-      else if (provider) console.log(chalk.gray(`No accounts for '${provider}'.`));
-      else console.log(chalk.gray('No accounts found.'));
+      if (singleName) print(chalk.gray(`No account '${singleName}'.`));
+      else if (provider) print(chalk.gray(`No accounts for '${provider}'.`));
+      else print(chalk.gray('No accounts found.'));
       return;
     }
 
     // Default ordering is account-alias alphabetical across providers.
     rows.sort((a, b) => a.name.localeCompare(b.name));
+    for (const r of rows) {
+      if (r.usage) r.usage = r.usage.split('\n').map((l) => recolorUsageLine(l, r.p)).join('\n');
+    }
 
-    // Align every quota bar at the same x across the whole table: labels differ
-    // in width (`5h:` vs `total:` vs `monthly:`), so pad each bar line's prefix
-    // to the widest one. Non-bar lines (plan=, on-demand=, …) untouched.
-    if (opts.usage) {
-      const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
-      const barColOf = (line: string): number | null => {
-        if (!line.includes('[') || (!line.includes('█') && !line.includes('░') && !line.includes('▒'))) return null;
-        return stripAnsi(line.slice(0, line.indexOf('['))).length;
-      };
-      let maxBarCol = 0;
-      for (const r of rows) {
-        for (const line of r.usage.split('\n')) {
-          const c = barColOf(line);
-          if (c != null && c > maxBarCol) maxBarCol = c;
-        }
-      }
-      if (maxBarCol > 0) {
+    if (opts.usage && opts.compact) {
+      print(renderCompactUsage(rows.map((r) => ({ name: r.name, provider: r.p, usage: r.usage })), { cols: opts.cols ?? (process.stdout.columns || 120) }).join('\n'));
+    } else {
+      // Align every quota bar at the same x across the whole table: labels differ
+      // in width (`5h:` vs `total:` vs `monthly:`), so pad each bar line's prefix
+      // to the widest one. Non-bar lines (plan=, on-demand=, …) untouched.
+      if (opts.usage) {
+        const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
+        const barColOf = (line: string): number | null => {
+          if (!line.includes('[') || (!line.includes('█') && !line.includes('░') && !line.includes('▒'))) return null;
+          return stripAnsi(line.slice(0, line.indexOf('['))).length;
+        };
+        let maxBarCol = 0;
         for (const r of rows) {
-          r.usage = r.usage.split('\n').map((line) => {
+          for (const line of r.usage.split('\n')) {
             const c = barColOf(line);
-            if (c == null || c >= maxBarCol) return line;
-            const idx = line.indexOf('[');
-            return line.slice(0, idx) + ' '.repeat(maxBarCol - c) + line.slice(idx);
-          }).join('\n');
+            if (c != null && c > maxBarCol) maxBarCol = c;
+          }
+        }
+        if (maxBarCol > 0) {
+          for (const r of rows) {
+            r.usage = r.usage.split('\n').map((line) => {
+              const c = barColOf(line);
+              if (c == null || c >= maxBarCol) return line;
+              const idx = line.indexOf('[');
+              return line.slice(0, idx) + ' '.repeat(maxBarCol - c) + line.slice(idx);
+            }).join('\n');
+          }
         }
       }
-    }
 
-    const presented = presentList(rows.map((r) => ({
-      provider: r.p,
-      name: r.name,
-      vaultUser: r.vaultUser,
-      vaultLabel: r.vaultLabel,
-      active: r.active,
-      usage: r.usage,
-    })), { vault: opts.vault, system: opts.system, usage: opts.usage });
-    const table = new Table({
-      head: presented.headers.map(h => chalk.cyan(h)),
-      // compact:false draws a separator between every row (compact:true hides them).
-      style: { head: [], border: ['gray'], compact: false, 'padding-left': 1, 'padding-right': 1 },
-      wordWrap: true,
-    });
-    for (let i = 0; i < presented.cells.length; i++) {
-      const r = rows[i];
-      const cells = [...presented.cells[i]];
-      const col = (name: string) => presented.headers.indexOf(name);
-      if (opts.system && r.active) {
-        const nameIdx = col('Account');
-        const activeIdx = col('Active');
-        if (nameIdx >= 0) cells[nameIdx] = chalk.green(r.name);
-        if (activeIdx >= 0) cells[activeIdx] = chalk.green('*');
+      const presented = presentList(rows.map((r) => ({
+        provider: r.p,
+        name: r.name,
+        vaultUser: r.vaultUser,
+        vaultLabel: r.vaultLabel,
+        active: r.active,
+        usage: r.usage,
+      })), { vault: opts.vault, system: opts.system, usage: opts.usage });
+      const table = new Table({
+        head: presented.headers.map(h => chalk.cyan(h)),
+        // compact:false draws a separator between every row (compact:true hides them).
+        style: { head: [], border: ['gray'], compact: false, 'padding-left': 1, 'padding-right': 1 },
+        wordWrap: true,
+      });
+      for (let i = 0; i < presented.cells.length; i++) {
+        const r = rows[i];
+        const cells = [...presented.cells[i]];
+        const col = (name: string) => presented.headers.indexOf(name);
+        if (opts.system && r.active) {
+          const nameIdx = col('Account');
+          const activeIdx = col('Active');
+          if (nameIdx >= 0) cells[nameIdx] = chalk.green(r.name);
+          if (activeIdx >= 0) cells[activeIdx] = chalk.green('*');
+        }
+        const usageIdx = col('Usage');
+        if (usageIdx >= 0 && !r.usage) cells[usageIdx] = chalk.gray('—');
+        table.push(cells);
       }
-      const usageIdx = col('Usage');
-      if (usageIdx >= 0 && !r.usage) cells[usageIdx] = chalk.gray('—');
-      table.push(cells);
+      print(table.toString());
     }
-    console.log(table.toString());
 
     // Bar language legend, shown when a window-aware provider reports usage
     // (only those shade elapsed window time brighter than the future).
-    const PACE_PROVIDERS = new Set(['codex', 'claude', 'cursor', 'grok', 'devin']);
     if (opts.usage && rows.some((r) => r.usage && PACE_PROVIDERS.has(r.p))) {
-      console.log(chalk.gray('  ▒ = elapsed window time (bright usage past the estimate means over pace)'));
+      print(chalk.gray('  ▒ = elapsed window time (bright usage past the estimate means over pace)'));
     }
 
     if (opts.usage && cachedNewest) {
       const mins = Math.max(0, Math.round((Date.now() - cachedNewest) / 60000));
-      console.log(chalk.gray(`  cached values (<5m old, updated ${mins < 1 ? 'just now' : `${mins}m ago`}) — --force to refetch`));
+      print(chalk.gray(`  cached values (<5m old, updated ${mins < 1 ? 'just now' : `${mins}m ago`})${opts.sink ? '' : ' — --force to refetch'}`));
     }
 
     if (opts.debug) {
       for (const d of debugVault) {
-        console.log(chalk.gray(`credential ${d.p}/${d.name}: ${d.status}`));
+        print(chalk.gray(`credential ${d.p}/${d.name}: ${d.status}`));
       }
     }
 }
@@ -613,7 +699,47 @@ const usageCmd = program
   .alias('u')
   .description('Live quota usage bars per account (was `asx ls -u`; cached <5m). Subcommands: history, chart')
   .option('-f, --force', 'Bypass the 5-minute usage cache and refetch')
+  .option('-c, --compact', 'One line per account with narrow bars')
   .action(async (provider?: string, opts: ListOpts = {}) => runAccountList(provider, { ...opts, usage: true }));
+
+usageCmd
+  .command('live [provider]')
+  .alias('l')
+  .description('Full-screen compact usage + chart, refetched every 5 minutes (r refresh, q quit)')
+  .option('-i, --interval <minutes>', 'Refresh interval in minutes', '5')
+  .option('--full', 'Show the full usage table instead of compact lines')
+  .option('--no-chart', 'Hide the usage chart')
+  .option('--from <when>', 'Chart range start: 2d, 24h, 2w, ISO date, or epoch (default: 2d ago)')
+  .action(async (provider: string | undefined, opts: { interval?: string; full?: boolean; chart?: boolean; from?: string }) => {
+    const minutes = Number(opts.interval);
+    const intervalMs = Math.max(0.5, Number.isFinite(minutes) && minutes > 0 ? minutes : 5) * 60_000;
+    const compact = !opts.full;
+    const render = async (force: boolean, onFetch: (name: string) => void, cols?: number) => {
+      const sink: string[] = [];
+      await runAccountList(provider, { usage: true, force, sink, onFetch, compact, cols });
+      return sink;
+    };
+    if (!process.stdout.isTTY || !process.stdin.isTTY) {
+      console.log((await render(false, () => {})).join('\n'));
+      return;
+    }
+    const { parseTimeArg } = await import('./cli-usage.js');
+    const acct = provider ? getAccountByName(provider) : undefined;
+    const renderChart = opts.chart === false ? undefined : (cols: number, height: number) => {
+      const now = Date.now();
+      return renderUsageChart({
+        provider: acct ? undefined : provider,
+        account: acct ? provider : undefined,
+        fromMs: parseTimeArg(opts.from, now) ?? now - 2 * 86_400_000,
+        toMs: now,
+        height,
+        cols,
+      });
+    };
+    const { runUsageLive } = await import('./cli-usage-live.js');
+    await runUsageLive({ render, renderChart, intervalMs, scope: provider });
+    process.exit(0);
+  });
 
 interface UsageQueryOpts {
   account?: string;
@@ -681,75 +807,20 @@ usageCmd
   .option('--width <n>', 'Plot columns (default: terminal width)')
   .option('--height <n>', 'Plot rows (min height; snaps up so 10% marks space evenly)', '21')
   .action(async (opts: UsageQueryOpts) => {
-    const { RequestLog } = await import('./gateway/request-log.js');
-    const { parseTimeArg, formatTs, buildChartSeries, buildLineGraphSpec, annotateChartFrame, renderChartWithPanel } = await import('./cli-usage.js');
+    const { parseTimeArg } = await import('./cli-usage.js');
     await refreshStaleUsage(opts.provider, opts.account);
     const now = Date.now();
-    const from = parseTimeArg(opts.from, now) ?? now - 2 * 86_400_000;
-    const to = parseTimeArg(opts.to, now) ?? now;
-    const log = new RequestLog();
-    try {
-      const rows = log.getUsageHistory({
-        account: opts.account, provider: opts.provider, label: opts.window,
-        sinceMs: from, untilMs: to,
-      });
-      const series = buildChartSeries(rows, opts.window);
-      const height = Number(opts.height) || 21;
-      const termW = process.stdout.columns || 80;
-      // Wide terminals split into chart + right-side account panel; narrow
-      // ones keep end-of-line labels. Shrink labels then cap the plot so
-      // nothing wraps.
-      const wide = termW >= 80;
-      const labelSpace = (ls: Array<{ text: string }>) =>
-        Math.max(0, ...ls.map((l) => l.text.length)) + (wide ? 2 : 0); // '■ ' prefix in panel mode
-      const chrome = wide ? 6 : 5; // y gutter (4) + gap before labels/panel
-      let width = Number(opts.width) || termW - 4;
-      let spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
-      let labels = spec?.endLabels ?? [];
-      if (spec) {
-        let maxPlot = termW - chrome - labelSpace(labels);
-        if (maxPlot < 20) {
-          labels = labels.map((l) => ({ ...l, text: `${l.name}${Number.isNaN(l.pct) ? '' : ` ${Math.round(l.pct)}%`}` }));
-          maxPlot = termW - chrome - labelSpace(labels);
-        }
-        if (maxPlot < 10) {
-          labels = labels.map((l) => ({ ...l, text: l.name }));
-          maxPlot = termW - chrome - labelSpace(labels);
-        }
-        if (width > maxPlot) {
-          width = Math.max(10, maxPlot);
-          spec = buildLineGraphSpec(series, { fromMs: from, toMs: to, width, height });
-        }
-      }
-      if (!spec) {
-        console.log(chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
-        return;
-      }
-      console.log(chalk.gray(`usage %  ${formatTs(from)} → ${formatTs(to)}`));
-      const [{ createElement }, { render }, { LineGraph }] = await Promise.all([
-        import('react'), import('ink'), import('@pppp606/ink-chart'),
-      ]);
-      // Render into a sink so the frame can be annotated with per-line
-      // end labels (account at the row of each series' last point).
-      let frame = '';
-      const sink = new Writable({
-        write(chunk, _enc, cb) { frame += String(chunk); cb(); },
-      }) as Writable & { columns: number; rows: number };
-      sink.columns = width + 30;
-      sink.rows = 60;
-      const inst = render(createElement(LineGraph as any, spec.props), {
-        stdout: sink as unknown as NodeJS.WriteStream, exitOnCtrlC: false, patchConsole: false,
-      });
-      await new Promise((r) => setTimeout(r, 80)); // let ink paint a frame
-      inst.unmount();
-      await new Promise((r) => setTimeout(r, 20));
-      const output = wide
-        ? renderChartWithPanel(frame, 4 + width, spec.props.height, labels)
-        : annotateChartFrame(frame, spec.props.height, labels);
-      process.stdout.write(output);
-    } finally {
-      log.close();
-    }
+    const lines = await renderUsageChart({
+      account: opts.account, provider: opts.provider, window: opts.window,
+      fromMs: parseTimeArg(opts.from, now) ?? now - 2 * 86_400_000,
+      toMs: parseTimeArg(opts.to, now) ?? now,
+      width: Number(opts.width) || undefined,
+      height: Number(opts.height) || 21,
+      cols: process.stdout.columns || 80,
+    });
+    console.log(lines
+      ? lines.join('\n')
+      : chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
   });
 
 const vaultCmd = program

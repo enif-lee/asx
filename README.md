@@ -90,6 +90,8 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 | `asx claude` / `asx codex` / `asx agy` / `asx grok` / `asx pi` / `asx cursor` / `asx devin` | Launch the host harness with LLM endpoints pointed at the gateway. Extra args are forwarded. `asx cursor` uses `agent-local` and installs it on first launch if missing. |
 | `asx list [provider] [-d/-v/-s]` | List stored accounts in a compact table, sorted by account alias. `-d/--debug` shows vault credential presence (never content). `-v/--vault` shows the Linux username. `-s/--system` shows the Active marker. |
 | `asx usage [provider]` | Live quota bars with window-pace shading per account, sorted by alias (was `asx list -u`). |
+| `asx usage -c` | Compact usage: one line per account, windows side by side with narrow bars (same pace shading). |
+| `asx usage live [provider] [-i <minutes>] [--full] [--no-chart] [--from <when>]` | Full-screen view that refetches every 5 minutes (countdown in the header; `r` refresh now, `q` quit): compact usage lines with the usage chart below, sized to the terminal. `--full` shows the table instead. |
 | `asx usage history [--account] [--window] [--from] [--to] [--limit]` | Recorded quota snapshots (newest first). `--from/--to` take `14d`/`24h`/`2w`, an ISO date, or an epoch. |
 | `asx usage chart [--account] [--window] [--from] [--to] [--width] [--height]` | Terminal line chart: x = time, y = usage %, one line per account (default: last 2 days, weekly-ish window per account). |
 | `asx login [provider] [name] [--long-lived] [--vault-user <username>]` | Login and store a profile in the Docker vault (default). `--long-lived` stores a pasted Claude token; `--vault-user` sets a custom Linux username. |
