@@ -23,7 +23,14 @@ export interface CommonToolCall {
 // re-injected into the same provider family — cross-wire paths must drop it.
 // `opaque` marks a signature-only block (e.g. Anthropic redacted_thinking) that is
 // reinjection-only: always dropped on cross-wire paths.
+// One server-side web search a backend ran (xAI / ChatGPT Responses
+// web_search_call, url_citation annotations). Agents that have a native
+// shape for it (Anthropic server_tool_use + web_search_tool_result) render it;
+// others drop it — the model's text already carries the findings.
+export interface WebSearchResult { url: string; title?: string }
+
 export type CommonPart =
+  | { type: 'web_search'; id: string; query: string; results: WebSearchResult[] }
   | { type: 'text'; text: string }
   | { type: 'image'; mime: string; data: string }
   | { type: 'thinking'; text: string; signature?: string; opaque?: boolean };
@@ -106,6 +113,7 @@ export type CommonEvent =
   | { type: 'tool_call_delta'; index: number; id?: string; name?: string; argsDelta?: string }
   | { type: 'tool_call'; id: string; name: string; arguments: string; signature?: string }
   | { type: 'usage'; usage: CommonUsage }
+  | { type: 'web_search'; id: string; query: string; results: WebSearchResult[] }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string };
 
@@ -183,6 +191,7 @@ export interface StreamCtx {
   thinkingAcc?: string;      // accumulated thinking text (for final framing)
   toolNamespaces?: string[]; // from CommonRequest — split `${ns}__${name}` back into namespaced calls
   customTools?: Set<string>; // tool names declared as codex custom/freeform — emit custom_tool_call
+  webSearches?: number;      // web_search result blocks already emitted (Anthropic agent)
 }
 
 export interface ProxyStartOptions {

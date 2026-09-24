@@ -190,6 +190,25 @@ export const claudeAgent: AgentAdapter = {
         + anthEvent('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: ev.arguments || '{}' } })
         + anthEvent('content_block_stop', { type: 'content_block_stop', index });
     }
+    if (ev.type === 'web_search') {
+      // Backend ran a server-side search: surface it the way Anthropic does
+      // (server_tool_use + web_search_tool_result) so Claude Code's WebSearch
+      // tool sees queries and links. Citation-only events after a search that
+      // already listed results add nothing.
+      if (!ev.query && !ev.results.length) return '';
+      if (!ev.query && (ctx.webSearches || 0) > 0) return '';
+      ctx.webSearches = (ctx.webSearches || 0) + 1;
+      out += closeAny();
+      const id = `srvtoolu_${String(ev.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24) || ctx.webSearches}`;
+      const useIdx = ctx.nextIndex!++;
+      const resIdx = ctx.nextIndex!++;
+      return out
+        + anthEvent('content_block_start', { type: 'content_block_start', index: useIdx, content_block: { type: 'server_tool_use', id, name: 'web_search', input: {} } })
+        + anthEvent('content_block_delta', { type: 'content_block_delta', index: useIdx, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ query: ev.query }) } })
+        + anthEvent('content_block_stop', { type: 'content_block_stop', index: useIdx })
+        + anthEvent('content_block_start', { type: 'content_block_start', index: resIdx, content_block: { type: 'web_search_tool_result', tool_use_id: id, content: webSearchResultBlocks(ev.results) } })
+        + anthEvent('content_block_stop', { type: 'content_block_stop', index: resIdx });
+    }
     if (ev.type !== 'done' && ev.type !== 'error') return ''; // unknown events are dropped, never treated as stream end
     // done or error: surface error text, ensure at least one block, then close the message.
     if (ev.type === 'error') { out += closeThinking() + openText(); out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: `[asx-proxy] ${ev.message}` } }); }
@@ -212,7 +231,11 @@ export const claudeAgent: AgentAdapter = {
     const content: any[] = [];
     // parts is the normalized form when present; content falls back to resp.text.
     for (const p of resp.parts || []) {
-      if (p.type === 'text' && p.text) content.push({ type: 'text', text: p.text });
+      if (p.type === 'web_search') {
+        const id = `srvtoolu_${String(p.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24)}`;
+        content.push({ type: 'server_tool_use', id, name: 'web_search', input: { query: p.query } });
+        content.push({ type: 'web_search_tool_result', tool_use_id: id, content: webSearchResultBlocks(p.results) });
+      } else if (p.type === 'text' && p.text) content.push({ type: 'text', text: p.text });
       else if (p.type === 'thinking') {
         const b: any = { type: 'thinking', thinking: p.text };
         if (p.signature) b.signature = p.signature;
@@ -421,6 +444,10 @@ function commonToAnthMessages(messages: CommonMessage[], replayThinking = false)
     });
   }
   return out;
+}
+
+function webSearchResultBlocks(results: Array<{ url: string; title?: string }>): any[] {
+  return results.map((r) => ({ type: 'web_search_result', url: r.url, title: r.title || r.url, encrypted_content: '', page_age: null }));
 }
 
 /**

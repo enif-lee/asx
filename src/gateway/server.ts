@@ -1164,6 +1164,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
         } else {
           let text = '';
+          const searches: Array<{ type: 'web_search'; id: string; query: string; results: Array<{ url: string; title?: string }> }> = [];
           let finishReason: string | undefined;
           let sawError = false;
           let lastError = '';
@@ -1186,6 +1187,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
               if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
               if (ev.type === 'text') text += ev.text;
+              else if (ev.type === 'web_search') searches.push(ev);
               else if (ev.type === 'error') text += ev.message;
               else if (ev.type === 'tool_call_delta') tools.push(ev);
               else if (ev.type === 'done') finishReason = ev.finishReason;
@@ -1204,7 +1206,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
           const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
           if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
+          const parts = searches.length ? [...searches, ...(text ? [{ type: 'text' as const, text }] : [])] : undefined;
+          res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason, ...(parts ? { parts } : {}) }, common)));
         }
         return;
       }

@@ -258,7 +258,8 @@ describe('cross-wire tool defs', () => {
       const body = JSON.parse(pickBackend(b)!.buildRequest(req, cred).body as string);
       const got = names(b, body);
       expect(got, b).toContain('apply_patch');
-      if (b !== 'claude') expect(got, b).not.toContain('web_search');
+      // claude and grok run web_search server-side (Anthropic tool / xAI Responses).
+      if (b !== 'claude' && b !== 'grok') expect(got, b).not.toContain('web_search');
     }
     expect(devinToolsFromCommon(TOOLS.codex)!.map((t) => t.name)).toContain('apply_patch');
     expect(devinToolsFromCommon(TOOLS.codex)!.map((t) => t.name)).not.toContain('web_search');

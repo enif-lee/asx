@@ -39,7 +39,7 @@ export function codexAuthFromCred(cred: string): { token: string; account: strin
 
 // COMMON tool defs -> Responses flat function tools. Provider-native builtins pass
 // through for the kinds Codex knows; the rest are dropped, never faked as functions.
-function toResponsesTools(tools?: CommonToolDef[]): any[] {
+export function toResponsesTools(tools?: CommonToolDef[]): any[] {
   return (tools || [])
     .map((declared) => {
       if (declared.native?.kind === 'web_search') return { type: 'web_search' };
@@ -136,7 +136,7 @@ function hasVisibleContent(m: CommonMessage): boolean {
 
 // COMMON messages -> Responses `input` items, preserving reasoning items, tool
 // calls and results so a multi-turn tool session survives the round trip.
-function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): any[] {
+export function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): any[] {
   const out: any[] = [];
   let msgSeq = 0;
   // Some agents (Devin) omit call ids; ChatGPT rejects an empty call_id. Give
@@ -215,8 +215,9 @@ export const codexBackend: BackendAdapter = {
       tool_choice: responsesToolChoice(req.toolChoice, new Set((req.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name))) || 'auto',
       parallel_tool_calls: req.parallelToolCalls ?? false,
       reasoning: { effort: req.reasoningEffort || choice.effort || 'low' },
-      // Ask for signed reasoning blobs so the next turn's input can replay them.
-      include: ['reasoning.encrypted_content'],
+      // Ask for signed reasoning blobs so the next turn's input can replay them,
+      // and for the pages a server-side web_search visited.
+      include: ['reasoning.encrypted_content', ...(tools.some((t: any) => t.type === 'web_search') ? ['web_search_call.action.sources'] : [])],
     };
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -260,6 +261,24 @@ export const codexBackend: BackendAdapter = {
         });
       } else if (j.type === 'response.function_call_arguments.delta' && typeof j.delta === 'string') {
         out.push({ type: 'tool_call_delta', index: j.output_index ?? 0, argsDelta: j.delta });
+      } else if (j.type === 'response.output_item.done' && j.item?.type === 'web_search_call') {
+        const a = j.item.action || {};
+        const query = a.query || (Array.isArray(a.queries) ? a.queries.join(' | ') : '') || '';
+        const results = (Array.isArray(a.sources) ? a.sources : [])
+          .filter((s: any) => s?.url).map((s: any) => ({ url: s.url, ...(s.title ? { title: s.title } : {}) }));
+        if (query || results.length) out.push({ type: 'web_search', id: j.item.id || `ws_${j.output_index ?? 0}`, query, results });
+      } else if (j.type === 'response.output_item.done' && j.item?.type === 'message') {
+        // url_citation annotations: the pages the answer cites (sources can be absent).
+        const seen = new Set<string>();
+        const results: Array<{ url: string; title?: string }> = [];
+        for (const c of j.item.content || []) {
+          for (const an of c?.annotations || []) {
+            if (an?.type !== 'url_citation' || !an.url || seen.has(an.url)) continue;
+            seen.add(an.url);
+            results.push({ url: an.url, ...(an.title ? { title: an.title } : {}) });
+          }
+        }
+        if (results.length) out.push({ type: 'web_search', id: `cite_${j.item.id || j.output_index || 0}`, query: '', results });
       } else if (j.type === 'response.output_item.done' && j.item?.type === 'reasoning') {
         // Completed reasoning items carry summary/content parts (+ encrypted_content
         // with include). Surface the text as thinking; the blob is never signed for

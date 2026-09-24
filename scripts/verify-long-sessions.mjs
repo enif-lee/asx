@@ -37,6 +37,7 @@ const BACKEND = {
   claude: { profile: 'edr.claude', model: 'edr.claude Claude Sonnet 5' },
   codex: { profile: 'ef.codex', model: 'ef.codex GPT 5.5' },
   grok: { profile: 'pg', model: 'pg Grok 4.7 Fast' },
+  cursor: { profile: 'pc', model: 'pc Composer 2.5' },
 };
 
 function baseArgs(harness, model, prompt, cwd, resume) {
@@ -49,11 +50,13 @@ function baseArgs(harness, model, prompt, cwd, resume) {
         : ['exec', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '-m', model, prompt];
     case 'grok':
       return [...(resume ? ['-c'] : []), '-p', prompt, '-m', model, '--always-approve', '--cwd', cwd];
+    case 'cursor':
+      return [...(resume ? ['--continue'] : []), '-p', prompt, '--model', model, '-f', '--trust', '--output-format', 'text'];
     default: throw new Error(harness);
   }
 }
 
-const SUBAGENT_TOOL = { claude: 'Task/Agent tool', codex: 'spawn_agent tool', grok: 'subagent tool' };
+const SUBAGENT_TOOL = { claude: 'Task/Agent tool', codex: 'spawn_agent tool', grok: 'subagent tool', cursor: 'subagent (Task) tool' };
 
 function prompts(kind, harness, cwd, n) {
   if (kind === 'subagent') {
@@ -62,6 +65,12 @@ function prompts(kind, harness, cwd, n) {
       + `Tell the subagent to create the file ${cwd}/sub.txt containing exactly SUB-${n} and nothing else. Wait until it has finished. `
       + `Then read ${cwd}/sub.txt yourself and create ${cwd}/main.txt containing exactly MAIN-<the content of sub.txt>. `
       + 'Do not write sub.txt yourself. Reply with the single word DONE at the end.',
+    ];
+  }
+  if (kind === 'websearch') {
+    return [
+      `Use your web search tool (not your memory) to find the current version number of the Node.js LTS release line named "Jod" or the latest Node.js LTS. `
+      + `Write only the version number you found (for example 22.12.0) into ${cwd}/web.txt, then reply DONE. If you have no web search tool, write NO-WEB into web.txt.`,
     ];
   }
   if (kind === 'goal') {
@@ -83,6 +92,10 @@ function check(kind, cwd, n) {
     const main = read('main.txt');
     const ok = sub === `SUB-${n}` && main === `MAIN-SUB-${n}`;
     return { ok, detail: `sub=${JSON.stringify(sub)} main=${JSON.stringify(main)}` };
+  }
+  if (kind === 'websearch') {
+    const v = read('web.txt');
+    return { ok: !!v && /^v?\d+\.\d+\.\d+$/.test(v), detail: `web=${JSON.stringify(v)}` };
   }
   if (kind === 'goal') {
     const got = ['g1.txt', 'g2.txt', 'g3.txt'].map(read);

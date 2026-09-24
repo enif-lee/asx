@@ -4,7 +4,9 @@
 //   body { model, messages:[{role,content}], temperature, max_tokens, tools?, stream }
 //   stream response: strict chat.completion.chunk (id/object/created/model/choices required),
 //   terminated by `data: [DONE]`. Tool calls stream as delta.tool_calls[] and finish_reason=tool_calls.
-import { chatToolChoice, normalizeToolChoice } from '../tool-choice.js';
+import { chatToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
+import { codexBackend, messagesToInput } from './codex.js';
+import { crossWireFunctionTool } from '../native-tools.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx } from '../types.js';
 import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -136,6 +138,29 @@ export function grokUpstream(cred: string, model: string): { url: string; header
 export const grokBackend: BackendAdapter = {
   buildRequest(req: CommonRequest, cred: string) {
     const choice = resolveChoice('grok', req.model);
+    // A server-side web search (Anthropic web_search_*, Responses web_search)
+    // only runs on xAI's Responses surface; chat completions has no search.
+    if ((req.tools || []).some((t) => t.native?.kind === 'web_search')) {
+      const upstream = grokUpstream(cred, choice.model);
+      // xAI Responses knows function + its own hosted tools, never Codex `custom`.
+      const tools = (req.tools || []).map((d) => {
+        if (d.native?.kind === 'web_search') return { type: 'web_search' };
+        const t = crossWireFunctionTool(d);
+        return t ? { type: 'function', name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } : null;
+      }).filter(Boolean);
+      const body: any = {
+        model: choice.model,
+        ...(req.system ? { instructions: req.system } : {}),
+        input: messagesToInput(req.messages, false),
+        stream: true,
+        tools,
+        include: ['web_search_call.action.sources'],
+      };
+      const tc = responsesToolChoice(req.toolChoice);
+      if (tc) body.tool_choice = tc;
+      if (req.maxTokens) body.max_output_tokens = req.maxTokens;
+      return { url: upstream.url.replace(/\/chat\/completions$/, '/responses'), headers: upstream.headers, body: JSON.stringify(body) };
+    }
     const messages = chatMessagesFromCommon(req.system, req.messages);
     const body: any = { model: choice.model, messages, stream: true };
     const effort = req.reasoningEffort || choice.effort;
@@ -155,6 +180,8 @@ export const grokBackend: BackendAdapter = {
   },
 
   parseStreamChunk(block: string): CommonEvent[] {
+    // Responses-mode requests (web search) stream Responses events.
+    if (/"type"\s*:\s*"response\./.test(block)) return codexBackend.parseStreamChunk(block);
     const out: CommonEvent[] = [];
     for (const line of block.split('\n')) {
       if (!line.startsWith('data:')) continue;
