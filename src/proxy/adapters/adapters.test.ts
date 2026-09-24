@@ -261,7 +261,7 @@ describe('codex backend (Responses wire)', () => {
     expect([...fc.id].length).toBeLessThanOrEqual(64);
     expect(fc.call_id).toBe(longCall); // call_id correlation is never shortened
     const fco = input.find((i: any) => i.type === 'function_call_output');
-    expect([...fco.id].length).toBeLessThanOrEqual(64);
+    expect(fco.id).toBeUndefined(); // optional; ChatGPT rejects non-`fc` ids
     expect(fco.call_id).toBe(longCall);
     const msg = input.find((i: any) => i.type === 'message');
     expect(msg.id).toMatch(/^msg_/);

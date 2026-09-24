@@ -82,6 +82,32 @@ The icon shows one horizontal bar per registered account (up to six), each fille
 - **Virtual models (`GET /v1/models`)**: Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
 - **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`. While the gateway runs it is the only process that opens this file (the vault bind mount shares no file locks with the host); `asx usage` reads and writes its cache and history through `/api/usage/cache`, `/api/usage/snapshot` and `/api/usage/history`.
 
+## 🔌 Gateway API
+
+The gateway serves the same client-facing inference surface as CLIProxyAPI, plus asx's own Cursor / Devin backends. Any OpenAI, Anthropic or Gemini client can point at `http://127.0.0.1:8080`.
+
+- **Chat**: `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses` (+ `compact`, and a websocket on `GET /v1/responses`), Gemini `:generateContent` / `:streamGenerateContent` / `:countTokens`, and the Codex `chatgpt_base_url` aliases `/backend-api/codex/*`.
+- **Models**: `GET /v1/models` answers in OpenAI, Anthropic (`anthropic-version` header or `claude-cli` UA), Codex catalog (`?client_version=`) or Grok Shell shape. Gemini clients use `GET /v1beta/models[/{m}]`.
+- **Model names**: `$profile $name` virtual ids, bare model ids, `account/model`, and CLIProxyAPI thinking suffixes such as `gpt-5.5(high)` or `claude-sonnet-5(8192)`. An id nothing resolves returns `model_not_found`; it is not silently sent to a default account.
+- **Media**: `/v1/images/generations|edits` (gpt-image on Codex, grok-imagine on xAI), `/v1/videos*` (xAI), `/v1beta/interactions` (Gemini API-key accounts), and `/v1/realtime*` / `/v1/live*` (Codex realtime, with `ek_` client secrets).
+- **Compaction**: Codex compacts natively. Every other backend summarizes locally into a `compaction` item that later turns expand back. Summaries compacted by CLIProxyAPI are read too.
+
+Optional settings live in `~/Library/Application Support/asx/gateway.json`. The gateway re-reads the file within a second of a change, and every key defaults to the behavior above:
+
+```jsonc
+{
+  "apiKeys": ["my-secret"],            // inbound auth: Bearer / x-api-key / x-goog-api-key / ?key=
+  "routing": { "strategy": "round-robin", "sessionAffinity": { "enabled": true } },
+  "retry": { "requestRetry": 1 },      // extra rounds over the accounts serving a bare model
+  "streaming": { "keepaliveSeconds": 15 },
+  "aliases": { "fast": ["gpt-5.5", "claude-sonnet-5"] },
+  "excludedModels": { "*": ["*-preview"] },
+  "payload": { "override": [{ "models": [{ "name": "claude-*" }], "params": { "max_tokens": 32000 } }] }
+}
+```
+
+With `apiKeys` set, `asx <harness>`, `asx usage`, the menubar and the dashboard all send the first key automatically. `/healthz` stays open. See [docs/INFERENCE_SUPERSET_PLAN.md](docs/INFERENCE_SUPERSET_PLAN.md) for the full design.
+
 ## 📋 Commands
 
 | Command | Description |
@@ -157,6 +183,13 @@ node scripts/live-matrix.mjs
 ```
 
 Latest measured result: [docs/MATRIX_LIVE_REPORT.md](docs/MATRIX_LIVE_REPORT.md) (5 harnesses × 6 backends, 66/66).
+
+CLIProxyAPI surface check and real-harness verification (tool-writing task per harness, `--auth` repeats it with inbound keys on):
+
+```bash
+node scripts/compat-check.mjs [--with-media]
+npx vite-node scripts/verify-superset-harnesses.mjs [--auth]
+```
 
 Developer guides: [Architecture](ARCHITECTURE.md) · [Proxy protocol](docs/PROXY_PROTOCOL.md) · [Adding an Agent or Provider](docs/ADDING_AGENT_OR_PROVIDER.md) · [Provider implementations](docs/providers/README.md) · [Capability matrix](docs/PROVIDER_MATRIX.md)
 

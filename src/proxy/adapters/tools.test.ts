@@ -243,7 +243,7 @@ describe('codex backend tools', () => {
     const b = JSON.parse(body);
     // X6: synthesized input ids are prefixed/capped (fc_<call_id>, capped call_id on output).
     expect(b.input).toContainEqual({ type: 'function_call', id: 'fc_call_1', call_id: 'call_1', name: 'get_weather', arguments: '{"city":"seoul"}' });
-    expect(b.input).toContainEqual({ type: 'function_call_output', id: 'call_1', call_id: 'call_1', output: 'sunny' });
+    expect(b.input).toContainEqual({ type: 'function_call_output', call_id: 'call_1', output: 'sunny' });
   });
   it('parses streamed function_call fragments into tool_call_delta', () => {
     const evs = codexBackend.parseStreamChunk(

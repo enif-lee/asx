@@ -10,7 +10,7 @@ import { dlog } from '../utils/log.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { INTERNAL_HEADER, INTERNAL_TOKEN, type AuthResult } from './inbound-auth.js';
 import { getGatewayConfig } from './gateway-config.js';
-import { normalizeInferencePath } from './paths.js';
+import { splitRoutePrefix } from './paths.js';
 
 export interface WebsocketDeps {
   selfUrl: () => string;
@@ -45,6 +45,9 @@ export function rejectUpgrade(socket: Duplex, status: number, message: string, b
   try { socket.destroy(); } catch {}
 }
 
+/** Websocket usage counters (surfaced on /healthz activity). */
+export const websocketStats = { responsesConnections: 0, responsesTurns: 0 };
+
 type UpgradeHandler = (req: http.IncomingMessage, socket: Duplex, head: Buffer, deps: WebsocketDeps) => boolean | Promise<boolean>;
 const extraHandlers: UpgradeHandler[] = [];
 
@@ -62,7 +65,9 @@ const FORWARD = [
 
 export function attachWebsocketHandlers(server: http.Server, deps: WebsocketDeps): void {
   server.on('upgrade', async (req, socket, head) => {
-    const urlPath = normalizeInferencePath((req.url || '').split('?')[0]);
+    const route = splitRoutePrefix((req.url || '').split('?')[0]);
+    const urlPath = route.path;
+    if (route.profile) req.headers['x-asx-profile'] = route.profile;
     const auth = deps.authorize(req);
     if (!auth.ok) {
       rejectUpgrade(socket, 401, 'Unauthorized', JSON.stringify({ error: auth.message }));
@@ -150,6 +155,7 @@ async function handleResponsesSocket(req: http.IncomingMessage, socket: Duplex, 
   const turnState = req.headers['x-codex-turn-state'];
   const ws = await acceptWebSocket(req, socket, head, typeof turnState === 'string' && turnState ? { 'x-codex-turn-state': turnState } : {});
   const isOpen = () => ws.readyState === WebSocket.OPEN;
+  websocketStats.responsesConnections++;
   const fwd: Record<string, string> = {};
   for (const h of FORWARD) {
     const v = req.headers[h];
@@ -187,6 +193,7 @@ async function handleResponsesSocket(req: http.IncomingMessage, socket: Duplex, 
       return;
     }
     const body = norm.body;
+    websocketStats.responsesTurns++;
     current = new AbortController();
     let res: Response;
     try {

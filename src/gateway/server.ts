@@ -39,8 +39,8 @@ import { sseHeaders } from '../proxy/adapters/util.js';
 import { AGY_API_BASE, agyAuthHeaders } from '../proxy/adapters/agy.js';
 import { grokToken } from '../proxy/adapters/grok.js';
 import { isImageOnlyModel, realtimeSecretAccount, tryHandleMedia } from './media.js';
-import { attachWebsocketHandlers } from './responses-ws.js';
-import { normalizeInferencePath } from './paths.js';
+import { attachWebsocketHandlers, websocketStats } from './responses-ws.js';
+import { splitRoutePrefix } from './paths.js';
 export { normalizeInferencePath } from './paths.js';
 import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
 import { buildVirtualModels, parseModelRoute, type ParsedModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
@@ -57,7 +57,7 @@ import {
   preferProvider,
   saveRoutePriority,
 } from './route-priority.js';
-import { devinRpcMethod, handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
+import { devinRequestApiKey, devinRpcMethod, handleDevinRpc, isDevinRpcPath } from './devin-rpc.js';
 export { tryServeDashboard } from './dashboard-static.js';
 
 export interface GatewayCredential {
@@ -321,7 +321,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   const server = http.createServer(async (req, res) => {
     const reqId = randomUUID().slice(0, 8);
     const rawUrl = req.url || '';
-    const urlPath = normalizeInferencePath(rawUrl.split('?')[0]);
+    // `/asx-model/<id>/` and `/asx-profile/<name>/` base-URL prefixes (agy) + Codex aliases.
+    const pathRoute = splitRoutePrefix(rawUrl.split('?')[0]);
+    const urlPath = pathRoute.path;
 
     // CORS Headers
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -336,7 +338,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // Inbound API keys (gateway.json apiKeys; empty = localhost trust as before).
     const inboundKeys = getGatewayConfig().apiKeys;
-    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)) {
+    // Devin RPC carries its key in the request body metadata — checked after the read below.
+    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)
+      && !(req.method === 'POST' && isDevinRpcPath(urlPath))) {
       const auth = checkInboundAuth(req, inboundKeys);
       if (!auth.ok) {
         dlog(`[gateway:${reqId}] ${auth.message} for ${req.method} ${urlPath}`);
@@ -358,6 +362,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             .map(([account, provider]) => ({ account, provider }))
             .sort((a, b) => a.account.localeCompare(b.account)),
           accountResults: Object.fromEntries(accountResults),
+          websockets: websocketStats,
         },
       }));
       return;
@@ -614,8 +619,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         if (!res.writableEnded) clientClosed = true;
       });
       try {
-        if (devinRpcMethod(urlPath) === 'GetChatMessage') requestActivity = trackInference(res);
         const raw = await readRawBody(req);
+        const devinKeys = getGatewayConfig().apiKeys;
+        if (devinKeys.length) {
+          const bodyKey = devinRequestApiKey(raw, String(req.headers['content-type'] || ''));
+          const viaHeader = checkInboundAuth(req, devinKeys);
+          const viaBody = bodyKey ? checkInboundAuth({ headers: { authorization: `Bearer ${bodyKey}` }, url: '/' }, devinKeys) : viaHeader;
+          if (!viaHeader.ok && !viaBody.ok) {
+            sendJson(res, 401, authErrorBody(urlPath, viaBody.ok ? viaHeader.message : viaBody.message));
+            return;
+          }
+        }
+        if (devinRpcMethod(urlPath) === 'GetChatMessage') requestActivity = trackInference(res);
         await handleDevinRpc({
           req,
           res,
@@ -646,7 +661,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
-    const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string) || undefined;
+    const headerProfile = pathRoute.profile || (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string) || undefined;
 
     // Media and realtime surfaces (images, videos, interactions, realtime/live).
     if (await tryHandleMedia({ req, res, urlPath, rawUrl, headerProfile, opts, stats, getCredential: (a, f) => getGatewayCredential(opts, a, f) })) {
@@ -695,6 +710,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         sendJson(res, 400, { error: { message: 'stream is not supported on /responses/compact', type: 'invalid_request_error', param: 'stream' } });
         return;
       }
+      if (pathRoute.model) bodyObj.model = pathRoute.model;
       const target = await resolveTarget(opts, bodyObj.model || '', headerProfile);
       if (isUnknownTarget(target, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, bodyObj.model);
@@ -725,7 +741,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       let bodyObj: any = {};
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
       const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
-      const requested = gemini ? pathModel : bodyObj.model || '';
+      const requested = pathRoute.model || (gemini ? pathModel : bodyObj.model || '');
       const counted = await resolveTarget(opts, requested, headerProfile);
       const { route, targetAccount, cred } = counted;
       if (isUnknownTarget(counted, headerProfile, opts)) {
@@ -801,7 +817,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       // agy/gemini carries the model in the URL path, not body.model.
       const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
-      const requestedModel = body.model || pathModel;
+      const requestedModel = pathRoute.model || body.model || pathModel;
       if (isImageOnlyModel(requestedModel)) {
         sendJson(res, 503, { error: { message: `model ${requestedModel} is only supported on /v1/images/generations and /v1/images/edits`, type: 'invalid_request_error', code: 'model_not_supported' } });
         requestActivity.fail(503);

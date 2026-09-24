@@ -17,7 +17,7 @@ import { codexResetMs, geminiResetMs, noteUpstreamResult, accountCooledUntil, cl
 import { orderCandidates, resetSelectorState, sessionAffinityKey } from './account-selector.js';
 import { checkInboundAuth, presentedKey, isAuthExemptPath, INTERNAL_HEADER, INTERNAL_TOKEN } from './inbound-auth.js';
 import { selectModelsFormat, formatModelsList, findModelForLookup } from './models-format.js';
-import { normalizeInferencePath } from './paths.js';
+import { normalizeInferencePath, splitRoutePrefix } from './paths.js';
 import { normalizeWsRequest } from './responses-ws.js';
 import type { VirtualModelInfo } from './types.js';
 
@@ -239,6 +239,13 @@ describe('models format and paths', () => {
     expect(formatModelsList('codex', models).models[0].slug).toBe('ed.codex GPT 5.5');
     expect(formatModelsList('openai', models, ['fast']).data.map((d: any) => d.id)).toEqual(['ed.codex GPT 5.5', 'fast']);
     expect(findModelForLookup(models, 'models/gpt-5.5')?.accountName).toBe('ed.codex');
+  });
+
+  it('reads model / profile routes baked into the base URL', () => {
+    expect(splitRoutePrefix('/asx-model/pae%20Gemini%203.6%20Flash%20(High)/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent'))
+      .toEqual({ path: '/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent', model: 'pae Gemini 3.6 Flash (High)' });
+    expect(splitRoutePrefix('/asx-profile/ef.codex/backend-api/codex/responses')).toEqual({ path: '/v1/responses', profile: 'ef.codex' });
+    expect(splitRoutePrefix('/v1/models')).toEqual({ path: '/v1/models' });
   });
 
   it('maps codex chatgpt_base_url aliases', () => {

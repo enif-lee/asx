@@ -142,10 +142,11 @@ function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): a
     if (m.role === 'system') continue; // folded into instructions
     if (m.role === 'tool') {
       const callId = m.toolCallId || '';
-      // function_call_output has no type prefix upstream — only the 64-char cap.
+      // function_call_output's item id is optional; ChatGPT now rejects any id
+      // not shaped like its own (`fc…`), e.g. Gemini's UUID call ids. The
+      // call_id alone links the output to its function_call.
       out.push({
         type: 'function_call_output',
-        ...(callId ? { id: shortenCodexItemId(callId) } : {}),
         call_id: callId,
         output: m.content ?? '',
       });

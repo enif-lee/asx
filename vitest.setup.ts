@@ -14,3 +14,6 @@ const origEmit = process.emit.bind(process);
 };
 
 export {};
+
+// Keep the host's gateway.json (inbound keys, routing) out of unit tests.
+process.env.ASX_GATEWAY_CONFIG ??= `${process.env.TMPDIR || '/tmp'}/asx-test-no-gateway.json`;

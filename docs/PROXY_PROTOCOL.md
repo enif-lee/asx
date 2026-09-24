@@ -40,7 +40,7 @@ upstream SSE → backend.parseStreamChunk → CommonEvent → agent.formatStream
 2. **같은 스키마는 COMMON을 거치지 않는다.** URL·인증·모델 id만 바꾸고 바디/스트림을 보존한다.
 3. **교차 스키마는 lossy가 기본이다.** 매핑이 확실한 파트만 살리고, 나머지는 drop. 침묵하지 말고 어댑터 주석과 테스트로 명시한다.
 4. **서명·프로토콜 전용 블롭은 같은 백엔드에만 재주입한다.** Claude thinking signature를 Codex에 넣지 않는다. 예외는 provenance 태그가 있는 signature — agy가 발행한 `agy1.`-접두 signature는 태그가 출처를 증명하므로 교차 와이어를 거쳐 agy로 되돌아올 때 재주입 가능 (codex `function_call`처럼 signature 필드가 없는 와이어는 게이트웨이의 call_id stash가 보완).
-5. **하네스가 안 치는 엔드포인트는 이 계획 밖이다.** Gemini Interactions, Codex WebSocket/WebRTC, `/v1/images/generations`, video API는 여기 넣지 않는다.
+5. **하네스가 안 치는 엔드포인트는 COMMON 밖이다.** Gemini Interactions, Codex WebSocket/realtime, 이미지·비디오 API는 COMMON 변환을 타지 않는다. 이 경로들은 `docs/INFERENCE_SUPERSET_PLAN.md`에 따라 대응 백엔드로만 전달한다(Responses 웹소켓은 HTTP 파이프라인 재생, 미디어·realtime은 `src/gateway/media.ts`).
 
 ## 3. 두 경로
 
@@ -316,12 +316,11 @@ interface CommonResponse {
 
 다음 스프린트로 미룬다. 이 문서의 COMMON을 이유로 열지 않는다.
 
-- Gemini Interactions API
-- Codex WebSocket / Live WebRTC
-- OpenAI Images / Video API
+- Gemini Interactions API, Codex WebSocket / realtime, OpenAI Images / Video API의 COMMON 변환
+  (경로 자체는 `docs/INFERENCE_SUPERSET_PLAN.md` 6·7단계로 구현됨: 대응 백엔드 직결만)
 - 파일 id / URL fetch로 이미지 하이드
 - 프로바이더 쌍별 전용 converter
-- CPA식 thinking suffix 매트릭스 전부
+- CPA식 thinking suffix의 프로바이더별 전체 검증 매트릭스 (문법 `model(level|budget)` 자체는 `src/gateway/model-suffix.ts`로 지원)
 
 ## 8. 테스트
 

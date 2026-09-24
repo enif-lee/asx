@@ -44,10 +44,10 @@ it('tracks concurrent streams, completion and cancellation without counting heal
       controller.enqueue(encode({ type: 'response.output_text.delta', delta: 'working' }));
     },
   }), { headers: { 'Content-Type': 'text/event-stream' } }));
-  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
+  expect(await activity()).toMatchObject({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
   await (await post('/v1/messages/count_tokens')).text();
   await (await post('/exa.service/GetUserStatus')).text();
-  expect(await activity()).toEqual({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
+  expect(await activity()).toMatchObject({ activeRequests: 0, providers: [], lastResult: null, activeAccounts: [], accountResults: {} });
 
   const first = await post();
   const second = await post('/v1/messages', undefined, 'test.claude');

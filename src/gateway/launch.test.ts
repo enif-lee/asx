@@ -46,6 +46,18 @@ describe('Gateway Proxy Environment Launcher', () => {
     }
   });
 
+  it('moves the agy --model into the gateway base URL', async () => {
+    const plan = await planHostAgentLaunch('ef.codex', 'agy', ['--print', 'hi', '--model', 'ef.codex GPT 5.5'], {
+      gatewayUrl: 'http://127.0.0.1:8080',
+    });
+    try {
+      expect(plan.args).toEqual(['--print', 'hi']);
+      expect(plan.env.GOOGLE_GEMINI_BASE_URL).toBe('http://127.0.0.1:8080/asx-model/ef.codex%20GPT%205.5');
+    } finally {
+      plan.cleanup();
+    }
+  });
+
   it('errors clearly when agent-local is missing', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-no-agent-local-'));
     const prev = { HOME: process.env.HOME, PATH: process.env.PATH, ASX: process.env.ASX_CURSOR_AGENT_LOCAL, CMD: process.env.AGENT_LOCAL_COMMAND };

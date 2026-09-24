@@ -293,9 +293,12 @@ export function geminiToolsFromCommon(tools?: CommonToolDef[]): any[] | undefine
 
 export const agyAgent: AgentAdapter = {
   parseRequest(path: string, body: any): CommonRequest {
-    // Model from URL path or body
+    // The proxy/gateway writes the routed upstream model into body.model; a raw
+    // Gemini client only has it in the (URI-encoded) path.
     const match = path.match(/\/models\/([^/:]+)/);
-    const model = match ? match[1] : (body.model || 'gemini-2.5-pro');
+    let pathModel: string | undefined;
+    try { pathModel = match ? decodeURIComponent(match[1]) : undefined; } catch { pathModel = match?.[1]; }
+    const model = body.model || pathModel || 'gemini-2.5-pro';
 
     const systemParts = Array.isArray(body.systemInstruction?.parts)
       ? body.systemInstruction.parts

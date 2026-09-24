@@ -165,6 +165,30 @@ export function protoChatToJson(buf: Uint8Array): any {
   };
 }
 
+/**
+ * The Devin CLI sends its `windsurf_api_key` inside the request metadata
+ * (proto field 1 → field 3; JSON `metadata.apiKey`), not in a header. Inbound
+ * gateway auth reads it from here.
+ */
+export function devinRequestApiKey(raw: Buffer, contentType: string): string | undefined {
+  if (!raw.length) return undefined;
+  if (!isProtoContentType(contentType)) {
+    try {
+      const j = JSON.parse(raw.toString('utf8') || '{}');
+      const k = j?.metadata?.apiKey ?? j?.metadata?.api_key;
+      return typeof k === 'string' && k ? k : undefined;
+    } catch { return undefined; }
+  }
+  try {
+    const meta = decodeFields(unwrapConnectPayload(raw)).find((f) => f.field === 1 && f.wire === 2);
+    if (!meta) return undefined;
+    const key = decodeFields(meta.value as Uint8Array).find((f) => f.field === 3 && f.wire === 2);
+    return key ? tryUtf8(key.value as Uint8Array) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function parseDevinRequestBody(raw: Buffer, contentType: string): any {
   if (!raw.length) return {};
   if (!isProtoContentType(contentType)) {

@@ -200,6 +200,9 @@ function rewriteAgy({ path, body, cred, model }: RewriteInput): PassthroughReque
   const m = path.match(/\/models\/[^/:]+:(streamGenerateContent|generateContent)/);
   if (!m) return undefined;
   const action = m[1];
+  // Same catalog → wire id mapping the COMMON agy backend applies; Code Assist
+  // 404s on catalog ids like `gemini-3.6-flash`.
+  model = resolveChoice('agy', model).model;
   const oauth = agyOAuthFromCred(cred);
   if (oauth) {
     // Antigravity OAuth → Code Assist v1internal: the request body rides inside
@@ -398,7 +401,9 @@ export function createSseUnwrapper(key: string): {
     return line;
   };
   const drain = (): Buffer[] => {
-    const lines = pending.split('\n');
+    // Code Assist frames events with CRLF; a lone "\r" left on the blank line
+    // would glue two events together for strict (\n-only) SSE parsers.
+    const lines = pending.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
     pending = lines.pop() ?? '';
     if (!lines.length) return [];
     return [Buffer.from(lines.map(transformLine).join('\n') + '\n', 'utf8')];
@@ -416,7 +421,7 @@ export function createSseUnwrapper(key: string): {
     },
     flush(): Buffer[] {
       if (!pending) return [];
-      const out = transformLine(pending);
+      const out = transformLine(pending.endsWith('\r') ? pending.slice(0, -1) : pending);
       pending = '';
       return [Buffer.from(out, 'utf8')];
     },

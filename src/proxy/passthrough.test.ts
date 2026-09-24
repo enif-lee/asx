@@ -529,6 +529,14 @@ describe('createSseUnwrapper (Code Assist envelope)', () => {
     expect(out).not.toContain('traceId');
   });
 
+  it('turns Code Assist CRLF framing into \\n\\n event boundaries', async () => {
+    const { createSseUnwrapper } = await import('./passthrough.js');
+    const u = createSseUnwrapper('response');
+    const raw = 'data: {"response":{"a":1}}\r\n\r\ndata: {"response":{"b":2}}\r\n\r\n';
+    const out = Buffer.concat([...u.push(new TextEncoder().encode(raw)), ...u.flush()]).toString();
+    expect(out).toBe('data: {"a":1}\n\ndata: {"b":2}\n\n');
+  });
+
   it('passes through non-envelope lines (errors, comments, DONE)', async () => {
     const { createSseUnwrapper } = await import('./passthrough.js');
     const u = createSseUnwrapper('response');

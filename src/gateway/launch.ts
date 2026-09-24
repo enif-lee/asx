@@ -249,6 +249,22 @@ export async function planHostAgentLaunch(
     const model = virtualModelIdsForLaunch(backend)[0];
     if (model) spawnArgs.unshift('--model', model);
   }
+  // agy 1.2.x ignores settings.json customModels, so it can't pick a gateway
+  // model. Take the requested virtual model (or the backend's first) out of the
+  // args and bake it into the base URL; the gateway routes by that prefix.
+  if (getAgentBinary(frontend, env) === 'agy') {
+    const i = spawnArgs.findIndex((a) => a === '--model' || a === '-m' || a.startsWith('--model='));
+    let model: string | undefined;
+    if (i >= 0) {
+      const a = spawnArgs[i];
+      model = a.startsWith('--model=') ? a.slice('--model='.length) : spawnArgs[i + 1];
+      spawnArgs.splice(i, a.startsWith('--model=') ? 1 : 2);
+    }
+    model ||= virtualModelIdsForLaunch(backend)[0];
+    if (model && env.GOOGLE_GEMINI_BASE_URL) {
+      env.GOOGLE_GEMINI_BASE_URL = `${String(env.GOOGLE_GEMINI_BASE_URL).replace(/\/+$/, '')}/asx-model/${encodeURIComponent(model)}`;
+    }
+  }
   if (opts.bypass) {
     if (command === 'claude') spawnArgs.unshift('--dangerously-skip-permissions');
     else if (command === 'codex') {
