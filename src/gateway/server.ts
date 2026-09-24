@@ -615,7 +615,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const force = (req.url || '').includes('refresh=1');
       if (!force) void refreshAndBuildVirtualModels();
       const virtualModels = sortVirtualModelsByLabel(
-        force ? await refreshAndBuildVirtualModels() : buildVirtualModels(),
+        force ? await refreshAndBuildVirtualModels(undefined, { force: true }) : buildVirtualModels(),
       );
       const policy = loadRoutePriority();
       const groups = groupModelsByRealId(virtualModels.map((m) => ({
@@ -1017,12 +1017,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               ...upstreamRetries,
               // L1: a claude-family 401 can be a stale OAuth token — force-refresh
               // the account credential once and retry with a rebuilt request.
-              onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
-                ? async () => {
-                    const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-                    return fresh ? buildPassthrough(fresh.token) : null;
-                  }
-                : undefined,
+              // A 401 can be a stale OAuth token (every provider rotates them in
+              // long sessions): force-refresh once; retry only if it changed.
+              onAuthRefresh: async () => {
+                const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+                return fresh && fresh.token !== cred.token ? buildPassthrough(fresh.token) : null;
+              },
             });
             noteUpstreamResult(targetAccount, targetProvider, upstreamRes.status, upstreamRes.headers, errText);
             dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
@@ -1100,12 +1100,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           ...upstreamRetries,
           // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
           // agy OAuth gets the same treatment (expired access token → refresh → retry).
-          onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
-            ? async () => {
-                const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-                return fresh ? buildCommon(fresh.token) : null;
-              }
-            : undefined,
+          onAuthRefresh: async () => {
+            const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+            return fresh && fresh.token !== cred.token ? buildCommon(fresh.token) : null;
+          },
         });
         let { res: upstreamRes, errText } = await fetchCommon();
         // Forced tool use rejected by this Claude model: remember it, retry with auto.

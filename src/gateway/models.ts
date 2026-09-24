@@ -137,13 +137,57 @@ export function buildVirtualModels(): VirtualModelInfo[] {
  * Refresh live backend model lists for every stored account's provider, then
  * build virtual models. Failures leave cache/defaults in place.
  */
+// Remote model lists change rarely, but harnesses hit /v1/models on every
+// launch (Claude Code discovery, each Codex subagent). A synchronous refresh per
+// call cost up to one provider timeout (8s) every time; refresh at most every
+// 10 minutes per account and serve the cache meanwhile (stale-while-revalidate).
+const MODEL_REFRESH_TTL_MS = 10 * 60_000;
+const FIRST_REFRESH_BUDGET_MS = 3_000;
+const refreshedAt = new Map<string, number>();
+let inflight: Promise<void> | null = null;
+
+/** Test hook: forget refresh timestamps. */
+export function resetModelRefreshState(): void {
+  refreshedAt.clear();
+  inflight = null;
+}
+
 export async function refreshAndBuildVirtualModels(
   accounts: Array<{ name: string; provider: string; vaultUser?: string }> = listAccounts(),
   opts: {
     getCredential?: (provider: string, name: string, vaultUser?: string) => Promise<string | null>;
     fetchImpl?: typeof fetch;
+    /** Refresh now regardless of the TTL (dashboard ?refresh=1, explicit callers). */
+    force?: boolean;
   } = {},
 ): Promise<VirtualModelInfo[]> {
+  // Explicit fetch/credential injection (tests, CLI) keeps the old synchronous path.
+  if (opts.force || opts.fetchImpl || opts.getCredential) {
+    await refreshAccounts(accounts, opts);
+    return buildVirtualModelsFrom(accounts);
+  }
+  const now = Date.now();
+  const stale = accounts.filter((a) => now - (refreshedAt.get(a.name) ?? 0) > MODEL_REFRESH_TTL_MS);
+  if (stale.length && !inflight) {
+    const neverLoaded = stale.some((a) => !refreshedAt.has(a.name));
+    for (const a of stale) refreshedAt.set(a.name, now);
+    inflight = refreshAccounts(stale, opts).finally(() => { inflight = null; });
+    // First load: give it a short budget so the picker isn't empty; afterwards
+    // the stale list is served and the refresh finishes in the background.
+    if (neverLoaded) {
+      await Promise.race([inflight, new Promise((r) => setTimeout(r, FIRST_REFRESH_BUDGET_MS).unref?.())]);
+    }
+  }
+  return buildVirtualModelsFrom(accounts);
+}
+
+async function refreshAccounts(
+  accounts: Array<{ name: string; provider: string; vaultUser?: string }>,
+  opts: {
+    getCredential?: (provider: string, name: string, vaultUser?: string) => Promise<string | null>;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<void> {
   const jobs = accounts.map(async (acct) => {
     const p = canonicalModelProvider(acct.provider);
     try {
@@ -161,7 +205,6 @@ export async function refreshAndBuildVirtualModels(
     }
   });
   await Promise.all(jobs);
-  return buildVirtualModelsFrom(accounts);
 }
 
 export interface ParsedModelRoute {

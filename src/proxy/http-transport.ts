@@ -3,9 +3,8 @@
 // The default global dispatcher keeps sockets alive for only ~4s, so every
 // agent turn — separated by tens of seconds of model thinking — pays a fresh
 // TCP+TLS handshake (typically 100-500ms of TTFB). A dedicated Agent with a
-// long keep-alive keeps provider connections warm across turns, and `allowH2`
-// negotiates HTTP/2 where ALPN offers it (one multiplexed connection per
-// origin, HPACK header compression).
+// long keep-alive keeps provider connections warm across turns. HTTP/2 is
+// opt-in (ASX_PROXY_ENABLE_H2=1): undici's h2 path stalls large request bodies.
 //
 // Timeouts are owned by the proxy layer (TTFB + mid-stream idle budgets), so
 // undici's own headers/body timeouts are disabled here — its 300s default
@@ -33,9 +32,12 @@ export function upstreamDispatcher(): Dispatcher {
       // Sockets survive the gaps between agent turns instead of re-handshaking.
       keepAliveTimeout: 120_000,
       keepAliveMaxTimeout: 600_000,
-      // HTTP/2 to providers that offer it via ALPN. Opt-out if an upstream
-      // misbehaves on h2: ASX_PROXY_DISABLE_H2=1.
-      allowH2: !process.env.ASX_PROXY_DISABLE_H2,
+      // HTTP/1.1 by default. undici's HTTP/2 client stalls on large request
+      // bodies: a ~128KB Anthropic /v1/messages (any long session, /compact)
+      // got no response headers for 10 minutes on h2 and finished in 17s on
+      // h1.1. Keep-alive pooling above still avoids per-turn handshakes.
+      // Opt in with ASX_PROXY_ENABLE_H2=1.
+      allowH2: process.env.ASX_PROXY_ENABLE_H2 === '1' && !process.env.ASX_PROXY_DISABLE_H2,
       // The proxy owns request-header (TTFB) and stream-idle budgets.
       headersTimeout: 0,
       bodyTimeout: 0,
