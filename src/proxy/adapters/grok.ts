@@ -4,6 +4,7 @@
 //   body { model, messages:[{role,content}], temperature, max_tokens, tools?, stream }
 //   stream response: strict chat.completion.chunk (id/object/created/model/choices required),
 //   terminated by `data: [DONE]`. Tool calls stream as delta.tool_calls[] and finish_reason=tool_calls.
+import { chatToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx } from '../types.js';
 import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -20,7 +21,7 @@ export const grokAgent: AgentAdapter = {
       system,
       messages,
       tools: chatToolsToCommon(body.tools),
-      toolChoice: body.tool_choice,
+      toolChoice: normalizeToolChoice(body.tool_choice),
       parallelToolCalls: body.parallel_tool_calls,
       stream: !!body.stream,
       maxTokens: body.max_tokens ?? body.max_completion_tokens,
@@ -142,7 +143,7 @@ export const grokBackend: BackendAdapter = {
     const tools = chatToolsFromCommon(req.tools);
     if (tools) {
       body.tools = tools;
-      if (req.toolChoice) body.tool_choice = req.toolChoice;
+      if (req.toolChoice) body.tool_choice = chatToolChoice(req.toolChoice);
       if (req.parallelToolCalls != null) body.parallel_tool_calls = req.parallelToolCalls;
     }
     const upstream = grokUpstream(cred, choice.model);

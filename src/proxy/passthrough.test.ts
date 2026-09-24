@@ -655,7 +655,7 @@ describe('claude passthrough fingerprint + identity (L3/L4/L5)', () => {
 
   it('defaults the User-Agent to the faithful claude-cli UA when the agent sends none', () => {
     const up = rewrite({ model: 'm', messages: [{ role: 'user', content: 'hi' }] });
-    expect(up.headers['User-Agent']).toBe('claude-cli/2.1.223 (external, cli)');
+    expect(up.headers['User-Agent']).toBe('claude-cli/2.1.281 (external, cli)');
     const forwarded = rewrite({ model: 'm', messages: [] }, { 'user-agent': 'claude-cli/9.9.9 (external, cli)' });
     expect(forwarded.headers['User-Agent']).toBe('claude-cli/9.9.9 (external, cli)');
   });

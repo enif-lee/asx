@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { geminiToolConfig } from '../tool-choice.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
 import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -311,11 +312,20 @@ export const agyAgent: AgentAdapter = {
     const cfg = body.generationConfig || {};
     const stream = path.includes('streamGenerateContent') || !!body.stream;
 
+    const fcc = body.toolConfig?.functionCallingConfig ?? body.tool_config?.function_calling_config;
+    const allowed = fcc?.allowedFunctionNames ?? fcc?.allowed_function_names;
+    const mode = String(fcc?.mode || '').toUpperCase();
+    const toolChoice = !fcc ? undefined
+      : mode === 'NONE' ? 'none' as const
+        : mode === 'ANY' ? (Array.isArray(allowed) && allowed.length === 1 ? { type: 'tool' as const, name: String(allowed[0]) } : 'required' as const)
+          : 'auto' as const;
+
     return {
       model,
       system,
       messages,
       tools,
+      ...(toolChoice ? { toolChoice } : {}),
       stream,
       temperature: cfg.temperature,
       maxTokens: cfg.maxOutputTokens,
@@ -510,7 +520,11 @@ export const agyBackend: BackendAdapter = {
     else if (req.thinking === 'disabled') body.generationConfig.thinkingConfig = { includeThoughts: false, thinkingBudget: 0 };
 
     const tools = geminiToolsFromCommon(req.tools);
-    if (tools) body.tools = tools;
+    if (tools) {
+      body.tools = tools;
+      const toolConfig = tools.some((t: any) => t.functionDeclarations) ? geminiToolConfig(req.toolChoice) : undefined;
+      if (toolConfig) body.toolConfig = toolConfig;
+    }
 
     // OAuth credentials talk to the Code Assist v1internal surface — the
     // GenerateContentRequest rides inside an envelope and the endpoint streams

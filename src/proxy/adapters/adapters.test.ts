@@ -226,7 +226,7 @@ describe('codex backend (Responses wire)', () => {
     ).body);
     expect(JSON.stringify(b.input)).not.toContain('FOREIGN_SIG');
     expect(b.input.every((i: any) => i.type !== 'reasoning')).toBe(true);
-    expect(b.input).toHaveLength(0); // thinking-only turn collapses to nothing
+    expect(b.input.filter((i: any) => i.role !== 'user')).toHaveLength(0); // thinking-only turn collapses; only the empty-input placeholder remains
   });
 
   it('treats response.incomplete as done and surfaces completed reasoning items as thinking', () => {

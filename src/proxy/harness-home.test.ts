@@ -59,6 +59,20 @@ describe('shareHarnessHome', () => {
   });
 });
 
+describe('shareHarnessHome ensureDirs', () => {
+  it('creates missing session dirs in the user home so the scratch home links them', () => {
+    const user = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-user-'));
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-scratch-'));
+    fs.writeFileSync(path.join(user, 'state_5.sqlite'), '');
+    shareHarnessHome(user, scratch, { ensureDirs: ['sessions'] });
+    expect(fs.statSync(path.join(user, 'sessions')).isDirectory()).toBe(true);
+    expect(fs.lstatSync(path.join(scratch, 'sessions')).isSymbolicLink()).toBe(true);
+    fs.writeFileSync(path.join(scratch, 'sessions', 'rollout.jsonl'), 'x');
+    fs.rmSync(scratch, { recursive: true, force: true });
+    expect(fs.existsSync(path.join(user, 'sessions', 'rollout.jsonl'))).toBe(true);
+  });
+});
+
 describe('overlayToml', () => {
   it('keeps user tables and array-of-tables while pinning models/ui', () => {
     const src = `[hints]

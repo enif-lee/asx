@@ -57,3 +57,22 @@ export function providerServesFamily(provider: string, family: WireFamily | unde
   if ((p === 'grok' || p === 'xai') && family === 'responses') return true;
   return sameWireFamily(family, wireFamilyForProvider(p));
 }
+
+// xAI's /v1/responses accepts only its own tool and item vocabulary. A Codex
+// request carrying freeform `custom` tools, custom_tool_call history,
+// OpenAI-encrypted reasoning or compaction items 422s there — those go through
+// COMMON instead (which maps custom tools to functions and back).
+const XAI_RESPONSES_TOOLS = new Set(['function', 'web_search', 'x_search', 'image_generation', 'collections_search', 'file_search', 'code_execution', 'code_interpreter', 'mcp', 'shell', 'tool_search']);
+const XAI_RESPONSES_ITEMS = new Set(['message', 'function_call', 'function_call_output', 'web_search_call', 'x_search_call']);
+
+/** True when a secondary-surface passthrough can forward this body untouched. */
+export function secondarySurfaceAccepts(provider: string, family: WireFamily | undefined, body: any): boolean {
+  const p = provider.toLowerCase();
+  if ((p === 'grok' || p === 'xai') && family === 'responses') {
+    const tools = Array.isArray(body?.tools) ? body.tools : [];
+    if (!tools.every((t: any) => XAI_RESPONSES_TOOLS.has(t?.type || 'function'))) return false;
+    const input = Array.isArray(body?.input) ? body.input : [];
+    return input.every((it: any) => !it?.type || XAI_RESPONSES_ITEMS.has(it.type));
+  }
+  return true;
+}

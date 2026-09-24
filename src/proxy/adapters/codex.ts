@@ -8,6 +8,7 @@
 //   SSE: response.output_text.delta {delta}, response.output_text.done {text},
 //        response.output_item.added/done {item:{type:function_call,...}},
 //        response.function_call_arguments.delta {delta}, response.completed.
+import { normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { randomUUID, createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
 import { responsesUsage } from '../usage-events.js';
@@ -138,10 +139,18 @@ function hasVisibleContent(m: CommonMessage): boolean {
 function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): any[] {
   const out: any[] = [];
   let msgSeq = 0;
+  // Some agents (Devin) omit call ids; ChatGPT rejects an empty call_id. Give
+  // id-less calls a stable id and pair id-less results with the oldest
+  // still-unanswered call.
+  let synthSeq = 0;
+  const pending: string[] = [];
+  const callIdFor = (id: string | undefined) => id || `call_asx_${++synthSeq}`;
   for (const m of messages) {
     if (m.role === 'system') continue; // folded into instructions
     if (m.role === 'tool') {
-      const callId = m.toolCallId || '';
+      let callId = m.toolCallId || '';
+      if (!callId) callId = pending.shift() || callIdFor(undefined);
+      else { const i = pending.indexOf(callId); if (i >= 0) pending.splice(i, 1); }
       // function_call_output's item id is optional; ChatGPT now rejects any id
       // not shaped like its own (`fc…`), e.g. Gemini's UUID call ids. The
       // call_id alone links the output to its function_call.
@@ -158,10 +167,12 @@ function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): a
         out.push({ type: 'message', id: `msg_${msgSeq++}`, role: 'assistant', content: responsesContent(m.parts, m.content, true) });
       }
       for (const tc of m.toolCalls || []) {
+        const callId = callIdFor(tc.id);
+        pending.push(callId);
         out.push({
           type: 'function_call',
-          id: codexItemId('function_call', tc.id),
-          call_id: tc.id,
+          id: codexItemId('function_call', callId),
+          call_id: callId,
           name: tc.name,
           arguments: tc.arguments || '{}',
         });
@@ -188,6 +199,9 @@ export const codexBackend: BackendAdapter = {
     // Reasoning items replay only same-family: encrypted_content is a signed blob
     // another provider family could not have produced (and must never receive).
     const input = messagesToInput(req.messages, req.sourceFamily === 'responses');
+    // A system-only request (grok helper roles do this) leaves no input items;
+    // ChatGPT 400s on an empty input, so hand the instructions a user turn.
+    if (!input.length) input.push({ type: 'message', id: 'msg_0', role: 'user', content: [{ type: 'input_text', text: 'Follow the instructions above.' }] });
     // The agent sends the picked choice id (e.g. "gpt-5.6-sol-high") as the model.
     const choice = resolveChoice('codex', req.model);
     const tools = toResponsesTools(req.tools);
@@ -198,7 +212,7 @@ export const codexBackend: BackendAdapter = {
       stream: true,           // codex backend only streams; server accumulates if agent wanted non-stream
       store: false,
       tools,
-      tool_choice: req.toolChoice || 'auto',
+      tool_choice: responsesToolChoice(req.toolChoice, new Set((req.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name))) || 'auto',
       parallel_tool_calls: req.parallelToolCalls ?? false,
       reasoning: { effort: req.reasoningEffort || choice.effort || 'low' },
       // Ask for signed reasoning blobs so the next turn's input can replay them.
@@ -445,7 +459,7 @@ export const codexAgent: AgentAdapter = {
       messages,
       tools,
       toolNamespaces: namespaces,
-      toolChoice: body.tool_choice,
+      toolChoice: normalizeToolChoice(body.tool_choice),
       parallelToolCalls: body.parallel_tool_calls,
       stream: body.stream !== false,
       maxTokens: body.max_output_tokens,

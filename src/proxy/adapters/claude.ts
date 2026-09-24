@@ -8,6 +8,7 @@
 //   tool result:    user content:[{type:'tool_result', tool_use_id, content}]
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
+import { anthropicToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
 import { anthropicUsage } from '../usage-events.js';
@@ -122,7 +123,7 @@ export const claudeAgent: AgentAdapter = {
       system: typeof body.system === 'string' ? body.system : Array.isArray(body.system) ? toText(body.system) : undefined,
       messages: anthMessagesToCommon(body.messages),
       tools: tools && tools.length ? tools : undefined,
-      toolChoice: body.tool_choice,
+      toolChoice: normalizeToolChoice(body.tool_choice),
       parallelToolCalls: body.tool_choice?.disable_parallel_tool_use === true ? false : undefined,
       stream: !!body.stream,
       maxTokens: body.max_tokens,
@@ -245,7 +246,7 @@ export const CLAUDE_CODE_ID = "You are Claude Code, Anthropic's official CLI for
 
 // Faithful client version for the request fingerprint. The real client sends
 // `User-Agent: claude-cli/<ver> (external, cli)` (openclaude src/utils/http.ts).
-export const CLAUDE_CLI_VERSION = '2.1.223';
+export const CLAUDE_CLI_VERSION = '2.1.281';
 export const CLAUDE_CLI_USER_AGENT = `claude-cli/${CLAUDE_CLI_VERSION} (external, cli)`;
 
 // The real client's billing block embeds a 3-char build fingerprint in
@@ -422,14 +423,51 @@ function commonToAnthMessages(messages: CommonMessage[], replayThinking = false)
   return out;
 }
 
-function anthToolChoice(tc: any): any | undefined {
-  if (!tc) return undefined;
-  if (tc === 'auto') return { type: 'auto' };
-  if (tc === 'required' || tc === 'any') return { type: 'any' };
-  if (tc === 'none') return undefined; // Anthropic has no 'none'; omit -> defaults to auto
-  if (typeof tc === 'object' && tc.name) return { type: 'tool', name: tc.name };
-  if (typeof tc === 'object' && tc.type) return tc; // already Anthropic-shaped
-  return undefined;
+/**
+ * Models that answered `tool_choice: type "tool" and "any" are not supported
+ * for this model`. Learned at runtime (the gateway retries once with auto);
+ * later requests downgrade forced tool use up front.
+ */
+export const CLAUDE_NO_FORCED_TOOL_CHOICE = new Set<string>();
+
+export function isForcedToolChoiceUnsupported(status: number, errText: string | undefined): boolean {
+  // errText is the raw JSON body, so the quotes may arrive escaped.
+  return status === 400 && /tool_choice: type \\?"tool\\?" and \\?"any\\?" are not supported/.test(errText || '');
+}
+
+/**
+ * Anthropic requires an object `input_schema` without top-level oneOf / anyOf /
+ * allOf. Harness tools (grok's subagent / goal tools) use union schemas, so
+ * merge the variants: properties unioned, `required` kept only where every
+ * variant agrees (allOf: all of them), variant list noted in the description.
+ */
+export function claudeInputSchema(schema: any): any {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return { type: 'object', properties: {} };
+  const key = ['oneOf', 'anyOf', 'allOf'].find((k) => Array.isArray(schema[k]));
+  const out: any = { ...schema };
+  if (key) {
+    const variants: any[] = schema[key].filter((v: any) => v && typeof v === 'object');
+    delete out[key];
+    const props: Record<string, any> = { ...(schema.properties || {}) };
+    for (const v of variants) Object.assign(props, v.properties || {});
+    const reqSets = variants.map((v) => new Set<string>(Array.isArray(v.required) ? v.required : []));
+    const base = new Set<string>(Array.isArray(schema.required) ? schema.required : []);
+    let required: string[];
+    if (key === 'allOf') required = [...new Set([...base, ...reqSets.flatMap((r) => [...r])])];
+    else {
+      const common = reqSets.length ? [...reqSets[0]].filter((n) => reqSets.every((r) => r.has(n))) : [];
+      required = [...new Set([...base, ...common])];
+    }
+    out.properties = props;
+    if (required.length) out.required = required.filter((n) => n in props);
+    else delete out.required;
+    if (key !== 'allOf' && variants.length > 1) {
+      const shapes = variants.map((v, i) => v.title || v.description || `shape ${i + 1}: ${Object.keys(v.properties || {}).join(', ')}`);
+      out.description = [schema.description, `Accepts one of: ${shapes.join(' | ')}`].filter(Boolean).join('\n');
+    }
+  }
+  out.type = 'object';
+  return out;
 }
 
 // Credential + URL surface shared by the COMMON path and the same-schema passthrough.
@@ -501,12 +539,14 @@ export const claudeBackend: BackendAdapter = {
         if (!t) return null; // other providers' builtins — drop rather than fake a function schema
         return t.builtinType
           ? { type: t.builtinType, name: t.name } // built-in tool (bash/text_editor/...) — no input_schema
-          : { name: t.name, description: t.description || '', input_schema: t.parameters || { type: 'object', properties: {} } };
+          : { name: t.name, description: t.description || '', input_schema: claudeInputSchema(t.parameters) };
       })
       .filter((t: any) => t && t.name);
     if (tools.length) {
       body.tools = tools;
-      const tc = anthToolChoice(req.toolChoice) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
+      let tc = anthropicToolChoice(req.toolChoice) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
+      // Some models (e.g. claude-opus-5-5) reject forced tool use outright.
+      if (tc && (tc.type === 'any' || tc.type === 'tool') && CLAUDE_NO_FORCED_TOOL_CHOICE.has(choice.model)) tc = { type: 'auto' };
       if (tc) body.tool_choice = req.parallelToolCalls === false ? { ...tc, disable_parallel_tool_use: true } : tc;
     }
     // Anthropic 400s when thinking is combined with forced tool use (any/tool).

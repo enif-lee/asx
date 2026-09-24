@@ -6,6 +6,7 @@ import { backendChoices, refreshBackendChoices, type BackendChoice } from './mod
 import { slugPresentedModelId, contextWindowForModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
 import { gatewayClientKey } from '../gateway/gateway-config.js';
+import { getAsxConfigDir } from '../utils/platform.js';
 
 // The configured gateway key (gateway.json apiKeys[0]) replaces the dummy
 // secret harnesses send, so enabling inbound auth keeps `asx run` working.
@@ -14,6 +15,7 @@ function proxyKey(current?: string): string {
   return gatewayClientKey() || current || DUMMY_KEY;
 }
 import {
+  HARNESS_OVERRIDE_FILES,
   isAsxScratchPath,
   overlayJsonObject,
   overlayToml,
@@ -23,6 +25,22 @@ import {
   shareHarnessHome,
   writeJsonFile,
 } from './harness-home.js';
+
+/**
+ * Persistent scratch home for harnesses that store absolute paths to their own
+ * home (Codex). Override files are removed so each launch re-copies the user's
+ * current config before the injector overlays it.
+ */
+export function stableHarnessHome(harness: string, profile: string): string {
+  const root = process.env.ASX_HARNESS_HOMES || path.join(getAsxConfigDir(), 'harness-homes');
+  const dir = path.join(root, `${harness}-${profile.replace(/[^A-Za-z0-9._-]/g, '_')}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const name of HARNESS_OVERRIDE_FILES) {
+    const p = path.join(dir, name);
+    try { if (fs.lstatSync(p).isFile()) fs.rmSync(p); } catch {}
+  }
+  return dir;
+}
 
 /** Process-temp scratch when the caller omitted tmpDir. Not a persistent profile home. */
 function scratchAgentHome(provider: string): string {
@@ -97,14 +115,21 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   const userHome = resolveUserHarnessHome(env, 'CODEX_HOME', '.codex');
   let codexHome = env.CODEX_HOME as string | undefined;
   if (!codexHome && tmpDir) {
-    codexHome = path.join(tmpDir, 'codex');
+    // Codex records each thread's rollout by absolute path under CODEX_HOME in
+    // the shared state_*.sqlite. A per-launch temp home makes every recorded
+    // path dangle once the launch ends ("no rollout found" on resume), so
+    // gateway launches reuse one stable home per backend profile.
+    codexHome = env.ASX_ACTIVE_PROFILE ? stableHarnessHome('codex', env.ASX_ACTIVE_PROFILE) : path.join(tmpDir, 'codex');
   }
   if (!codexHome) {
     codexHome = scratchAgentHome('codex');
   }
 
   env.CODEX_HOME = codexHome;
-  shareHarnessHome(userHome, codexHome);
+  // Codex keeps thread metadata in state_*.sqlite (shared) but rollouts under
+  // sessions/ — which ~/.codex may not have yet. Without it the rollouts land
+  // in the scratch home and `resume` fails later with "no rollout found".
+  shareHarnessHome(userHome, codexHome, { ensureDirs: ['sessions', 'archived_sessions'] });
 
   const cfgPath = path.join(codexHome, 'config.toml');
   const catalogPath = path.join(codexHome, 'models.json');

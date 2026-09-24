@@ -1,3 +1,5 @@
+import type { CommonToolChoice } from './tool-choice.js';
+
 // ASX Proxy — hub-and-spoke transcoder types.
 //
 //   agent wire ──parse──▶ COMMON ──build──▶ backend wire
@@ -62,7 +64,7 @@ export interface CommonRequest {
   // Codex namespace tool groups (e.g. 'multi_agent_v1') flattened into `${ns}__${name}` defs;
   // the response side needs this list to split flat names back into namespaced calls.
   toolNamespaces?: string[];
-  toolChoice?: any;        // pass-through hint ('auto' | 'none' | 'required' | {name})
+  toolChoice?: CommonToolChoice; // normalized by every agent (proxy/tool-choice.ts); backends render their wire
   parallelToolCalls?: boolean; // allow the model to emit multiple tool calls per turn
   stream: boolean;
   maxTokens?: number;

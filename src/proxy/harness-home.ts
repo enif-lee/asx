@@ -65,6 +65,12 @@ function shouldSkipName(name: string, extraSkip: Set<string>): boolean {
 export interface ShareHarnessHomeOptions {
   /** Extra basenames to skip (in addition to auth/cache/locks). */
   skip?: string[];
+  /**
+   * Directories the harness writes session state into. Created in the user
+   * home first so they are shared (symlinked) instead of living only in the
+   * scratch home, which is deleted when the launch ends.
+   */
+  ensureDirs?: string[];
   /** Basenames to copy (not symlink). Defaults to HARNESS_OVERRIDE_FILES. */
   override?: string[];
 }
@@ -93,6 +99,10 @@ export function shareHarnessHome(
   try {
     if (fs.realpathSync(userHome) === fs.realpathSync(scratchHome)) return;
   } catch {}
+
+  for (const name of opts.ensureDirs || []) {
+    try { fs.mkdirSync(path.join(userHome, name), { recursive: true, mode: 0o700 }); } catch {}
+  }
 
   const extraSkip = new Set(opts.skip || []);
   const override = new Set(opts.override || [...HARNESS_OVERRIDE_FILES]);

@@ -8,7 +8,7 @@ import {
   forEachUpstreamEvent,
   toolAccumulator,
 } from '../proxy/server.js';
-import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily, providerServesFamily } from '../proxy/wire-family.js';
+import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily, providerServesFamily, secondarySurfaceAccepts } from '../proxy/wire-family.js';
 import { rewritePassthrough, pipeUpstreamResponse, createSseToJsonArray } from '../proxy/passthrough.js';
 import { agyOAuthFromCred } from '../proxy/agy-codeassist.js';
 import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
@@ -38,6 +38,8 @@ import {
 import { sseHeaders } from '../proxy/adapters/util.js';
 import { AGY_API_BASE, agyAuthHeaders } from '../proxy/adapters/agy.js';
 import { grokToken } from '../proxy/adapters/grok.js';
+import { CLAUDE_NO_FORCED_TOOL_CHOICE, isForcedToolChoiceUnsupported } from '../proxy/adapters/claude.js';
+import { resolveChoice } from '../proxy/models.js';
 import { isImageOnlyModel, realtimeSecretAccount, tryHandleMedia } from './media.js';
 import { attachWebsocketHandlers, websocketStats } from './responses-ws.js';
 import { splitRoutePrefix } from './paths.js';
@@ -924,7 +926,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         // surface (e.g. grok's /v1/responses for server-side web_search).
         const passthroughFamily = sameWireFamily(sourceFamily, targetFamily)
           ? sourceFamily
-          : providerServesFamily(targetProvider, sourceFamily) ? sourceFamily : undefined;
+          : providerServesFamily(targetProvider, sourceFamily) && secondarySurfaceAccepts(targetProvider, sourceFamily, body)
+            ? sourceFamily : undefined;
         if (passthroughFamily) {
           const buildPassthrough = (token: string) => {
             const built = rewritePassthrough(targetProvider, {
@@ -1021,6 +1024,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             : undefined,
         });
         let { res: upstreamRes, errText } = await fetchCommon();
+        // Forced tool use rejected by this Claude model: remember it, retry with auto.
+        if (targetFamily === 'messages' && isForcedToolChoiceUnsupported(upstreamRes.status, errText)) {
+          CLAUDE_NO_FORCED_TOOL_CHOICE.add(resolveChoice('claude', common.model).model);
+          dlog(`[gateway:${reqId}] ${common.model} rejects forced tool_choice — retrying with auto`);
+          up = buildCommon(cred.token);
+          ({ res: upstreamRes, errText } = await fetchCommon());
+        }
         noteUpstreamResult(targetAccount, targetProvider, upstreamRes.status, upstreamRes.headers, errText);
 
         const ctx: StreamCtx = {

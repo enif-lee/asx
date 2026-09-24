@@ -1,4 +1,5 @@
 import type { BackendAdapter, CommonRequest, CommonEvent } from '../types.js';
+import { chatToolChoice } from '../tool-choice.js';
 import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from './util.js';
@@ -49,7 +50,7 @@ export const zaiBackend: BackendAdapter = {
     else if (effort && effort !== 'none' && effort !== 'off') body.thinking = { type: 'enabled' };
     else body.thinking = { type: 'disabled' };
     const tools = chatToolsFromCommon(req.tools);
-    if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = req.toolChoice; }
+    if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = chatToolChoice(req.toolChoice); }
     return {
       url: ZAI_URL,
       headers: {
