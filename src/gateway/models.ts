@@ -5,6 +5,9 @@ import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
 import { isModelEnabled } from './model-catalog.js';
 import { loadRoutePriority, prefForModel, backendRank, isBackendEnabled, type RoutePriorityPolicy } from './route-priority.js';
+import { getGatewayConfig, type GatewayConfig } from './gateway-config.js';
+import { anyGlobMatch } from './glob.js';
+import { splitThinkingSuffix, type ThinkingOverride } from './model-suffix.js';
 
 const ACRONYMS = new Set(['gpt', 'glm', 'o1', 'o3', 'o4', 'swe', 'tpu', 'api']);
 
@@ -164,6 +167,16 @@ export async function refreshAndBuildVirtualModels(
 export interface ParsedModelRoute {
   accountName?: string;
   realModel: string;
+  /** CLIProxyAPI `model(high)` / `model(8192)` suffix; wins over the body. */
+  thinking?: ThinkingOverride;
+  /** False when neither the catalog nor an account syntax identified the model. */
+  resolved?: boolean;
+  /** The request named its account (virtual id, account syntax, profile header). */
+  pinned?: boolean;
+  /** Every catalog entry serving a bare / aliased model, in route-priority order. */
+  candidates?: VirtualModelInfo[];
+  /** The id names a model gateway.json excludes — rejected even when profile-pinned. */
+  excluded?: boolean;
 }
 
 /** Cursor brackets or a trailing effort token on a presented / real id. */
@@ -181,27 +194,98 @@ function withDecoration(realModel: string, decoration: string): string {
   return `${realModel}${decoration}`;
 }
 
+/** Account-level and global `excludedModels` globs from gateway.json. */
+export function isExcludedModel(accountName: string, realModel: string, cfg: GatewayConfig = getGatewayConfig()): boolean {
+  const ex = cfg.excludedModels;
+  if (!ex) return false;
+  return anyGlobMatch(ex['*'], realModel) || anyGlobMatch(ex[accountName], realModel);
+}
+
+export function withoutExcluded(models: VirtualModelInfo[], cfg: GatewayConfig = getGatewayConfig()): VirtualModelInfo[] {
+  if (!Object.keys(cfg.excludedModels || {}).length) return models;
+  return models.filter((m) => !isExcludedModel(m.accountName, m.realModel, cfg));
+}
+
+function aliasTargets(cfg: GatewayConfig, name: string): string[] | undefined {
+  const aliases = cfg.aliases || {};
+  const hit = aliases[name] ?? Object.entries(aliases).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1];
+  if (hit == null) return undefined;
+  return Array.isArray(hit) ? hit : [hit];
+}
+
+function rankByPriority(requestedModel: string, hits: VirtualModelInfo[]): VirtualModelInfo[] {
+  const policy = loadRoutePriority();
+  if (!policy.enabled || hits.length < 2) return hits;
+  const pref = prefForModel(policy, requestedModel);
+  if (!pref.enabled) return hits;
+  const ranked = [...hits].sort((a, b) => backendRank(pref, a.provider) - backendRank(pref, b.provider));
+  return [...ranked.filter((m) => isBackendEnabled(pref, m.provider)), ...ranked.filter((m) => !isBackendEnabled(pref, m.provider))];
+}
+
+function catalogByReal(catalog: VirtualModelInfo[], id: string, base: string): VirtualModelInfo[] {
+  return catalog.filter((m) => (
+    m.realModel === id
+    || m.realModel === base
+    || canonicalizeModelId(m.realModel) === canonicalizeModelId(id)
+    || canonicalizeModelId(m.realModel) === canonicalizeModelId(base)
+  ));
+}
+
+function knownAccountNames(catalog: VirtualModelInfo[]): Set<string> {
+  const names = new Set(catalog.map((m) => m.accountName));
+  try { for (const a of listAccounts()) names.add(a.name); } catch {}
+  return names;
+}
+
 export function parseModelRoute(
   requestedModel: string,
   headerProfile?: string,
   catalog: VirtualModelInfo[] = buildVirtualModels(),
+  cfg: GatewayConfig = getGatewayConfig(),
 ): ParsedModelRoute {
   if (!requestedModel) {
-    return { accountName: headerProfile, realModel: 'default' };
+    return { accountName: headerProfile, realModel: 'default', resolved: true, pinned: !!headerProfile };
   }
+  const full = withoutExcluded(catalog, cfg);
+  if (full.length !== catalog.length) {
+    const hit = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel
+      || m.id === splitThinkingSuffix(requestedModel).model);
+    if (hit && !full.includes(hit)) return { realModel: hit.realModel, resolved: false, pinned: false, excluded: true };
+  }
+  catalog = full;
 
   // Claude Code gateway discovery wraps non-claude ids; unwrap before routing.
   if (requestedModel.startsWith('claude-asx-')) {
     requestedModel = requestedModel.slice('claude-asx-'.length);
   }
 
+  // `model(high)` — unless the full string is itself a presented id
+  // (`pae Gemini 3.6 Flash (High)` is a real catalog label).
+  let thinking: ThinkingOverride | undefined;
+  if (!catalog.some((m) => m.id === requestedModel || m.displayName === requestedModel)) {
+    const split = splitThinkingSuffix(requestedModel);
+    if (split.thinking) {
+      requestedModel = split.model;
+      thinking = split.thinking;
+    }
+  }
+  const route = parseModelRouteInner(requestedModel, headerProfile, catalog, cfg);
+  return thinking ? { ...route, thinking } : route;
+}
+
+function parseModelRouteInner(
+  requestedModel: string,
+  headerProfile: string | undefined,
+  catalog: VirtualModelInfo[],
+  cfg: GatewayConfig,
+): ParsedModelRoute {
   const deco = splitModelDecoration(requestedModel);
   const presented = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel)
     || (deco.decoration
       ? catalog.find((m) => m.id === deco.base || m.displayName === deco.base)
       : undefined);
   if (presented) {
-    return { accountName: presented.accountName, realModel: withDecoration(presented.realModel, deco.decoration) };
+    return { accountName: presented.accountName, realModel: withDecoration(presented.realModel, deco.decoration), resolved: true, pinned: true };
   }
 
   // Devin CLI lowercases and turns spaces into hyphens before matching.
@@ -212,37 +296,51 @@ export function parseModelRoute(
     return s === requestedSlug || s === baseSlug || slugPresentedModelId(m.displayName) === requestedSlug;
   });
   if (slugged) {
-    return { accountName: slugged.accountName, realModel: withDecoration(slugged.realModel, deco.decoration) };
+    return { accountName: slugged.accountName, realModel: withDecoration(slugged.realModel, deco.decoration), resolved: true, pinned: true };
   }
 
-  const byReal = catalog.filter((m) => (
-    m.realModel === requestedModel
-    || m.realModel === deco.base
-    || canonicalizeModelId(m.realModel) === canonicalizeModelId(requestedModel)
-    || canonicalizeModelId(m.realModel) === canonicalizeModelId(deco.base)
-  ));
-  let realHit: VirtualModelInfo | undefined;
-  if (headerProfile) {
-    realHit = byReal.find((m) => m.accountName === headerProfile);
-  } else {
-    realHit = byReal[0];
-    // A bare model id that several accounts offer routes by the user's route
-    // priority (native provider first, disabled backends last) instead of raw
-    // account order — the catalog order previously sent e.g. `glm-5.3` to the
-    // first listed account even when it was a devin alias.
-    const policy = loadRoutePriority();
-    if (policy.enabled && byReal.length > 1) {
-      const pref = prefForModel(policy, requestedModel);
-      if (pref.enabled) {
-        const ranked = [...byReal].sort(
-          (a, b) => backendRank(pref, a.provider) - backendRank(pref, b.provider),
-        );
-        realHit = ranked.find((m) => isBackendEnabled(pref, m.provider)) ?? ranked[0];
-      }
+  // A bare model id that several accounts offer routes by the user's route
+  // priority (native provider first, disabled backends last) instead of raw
+  // account order — the catalog order previously sent e.g. `glm-5.3` to the
+  // first listed account even when it was a devin alias.
+  const byReal = catalogByReal(catalog, requestedModel, deco.base);
+  if (byReal.length) {
+    if (headerProfile) {
+      const mine = byReal.find((m) => m.accountName === headerProfile);
+      if (mine) return { accountName: mine.accountName, realModel: withDecoration(mine.realModel, deco.decoration), resolved: true, pinned: true };
+    } else {
+      const ranked = rankByPriority(requestedModel, byReal);
+      const hit = ranked[0];
+      return {
+        accountName: hit.accountName,
+        realModel: withDecoration(hit.realModel, deco.decoration),
+        resolved: true,
+        pinned: false,
+        candidates: ranked,
+      };
     }
   }
-  if (realHit) {
-    return { accountName: realHit.accountName, realModel: withDecoration(realHit.realModel, deco.decoration) };
+
+  // gateway.json aliases: one name → one or more real ids, pooled in order.
+  const targets = aliasTargets(cfg, deco.base) ?? aliasTargets(cfg, requestedModel);
+  if (targets) {
+    const pool: VirtualModelInfo[] = [];
+    for (const t of targets) {
+      for (const m of rankByPriority(t, catalogByReal(catalog, t, splitModelDecoration(t).base))) {
+        if (!pool.includes(m)) pool.push(m);
+      }
+    }
+    const mine = headerProfile ? pool.find((m) => m.accountName === headerProfile) : undefined;
+    const hit = mine ?? pool[0];
+    if (hit) {
+      return {
+        accountName: hit.accountName,
+        realModel: withDecoration(hit.realModel, deco.decoration),
+        resolved: true,
+        pinned: !!mine,
+        ...(mine ? {} : { candidates: pool }),
+      };
+    }
   }
 
   // Legacy composite syntax: account--model
@@ -250,7 +348,7 @@ export function parseModelRoute(
     const parts = requestedModel.split('--');
     const accountName = parts[0];
     const realModel = parts.slice(1).join('--');
-    return { accountName, realModel };
+    return { accountName, realModel, resolved: true, pinned: true };
   }
 
   // Check for account:model syntax
@@ -258,7 +356,26 @@ export function parseModelRoute(
     const parts = requestedModel.split(':');
     const accountName = parts[0];
     const realModel = parts.slice(1).join(':');
-    return { accountName, realModel };
+    return { accountName, realModel, resolved: true, pinned: true };
+  }
+
+  const accounts = knownAccountNames(catalog);
+
+  // CLIProxyAPI prefix syntax: account/model — only when the prefix is a real
+  // account, so `models/gemini-…` or `xai/grok-…` stay model names.
+  const slash = requestedModel.indexOf('/');
+  if (slash > 0 && accounts.has(requestedModel.slice(0, slash))) {
+    const accountName = requestedModel.slice(0, slash);
+    const rest = requestedModel.slice(slash + 1);
+    const restDeco = splitModelDecoration(rest);
+    const own = catalogByReal(catalog.filter((m) => m.accountName === accountName), rest, restDeco.base)[0]
+      || catalog.find((m) => m.accountName === accountName && (m.id === `${accountName} ${rest}` || humanModelName(m.realModel) === restDeco.base));
+    return {
+      accountName,
+      realModel: own ? withDecoration(own.realModel, restDeco.decoration) : rest,
+      resolved: true,
+      pinned: true,
+    };
   }
 
   // `$profile $name` even when the catalog is empty (tests / stale caches).
@@ -274,17 +391,22 @@ export function parseModelRoute(
       return {
         accountName: fromPretty.accountName,
         realModel: withDecoration(fromPretty.realModel, prettyDeco.decoration),
+        resolved: true,
+        pinned: true,
       };
     }
     if (headerProfile === accountName || !headerProfile) {
       // Last resort: keep the profile, leave pretty text as model (resolveChoice will map).
-      return { accountName, realModel: pretty };
+      return { accountName, realModel: pretty, resolved: accounts.has(accountName), pinned: true };
     }
   }
 
-  // Fallback to header or default
+  // Unknown model: the caller decides (header-pinned harnesses pass through to
+  // their account; anonymous requests get model_not_found).
   return {
     accountName: headerProfile,
     realModel: requestedModel,
+    resolved: false,
+    pinned: !!headerProfile,
   };
 }

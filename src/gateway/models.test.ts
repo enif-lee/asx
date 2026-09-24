@@ -109,35 +109,35 @@ describe('presented model labels', () => {
     ]);
     expect([...sorted].sort((a, b) => a.localeCompare(b, 'en-US', { numeric: true, sensitivity: 'base' }))).toEqual(sorted);
 
-    expect(parseModelRoute('yano2413.zai GLM5.3', undefined, models)).toEqual({
+    expect(parseModelRoute('yano2413.zai GLM5.3', undefined, models)).toMatchObject({
       accountName: 'yano2413.zai',
       realModel: 'glm-5.3',
     });
-    expect(parseModelRoute('ed.codex GPT 5.6 Sol', undefined, models)).toEqual({
+    expect(parseModelRoute('ed.codex GPT 5.6 Sol', undefined, models)).toMatchObject({
       accountName: 'ed.codex',
       realModel: 'gpt-5.6-sol',
     });
-    expect(parseModelRoute('yano2413.zai--glm-5.3', undefined, models)).toEqual({
+    expect(parseModelRoute('yano2413.zai--glm-5.3', undefined, models)).toMatchObject({
       accountName: 'yano2413.zai',
       realModel: 'glm-5.3',
     });
-    expect(parseModelRoute('ed.codex GPT 5.6 Sol-high', undefined, models)).toEqual({
+    expect(parseModelRoute('ed.codex GPT 5.6 Sol-high', undefined, models)).toMatchObject({
       accountName: 'ed.codex',
       realModel: 'gpt-5.6-sol-high',
     });
-    expect(parseModelRoute('yano2413.cursor Muse 1.3[effort=low]', undefined, models)).toEqual({
+    expect(parseModelRoute('yano2413.cursor Muse 1.3[effort=low]', undefined, models)).toMatchObject({
       accountName: 'yano2413.cursor',
       realModel: 'muse-1.3[effort=low]',
     });
-    expect(parseModelRoute('yano2413.zai-glm5.3', undefined, models)).toEqual({
+    expect(parseModelRoute('yano2413.zai-glm5.3', undefined, models)).toMatchObject({
       accountName: 'yano2413.zai',
       realModel: 'glm-5.3',
     });
-    expect(parseModelRoute('ed.codex-gpt-5.6-sol', undefined, models)).toEqual({
+    expect(parseModelRoute('ed.codex-gpt-5.6-sol', undefined, models)).toMatchObject({
       accountName: 'ed.codex',
       realModel: 'gpt-5.6-sol',
     });
-    expect(parseModelRoute('gpt-5.6-sol', undefined, models)).toEqual({
+    expect(parseModelRoute('gpt-5.6-sol', undefined, models)).toMatchObject({
       accountName: 'ed.codex',
       realModel: 'gpt-5.6-sol',
     });

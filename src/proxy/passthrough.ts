@@ -299,6 +299,8 @@ export interface PipeOptions {
   onError?: () => void;
   /** Unwrap `data: {"<key>": {...}}` envelopes so the client sees the inner payload. */
   unwrapDataKey?: string;
+  /** SSE only: write `: keep-alive` after this much idle time (0/undefined = off). */
+  keepaliveMs?: number;
 }
 
 /**
@@ -327,6 +329,17 @@ export async function pipeUpstreamResponse(
   const sniff = opts.family && opts.onUsage ? new UsageSniffer(opts.family, opts.onUsage, opts.onError) : null;
   const unwrap = opts.unwrapDataKey ? createSseUnwrapper(opts.unwrapDataKey) : null;
   const reader = stream.getReader();
+  // Comment keepalive only at an SSE event boundary so it never splits a frame.
+  let lastWriteAt = Date.now();
+  let atBoundary = false;
+  const keepaliveMs = opts.keepaliveMs && (headers['content-type'] || '').includes('event-stream') ? opts.keepaliveMs : 0;
+  const keepalive = keepaliveMs > 0
+    ? setInterval(() => {
+        if (atBoundary && !isClosed() && Date.now() - lastWriteAt >= keepaliveMs) {
+          try { res.write(': keep-alive\n\n'); lastWriteAt = Date.now(); } catch {}
+        }
+      }, Math.max(250, Math.min(keepaliveMs, 1000)))
+    : undefined;
   try {
     for (;;) {
       if (isClosed()) break;
@@ -337,6 +350,8 @@ export async function pipeUpstreamResponse(
         for (const piece of out) {
           if (!piece.length) continue;
           if (sniff) sniff.push(piece);
+          lastWriteAt = Date.now();
+          atBoundary = piece.length >= 2 && piece[piece.length - 1] === 0x0a && piece[piece.length - 2] === 0x0a;
           if (!res.write(piece)) {
             await new Promise<void>((r) => res.once('drain', r));
           }
@@ -352,6 +367,7 @@ export async function pipeUpstreamResponse(
     }
     sniff?.end();
   } finally {
+    if (keepalive) clearInterval(keepalive);
     try { reader.releaseLock(); } catch {}
     try { await stream.cancel(); } catch {}
     try { res.end(); } catch {}

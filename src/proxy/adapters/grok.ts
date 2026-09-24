@@ -101,7 +101,7 @@ export const grokAgent: AgentAdapter = {
 // and grok-build emits `reasoning_content` deltas before the real `content` deltas.
 const GROK_URL = 'https://cli-chat-proxy.grok.com/v1/chat/completions';
 
-function grokToken(cred: string): string {
+export function grokToken(cred: string): string {
   // stored secret is either the bare JWT or a grok auth.json wrapper { "<issuer>": { key } }
   try { const d = JSON.parse(cred); const e = d[Object.keys(d)[0]]; return e?.key || d.key || cred; } catch { return cred; }
 }

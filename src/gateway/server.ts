@@ -16,9 +16,32 @@ import { prewarmProviderOrigins } from '../proxy/http-transport.js';
 import type { CommonUsage, StreamCtx } from '../proxy/types.js';
 import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
-import { claudeAccountCooledUntil, noteClaudeRateLimit } from './claude-ratelimit.js';
+import { claudeAccountCooledUntil } from './claude-ratelimit.js';
+import { noteUpstreamResult } from './cooldown.js';
+import { bindAffinity, orderCandidates, sessionAffinityKey } from './account-selector.js';
+import { getGatewayConfig } from './gateway-config.js';
+import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath } from './inbound-auth.js';
+import { findModelForLookup, formatModelsList, geminiModelObject, selectModelsFormat } from './models-format.js';
+import { applyThinkingOverride } from './model-suffix.js';
+import { applyPayloadRules } from '../proxy/payload-rules.js';
+import {
+  buildSummaryRequest,
+  compactionResponse,
+  compactionStreamFrames,
+  expandCompactionCapsules,
+  extractSummaryText,
+  hasCompactionTrigger,
+  sealCapsule,
+} from '../proxy/compaction.js';
+import { sseHeaders } from '../proxy/adapters/util.js';
+import { AGY_API_BASE, agyAuthHeaders } from '../proxy/adapters/agy.js';
+import { grokToken } from '../proxy/adapters/grok.js';
+import { tryHandleMedia } from './media.js';
+import { attachWebsocketHandlers } from './responses-ws.js';
+import { normalizeInferencePath } from './paths.js';
+export { normalizeInferencePath } from './paths.js';
 import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
-import { buildVirtualModels, parseModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, visibleVirtualModels } from './models.js';
+import { buildVirtualModels, parseModelRoute, type ParsedModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
@@ -99,7 +122,7 @@ export async function resolveTarget(
   opts: GatewayServerOptions,
   requestedModel: string,
   headerProfile?: string,
-): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null }> {
+): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null; unknown: boolean }> {
   const route = parseModelRoute(requestedModel, headerProfile);
   const stored = listAccounts();
   let targetAccount = route.accountName
@@ -126,7 +149,84 @@ export async function resolveTarget(
       }
     }
   }
-  return { route, targetAccount, cred };
+  return { route, targetAccount, cred, unknown: route.resolved === false };
+}
+
+/**
+ * Anonymous request for a model nothing resolves: answer model_not_found instead
+ * of silently routing to a default account. Profile-pinned harnesses (and
+ * embedders that set defaultProfile) still pass unknown ids through.
+ */
+function isUnknownTarget(t: { unknown: boolean; route: ParsedModelRoute }, headerProfile: string | undefined, opts: GatewayServerOptions): boolean {
+  return t.unknown && (!!t.route.excluded || (!headerProfile && !opts.defaultProfile));
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+/** model_not_found in the caller's wire (CLIProxyAPI handlers_routing.go shape for OpenAI). */
+export function unknownModelBody(urlPath: string, model: string, status: number): unknown {
+  const message = `unknown provider for model ${model}`;
+  if (/\/messages/.test(urlPath)) return { type: 'error', error: { type: 'not_found_error', message } };
+  if (/:(stream)?generateContent|:countTokens/i.test(urlPath)) {
+    return { error: { code: status, message, status: status === 404 ? 'NOT_FOUND' : 'INVALID_ARGUMENT' } };
+  }
+  return { error: { message, type: 'invalid_request_error', code: 'model_not_found', param: 'model' } };
+}
+
+function sendUnknownModel(res: http.ServerResponse, urlPath: string, model: string): void {
+  const status = getGatewayConfig().routing.unknownModelStatus;
+  sendJson(res, status, unknownModelBody(urlPath, model || '', status));
+}
+
+const CODEX_BASE_URL = CODEX_URL.replace(/\/responses$/, '');
+
+function codexForwardHeaders(token: string, agentHeaders: http.IncomingHttpHeaders): Record<string, string> {
+  const { token: bearer, account } = codexAuthFromCred(token);
+  const fwd: Record<string, string> = {
+    Authorization: `Bearer ${bearer}`,
+    'OpenAI-Beta': 'responses=experimental',
+    originator: String(agentHeaders['originator'] || 'codex_cli_rs'),
+    'content-type': 'application/json',
+    accept: String(agentHeaders['accept'] || 'application/json'),
+  };
+  if (account) fwd['chatgpt-account-id'] = account;
+  for (const h of ['session_id', 'conversation_id', 'x-codex-turn-state', 'x-codex-beta-features', 'version', 'x-client-request-id'] as const) {
+    const v = agentHeaders[h];
+    if (typeof v === 'string' && v) fwd[h] = v;
+  }
+  return fwd;
+}
+
+/** Profile header when it names an account of that provider, else the first such account. */
+export function pickProviderAccount(provider: string, headerProfile?: string): string | undefined {
+  const accounts = listAccounts().filter((a) => normalizeProvider(a.provider) === provider);
+  return accounts.find((a) => a.name === headerProfile)?.name ?? accounts[0]?.name;
+}
+
+function isXaiApiKeyCred(cred: string): boolean {
+  try { return !grokToken(cred).startsWith('ey'); } catch { return false; }
+}
+
+// api.x.ai /responses/compact rejects tools, sampling knobs and trigger items
+// (CLIProxyAPI xai_executor_execute.go executeCompactRequest).
+function xaiCompactBody(body: any, model: string): any {
+  const next: any = { ...body, model };
+  for (const f of ['tools', 'tool_choice', 'temperature', 'top_p', 'stream', 'parallel_tool_calls']) delete next[f];
+  if (Array.isArray(next.input)) next.input = next.input.filter((it: any) => it?.type !== 'compaction_trigger');
+  return next;
+}
+
+/** Gemini generateContent body → rough token estimate (chars / 4). */
+export function estimateGeminiInputTokens(body: any): number {
+  let chars = 0;
+  const walk = (parts: any[]) => { for (const p of parts || []) if (typeof p?.text === 'string') chars += p.text.length; };
+  for (const c of body?.contents || []) walk(c?.parts);
+  walk(body?.systemInstruction?.parts);
+  if (!chars) chars = JSON.stringify(body || {}).length;
+  return Math.max(1, Math.ceil(chars / 4));
 }
 
 
@@ -177,7 +277,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
   const server = http.createServer(async (req, res) => {
     const reqId = randomUUID().slice(0, 8);
-    const urlPath = (req.url || '').split('?')[0];
+    const rawUrl = req.url || '';
+    const urlPath = normalizeInferencePath(rawUrl.split('?')[0]);
 
     // CORS Headers
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -188,6 +289,17 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       res.writeHead(204);
       res.end();
       return;
+    }
+
+    // Inbound API keys (gateway.json apiKeys; empty = localhost trust as before).
+    const inboundKeys = getGatewayConfig().apiKeys;
+    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath)) {
+      const auth = checkInboundAuth(req, inboundKeys);
+      if (!auth.ok) {
+        dlog(`[gateway:${reqId}] ${auth.message} for ${req.method} ${urlPath}`);
+        sendJson(res, 401, authErrorBody(urlPath, auth.message));
+        return;
+      }
     }
 
     // 1. Healthcheck
@@ -428,28 +540,27 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
-    // 6. Models API (GET /v1/models or GET /models)
+    // 6. Models API (GET /v1/models, /v1beta/models, /models)
     if (req.method === 'GET' && /\/(v1\/|v1beta\/)?models\/?$/.test(urlPath)) {
-      const virtualModels = sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels()));
-      const choices = virtualModels.map((m) => ({ id: m.id, model: m.realModel }));
-      const responseData = urlPath.includes('v1beta')
-        ? pickAgent('agy')!.formatModels!(choices)
-        : req.headers['anthropic-version']
-          ? pickAgent('claude')!.formatModels!(choices)
-          : {
-            object: 'list',
-            data: virtualModels.map((m) => ({
-              id: m.id,
-              object: 'model',
-              created: 1700000000,
-              owned_by: m.accountName,
-              display_name: m.displayName,
-              real_model: m.realModel,
-              provider: m.provider,
-            })),
-          };
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(responseData));
+      const virtualModels = withoutExcluded(sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())));
+      const format = selectModelsFormat(urlPath, rawUrl, req.headers);
+      sendJson(res, 200, formatModelsList(format, virtualModels, Object.keys(getGatewayConfig().aliases)));
+      return;
+    }
+
+    // Single model lookup: GET /v1beta/models/{m} (Gemini) or /v1/models/{m} (OpenAI).
+    const modelLookup = req.method === 'GET' && urlPath.match(/^\/(v1beta|v1)\/models\/([^:]+?)\/?$/);
+    if (modelLookup) {
+      const virtualModels = withoutExcluded(sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())));
+      const hit = findModelForLookup(virtualModels, decodeURIComponent(modelLookup[2]));
+      if (modelLookup[1] === 'v1beta') {
+        if (!hit) sendJson(res, 404, { error: { message: 'Not Found', type: 'not_found' } });
+        else sendJson(res, 200, geminiModelObject(hit));
+      } else if (!hit) {
+        sendJson(res, 404, { error: { message: `The model '${modelLookup[2]}' does not exist`, type: 'invalid_request_error', code: 'model_not_found', param: 'model' } });
+      } else {
+        sendJson(res, 200, formatModelsList('openai', [hit]).data[0]);
+      }
       return;
     }
 
@@ -475,7 +586,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             if (target.cred) requestActivity?.setRequester(target.targetAccount, target.cred.provider);
             return target;
           },
-          listVirtualIds: async () => sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels())).map((m) => m.id),
+          listVirtualIds: async () => withoutExcluded(sortVirtualModelsByLabel(visibleVirtualModels(await refreshAndBuildVirtualModels()))).map((m) => m.id),
         });
       } catch (err: any) {
         requestActivity?.fail();
@@ -492,69 +603,148 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
-    // Codex CLI remote compaction posts /v1/responses/compact — it's not a chat
-    // request, so it must not fall into isInference (COMMON transcode) or the
-    // 404. Forward verbatim to the codex backend's compact endpoint.
+    const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string) || undefined;
+
+    // Media and realtime surfaces (images, videos, interactions, realtime/live).
+    if (await tryHandleMedia({ req, res, urlPath, rawUrl, headerProfile, opts, stats, getCredential: (a, f) => getGatewayCredential(opts, a, f) })) {
+      return;
+    }
+
+    // Codex web search (POST /v1/alpha/search, /backend-api/codex/alpha/search).
+    if (req.method === 'POST' && /^\/(v1\/)?alpha\/search\/?$/.test(urlPath)) {
+      const rawBody = await readBody(req);
+      const account = pickProviderAccount('codex', headerProfile);
+      const cred = account ? await getGatewayCredential(opts, account) : null;
+      if (!account || !cred) {
+        sendJson(res, 400, { error: { message: 'alpha search requires a codex account', type: 'invalid_request_error', code: 'unsupported_backend' } });
+        return;
+      }
+      const build = (token: string) => ({ url: `${CODEX_BASE_URL}/alpha/search`, headers: codexForwardHeaders(token, req.headers), body: rawBody });
+      try {
+        const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(build(cred.token), undefined, {
+          onAuthRefresh: async () => {
+            const fresh = await getGatewayCredential(opts, account, true).catch(() => null);
+            return fresh ? build(fresh.token) : null;
+          },
+        });
+        noteUpstreamResult(account, 'codex', upstreamRes.status, upstreamRes.headers, errText);
+        stats.recordRequest({ account, provider: 'codex', model: 'alpha/search', source: 'codex', stream: false, status: upstreamRes.ok ? 'ok' : 'upstream_error', httpStatus: upstreamRes.status });
+        if (errText != null) {
+          res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
+          res.end(errText);
+        } else {
+          await pipeUpstreamResponse(upstreamRes, res, () => false);
+        }
+      } catch (e: any) {
+        sendJson(res, 502, { error: 'alpha search upstream failed', message: e?.message || String(e) });
+      }
+      return;
+    }
+
+    // Responses compaction (POST /v1/responses/compact). Codex compacts upstream;
+    // xAI API keys too; every other backend summarizes locally (proxy/compaction.ts).
     const isCompact = req.method === 'POST' && /\/(v1\/)?responses\/compact\/?$/.test(urlPath);
     if (isCompact) {
       const rawBody = await readBody(req);
       let bodyObj: any = {};
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
-      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
-      const { cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
-      if (cred && cred.provider.toLowerCase() === 'codex') {
-        const { token, account } = codexAuthFromCred(cred.token);
-        const fwd: Record<string, string> = {
-          Authorization: `Bearer ${token}`,
-          'OpenAI-Beta': 'responses=experimental',
-          originator: String(req.headers['originator'] || 'codex_cli_rs'),
-          'content-type': 'application/json',
-          accept: String(req.headers['accept'] || 'text/event-stream'),
-        };
-        if (account) fwd['chatgpt-account-id'] = account;
-        for (const h of ['session_id', 'conversation_id', 'x-codex-turn-state', 'x-codex-beta-features', 'version', 'x-client-request-id'] as const) {
-          const v = req.headers[h];
-          if (typeof v === 'string' && v) fwd[h] = v;
-        }
+      const target = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      if (isUnknownTarget(target, headerProfile, opts)) {
+        sendUnknownModel(res, urlPath, bodyObj.model);
+        return;
+      }
+      const { cred, targetAccount, route } = target;
+      if (!cred) {
+        sendJson(res, 401, { error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>` });
+        return;
+      }
+      const provider = cred.provider.toLowerCase();
+      if (bodyObj.stream === true) {
+        sendJson(res, 400, { error: { message: 'stream is not supported on /responses/compact', type: 'invalid_request_error', param: 'stream' } });
+        return;
+      }
+      const upstreamCompact = provider === 'codex'
+        ? (token: string) => ({ url: `${CODEX_URL}/compact`, headers: codexForwardHeaders(token, req.headers), body: JSON.stringify({ ...expandCompactionCapsules(bodyObj), model: route.realModel }) })
+        : provider === 'grok' && isXaiApiKeyCred(cred.token)
+          ? (token: string) => ({
+            url: 'https://api.x.ai/v1/responses/compact',
+            headers: { 'content-type': 'application/json', Authorization: `Bearer ${grokToken(token)}` },
+            body: JSON.stringify(xaiCompactBody(expandCompactionCapsules(bodyObj), route.realModel)),
+          })
+          : undefined;
+      const started = Date.now();
+      if (upstreamCompact) {
         try {
-          const upstreamRes = await fetch(`${CODEX_URL}/compact`, { method: 'POST', headers: fwd, body: rawBody });
-          res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
-          res.end(Buffer.from(await upstreamRes.arrayBuffer()));
+          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(upstreamCompact(cred.token), undefined, {
+            onAuthRefresh: async () => {
+              const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+              return fresh ? upstreamCompact(fresh.token) : null;
+            },
+          });
+          noteUpstreamResult(targetAccount, provider, upstreamRes.status, upstreamRes.headers, errText);
+          stats.recordRequest({ account: targetAccount, provider, model: route.realModel, source: 'codex', stream: false, status: upstreamRes.ok ? 'ok' : 'upstream_error', httpStatus: upstreamRes.status, durationMs: Date.now() - started });
+          if (errText != null) {
+            res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
+            res.end(errText);
+          } else {
+            await pipeUpstreamResponse(upstreamRes, res, () => false);
+          }
         } catch (e: any) {
-          res.writeHead(502, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'compact upstream failed', message: e?.message || String(e) }));
+          sendJson(res, 502, { error: 'compact upstream failed', message: e?.message || String(e) });
         }
         return;
       }
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'compact not supported for this backend' }));
+      const local = await runLocalCompaction(bodyObj, targetAccount, route.realModel, req.headers);
+      if (!local.ok) {
+        res.writeHead(local.status, { 'Content-Type': 'application/json' });
+        res.end(local.errText);
+        return;
+      }
+      sendJson(res, 200, compactionResponse(route.realModel, local.capsule, local.usage));
       return;
     }
 
-    const isCountTokens = req.method === 'POST' && /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath);
-    if (isCountTokens) {
+    const countTokensMatch = req.method === 'POST' && (
+      /\/(v1\/)?messages\/count_tokens\/?$/.test(urlPath)
+      || /\/(v1beta\/)?models\/[^/]+:countTokens\/?$/.test(urlPath)
+    );
+    if (countTokensMatch) {
+      const gemini = urlPath.includes(':countTokens');
       const rawBody = await readBody(req);
       let bodyObj: any = {};
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
-      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
-      const { route, targetAccount, cred } = await resolveTarget(opts, bodyObj.model || '', headerProfile);
-      // Claude-family backend answers count_tokens for real on the same wire.
-      if (cred && wireFamilyForProvider(cred.provider) === 'messages') {
-        const buildCountReq = (token: string) => rewritePassthrough(cred.provider, {
-          path: urlPath, body: bodyObj, cred: token, model: route.realModel,
-          agentHeaders: req.headers,
-        });
-        const up = buildCountReq(cred.token);
+      const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
+      const requested = gemini ? pathModel : bodyObj.model || '';
+      const counted = await resolveTarget(opts, requested, headerProfile);
+      const { route, targetAccount, cred } = counted;
+      if (isUnknownTarget(counted, headerProfile, opts)) {
+        sendUnknownModel(res, urlPath, requested);
+        return;
+      }
+      const family = cred ? wireFamilyForProvider(cred.provider) : undefined;
+      // Same-wire backends answer count_tokens for real.
+      const upstreamCount = !cred ? undefined
+        : !gemini && family === 'messages'
+          ? (token: string) => rewritePassthrough(cred.provider, { path: urlPath, body: bodyObj, cred: token, model: route.realModel, agentHeaders: req.headers })
+          : gemini && family === 'generateContent' && !agyOAuthFromCred(cred.token)
+            ? (token: string) => ({
+              url: `${AGY_API_BASE}/v1beta/models/${encodeURIComponent(route.realModel)}:countTokens`,
+              headers: { 'Content-Type': 'application/json', ...agyAuthHeaders(token) },
+              body: JSON.stringify(bodyObj),
+            })
+            : undefined;
+      if (cred && upstreamCount) {
+        const up = upstreamCount(cred.token);
         if (up) {
           try {
             const { res: upstreamRes } = await fetchUpstreamWithRetry(up, pickBackend(cred.provider.toLowerCase()) ?? undefined, {
               // L1: a 401 can be a stale OAuth token — force-refresh and retry once.
               onAuthRefresh: async () => {
                 const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-                return fresh ? buildCountReq(fresh.token) : null;
+                return fresh ? upstreamCount(fresh.token) ?? null : null;
               },
             });
-            noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
+            noteUpstreamResult(targetAccount, cred.provider, upstreamRes.status, upstreamRes.headers);
             if (upstreamRes.ok) {
               dlog(`[gateway:${reqId}] count_tokens -> upstream passthrough ${upstreamRes.status}`);
               await pipeUpstreamResponse(upstreamRes, res, () => false);
@@ -566,8 +756,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
         }
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ input_tokens: estimateAnthropicInputTokens(rawBody) }));
+      const estimate = gemini ? estimateGeminiInputTokens(bodyObj) : estimateAnthropicInputTokens(rawBody);
+      sendJson(res, 200, gemini ? { totalTokens: estimate } : { input_tokens: estimate });
       return;
     }
 
@@ -596,247 +786,385 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const rawBody = await readBody(req);
       let body: any = {};
       try { body = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+      const gcfg = getGatewayConfig();
 
-      const headerProfile = (req.headers['x-asx-profile'] as string) || (req.headers['x-profile'] as string);
       // agy/gemini carries the model in the URL path, not body.model.
       const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
       const requestedModel = body.model || pathModel;
-      const { route, targetAccount, cred } = await resolveTarget(opts, requestedModel, headerProfile);
-
-      if (!cred) {
-        requestActivity.setRequester(targetAccount, null);
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>`,
-        }));
+      const first = await resolveTarget(opts, requestedModel, headerProfile);
+      if (isUnknownTarget(first, headerProfile, opts)) {
+        sendUnknownModel(res, urlPath, requestedModel);
+        requestActivity.fail(gcfg.routing.unknownModelStatus);
         return;
       }
-
-      body.model = route.realModel;
+      const { route } = first;
 
       const sourceProvider = detectSourceProvider(urlPath, req);
-      const targetProvider = cred.provider.toLowerCase();
-      requestActivity.setRequester(targetAccount, targetProvider);
-
-      // Same wire family on both ends → rewrite auth/model and pipe bytes through;
-      // COMMON transcode runs only when the families differ.
       const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(sourceProvider);
-      const targetFamily = wireFamilyForProvider(targetProvider);
-      const reqStartedAt = Date.now();
-      const finishRequest = (
-        usage: CommonUsage,
-        status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error',
-        extra?: { httpStatus?: number; stream?: boolean; error?: string },
-      ) => {
-        if (status === 'error' || status === 'upstream_error') requestActivity.fail(extra?.httpStatus);
-        stats.recordRequest({
-          account: targetAccount, provider: targetProvider, model: route.realModel,
-          source: sourceProvider, stream: extra?.stream, status,
-          httpStatus: extra?.httpStatus, durationMs: Date.now() - reqStartedAt,
-          input: usage.input, output: usage.output, cached: usage.cached, reasoning: usage.reasoning,
-          error: extra?.error,
-        });
-      };
-      // The wire family actually used upstream: normally the shared family,
-      // or the source family when the provider serves it as a secondary
-      // surface (e.g. grok's /v1/responses for server-side web_search).
-      const passthroughFamily = sameWireFamily(sourceFamily, targetFamily)
-        ? sourceFamily
-        : providerServesFamily(targetProvider, sourceFamily) ? sourceFamily : undefined;
-      if (passthroughFamily) {
-        const buildPassthrough = (token: string) => rewritePassthrough(targetProvider, {
-          path: urlPath, body, cred: token, model: route.realModel,
-          agentHeaders: req.headers,
-        });
-        const up = buildPassthrough(cred.token);
-        if (up) {
-          dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${route.realModel})`);
-          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined, {
-            // L1: a claude-family 401 can be a stale OAuth token — force-refresh
-            // the account credential once and retry with a rebuilt request.
-            onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
-              ? async () => {
-                  const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-                  return fresh ? buildPassthrough(fresh.token) : null;
-                }
-              : undefined,
-          });
-          if (targetFamily === 'messages') noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
-          dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
-          const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
-          if (upstreamRes.ok && errText == null) {
-            let usage = newUsageAcc();
-            await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
-              family: passthroughFamily,
-              onUsage: (u) => { usage = mergeUsage(usage, u); },
-              onError: () => requestActivity.fail(),
-              unwrapDataKey: up.unwrapDataKey,
-            });
-            finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
-              httpStatus: upstreamRes.status, stream: body?.stream !== false,
-            });
-            return;
-          }
-          try { await upstreamRes.body?.cancel(); } catch {}
-          if (transient) {
-            dlog(`[gateway:${reqId}] passthrough ${upstreamRes.status} — COMMON fallback`);
-          } else {
-            finishRequest(newUsageAcc(), 'upstream_error', {
-              httpStatus: upstreamRes.status, stream: body?.stream !== false, error: (errText || '').slice(0, 300),
-            });
-            res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
-            res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
-            return;
-          }
-        } else {
-          dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
-        }
-      }
+      // `model(high)` suffix beats whatever the body says (CLIProxyAPI semantics).
+      if (route.thinking) body = applyThinkingOverride(body, sourceFamily, route.thinking, route.realModel);
+      if (sourceFamily === 'responses') body = expandCompactionCapsules(body);
+      const clientBody = body;
 
-      const agent = pickAgent(sourceProvider);
-      const backend = pickBackend(targetProvider);
-
-      if (!agent || !backend) {
-        const status = backend ? 500 : 400;
-        res.writeHead(status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          error: backend
-            ? `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}`
-            : `Provider '${targetProvider}' is not a routable inference backend`,
+      // Candidate accounts: one for pinned requests; for a bare / aliased model the
+      // selector orders every account serving it (strategy, affinity, cooldowns).
+      type Attempt = { account: string; realModel: string; cred?: GatewayCredential | null };
+      let attempts: Attempt[] = [{ account: first.targetAccount, realModel: route.realModel, cred: first.cred }];
+      const affinityKey = gcfg.routing.sessionAffinity.enabled ? sessionAffinityKey(req.headers, body) : undefined;
+      if (!route.pinned && !headerProfile && (route.candidates?.length ?? 0) > 1) {
+        const decoration = route.realModel.startsWith(route.candidates![0].realModel)
+          ? route.realModel.slice(route.candidates![0].realModel.length) : '';
+        const ordered = orderCandidates(route.candidates!, { cfg: gcfg, key: requestedModel, affinityKey });
+        const cap = gcfg.retry.requestRetry > 0
+          ? Math.min(ordered.length, 1 + gcfg.retry.requestRetry, gcfg.retry.maxRetryAccounts || ordered.length)
+          : 1;
+        attempts = ordered.slice(0, cap).map((c) => ({
+          account: c.accountName,
+          realModel: `${c.realModel}${decoration}`,
+          ...(c.accountName === first.targetAccount ? { cred: first.cred } : {}),
         }));
-        return;
       }
 
-      const common = agent.parseRequest(urlPath, body);
-      common.sourceFamily = sourceFamily;
-      const up = backend.buildRequest(common, cred.token);
+      for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
+        const attempt = attempts[attemptIdx];
+        const lastAttempt = attemptIdx === attempts.length - 1;
+        const targetAccount = attempt.account;
+        const realModel = attempt.realModel;
+        const cred = attempt.cred !== undefined ? attempt.cred : await getGatewayCredential(opts, targetAccount);
 
-      dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
-
-      const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, backend, {
-        // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
-        // agy OAuth gets the same treatment (expired access token → refresh → retry).
-        onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
-          ? async () => {
-              const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-              return fresh ? backend.buildRequest(common, fresh.token) : null;
-            }
-          : undefined,
-      });
-      if (targetFamily === 'messages') noteClaudeRateLimit(targetAccount, upstreamRes.status, upstreamRes.headers);
-
-      const ctx: StreamCtx = {
-        id: 'chatcmpl-asx-' + reqId,
-        created: Math.floor(Date.now() / 1000),
-        model: common.model,
-        first: true,
-        toolNamespaces: common.toolNamespaces,
-        customTools: new Set((common.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name)),
-      };
-
-      if (!upstreamRes.ok || errText != null) {
-        const detail = (errText ?? '').slice(0, 300);
-        finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
-        const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
-        if (common.stream) {
-          res.writeHead(200, agent.streamHeaders());
-          res.write(agent.formatStreamChunk({ type: 'text', text: msg }, ctx));
-          res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
-          res.end();
-        } else {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(agent.formatResponse({ text: msg }, common)));
+        if (!cred) {
+          if (!lastAttempt) continue;
+          requestActivity.setRequester(targetAccount, null);
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>`,
+          }));
+          return;
         }
-        return;
-      }
 
-      if (common.stream) {
-        res.writeHead(200, agent.streamHeaders());
-        let sawDone = false;
-        let sawError = false;
-        let lastError = '';
-        let terminated = false;
-        let usage = newUsageAcc();
-        const tools = toolAccumulator(common.tools);
-        // Honor downstream socket backpressure so a slow/stalled client pauses
-        // upstream reads instead of the gateway buffering the whole stream.
-        // Also resolve on close/error — a dead client must not wedge the loop.
-        const writeChunk = (data: string | Buffer) => {
-          if (res.write(data)) return;
-          return new Promise<void>((resolve) => {
-            const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
-            res.once('drain', done); res.once('close', done); res.once('error', done);
+        body = { ...clientBody, model: realModel };
+
+        const targetProvider = cred.provider.toLowerCase();
+        requestActivity.setRequester(targetAccount, targetProvider);
+        if (affinityKey && attemptIdx > 0) bindAffinity(affinityKey, targetAccount, gcfg.routing.sessionAffinity.ttlSeconds);
+
+        // Same wire family on both ends → rewrite auth/model and pipe bytes through;
+        // COMMON transcode runs only when the families differ.
+        const targetFamily = wireFamilyForProvider(targetProvider);
+        const reqStartedAt = Date.now();
+        const finishRequest = (
+          usage: CommonUsage,
+          status: 'ok' | 'upstream_error' | 'client_cancelled' | 'error',
+          extra?: { httpStatus?: number; stream?: boolean; error?: string },
+        ) => {
+          if (status === 'error' || status === 'upstream_error') requestActivity.fail(extra?.httpStatus);
+          stats.recordRequest({
+            account: targetAccount, provider: targetProvider, model: realModel,
+            source: sourceProvider, stream: extra?.stream, status,
+            httpStatus: extra?.httpStatus, durationMs: Date.now() - reqStartedAt,
+            input: usage.input, output: usage.output, cached: usage.cached, reasoning: usage.reasoning,
+            error: extra?.error,
           });
         };
-        const flush = async () => { for (const t of tools.list()) await writeChunk(agent.formatStreamChunk(t, ctx)); tools.clear(); };
-        try {
-          await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
-            if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
-            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
-            if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
-            if (ev.type === 'done' || ev.type === 'error') {
-              // One terminal frame ends the agent stream — upstreams that emit an
-              // error followed by done must not double the finish/[DONE] frames.
-              if (terminated) return;
-              terminated = true;
-              await flush();
-              sawDone = true;
+        const retryableStatus = (s: number) => s === 408 || s === 429 || (s >= 500 && s <= 599);
+        const payloadTarget = (wire: string | undefined) => ({
+          model: splitModelDecoration(realModel).base, upstreamWire: wire, clientWire: sourceFamily,
+        });
+
+        // Inline compaction_trigger on a backend without native compaction:
+        // summarize locally and answer with a compaction item.
+        if (sourceFamily === 'responses' && targetProvider !== 'codex' && hasCompactionTrigger(body)) {
+          const local = await runLocalCompaction(body, targetAccount, realModel, req.headers);
+          if (!local.ok) {
+            finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: local.status, stream: body.stream !== false, error: local.errText.slice(0, 300) });
+            res.writeHead(local.status, { 'Content-Type': 'application/json' });
+            res.end(local.errText);
+            return;
+          }
+          if (body.stream === false) {
+            const r = compactionResponse(realModel, local.capsule, local.usage);
+            sendJson(res, 200, { ...r, object: 'response' });
+          } else {
+            res.writeHead(200, sseHeaders());
+            for (const frame of compactionStreamFrames(realModel, local.capsule, local.usage)) res.write(frame);
+            res.end();
+          }
+          finishRequest({ input: local.usage.input, output: local.usage.output }, 'ok', { httpStatus: 200, stream: body.stream !== false });
+          return;
+        }
+
+        // The wire family actually used upstream: normally the shared family,
+        // or the source family when the provider serves it as a secondary
+        // surface (e.g. grok's /v1/responses for server-side web_search).
+        const passthroughFamily = sameWireFamily(sourceFamily, targetFamily)
+          ? sourceFamily
+          : providerServesFamily(targetProvider, sourceFamily) ? sourceFamily : undefined;
+        if (passthroughFamily) {
+          const buildPassthrough = (token: string) => {
+            const built = rewritePassthrough(targetProvider, {
+              path: urlPath, body, cred: token, model: realModel,
+              agentHeaders: req.headers,
+            });
+            return built ? { ...built, body: applyPayloadRules(built.body, gcfg, payloadTarget(passthroughFamily), clientBody) } : undefined;
+          };
+          const up = buildPassthrough(cred.token);
+          if (up) {
+            dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${realModel})`);
+            const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined, {
+              ...(lastAttempt ? {} : { retries: 1 }),
+              // L1: a claude-family 401 can be a stale OAuth token — force-refresh
+              // the account credential once and retry with a rebuilt request.
+              onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
+                ? async () => {
+                    const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+                    return fresh ? buildPassthrough(fresh.token) : null;
+                  }
+                : undefined,
+            });
+            noteUpstreamResult(targetAccount, targetProvider, upstreamRes.status, upstreamRes.headers, errText);
+            dlog(`[gateway:${reqId}] upstream ${up.url} -> ${upstreamRes.status}`);
+            const transient = upstreamRes.status === 429 || (upstreamRes.status >= 500 && upstreamRes.status <= 504);
+            if (upstreamRes.ok && errText == null) {
+              let usage = newUsageAcc();
+              await pipeUpstreamResponse(upstreamRes, res, () => clientClosed, {
+                family: passthroughFamily,
+                onUsage: (u) => { usage = mergeUsage(usage, u); },
+                onError: () => requestActivity.fail(),
+                unwrapDataKey: up.unwrapDataKey,
+                keepaliveMs: gcfg.streaming.keepaliveSeconds * 1000,
+              });
+              finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
+                httpStatus: upstreamRes.status, stream: body?.stream !== false,
+              });
+              return;
             }
-            await writeChunk(agent.formatStreamChunk(ev, ctx));
-          }, { isCancelled: () => clientClosed });
-          await flush();
-          if (!sawDone && !clientClosed) {
-            await writeChunk(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
-            await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
+            try { await upstreamRes.body?.cancel(); } catch {}
+            if (!lastAttempt && retryableStatus(upstreamRes.status)) {
+              dlog(`[gateway:${reqId}] ${targetAccount} ${upstreamRes.status} — trying next account`);
+              continue;
+            }
+            if (transient) {
+              dlog(`[gateway:${reqId}] passthrough ${upstreamRes.status} — COMMON fallback`);
+            } else {
+              finishRequest(newUsageAcc(), 'upstream_error', {
+                httpStatus: upstreamRes.status, stream: body?.stream !== false, error: (errText || '').slice(0, 300),
+              });
+              res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+              res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+              return;
+            }
+          } else {
+            dlog(`[gateway:${reqId}] passthrough unavailable — COMMON fallback`);
           }
-        } catch (streamErr: any) {
-          requestActivity.fail();
-          sawError = true;
-          if (!clientClosed) {
-            try {
-              await flush();
-              await writeChunk(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
+        }
+
+        const agent = pickAgent(sourceProvider);
+        const backend = pickBackend(targetProvider);
+
+        if (!agent || !backend) {
+          const status = backend ? 500 : 400;
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: backend
+              ? `Adapter resolution failed: agent=${sourceProvider}, backend=${targetProvider}`
+              : `Provider '${targetProvider}' is not a routable inference backend`,
+          }));
+          return;
+        }
+
+        const common = agent.parseRequest(urlPath, body);
+        common.sourceFamily = sourceFamily;
+        const buildCommon = (token: string) => {
+          const built = backend.buildRequest(common, token);
+          return { ...built, body: applyPayloadRules(built.body, gcfg, payloadTarget(targetFamily), clientBody) };
+        };
+        let up = buildCommon(cred.token);
+
+        dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
+
+        const fetchCommon = () => fetchUpstreamWithRetry(up, backend, {
+          ...(lastAttempt ? {} : { retries: 1 }),
+          // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
+          // agy OAuth gets the same treatment (expired access token → refresh → retry).
+          onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
+            ? async () => {
+                const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
+                return fresh ? buildCommon(fresh.token) : null;
+              }
+            : undefined,
+        });
+        let { res: upstreamRes, errText } = await fetchCommon();
+        noteUpstreamResult(targetAccount, targetProvider, upstreamRes.status, upstreamRes.headers, errText);
+
+        const ctx: StreamCtx = {
+          id: 'chatcmpl-asx-' + reqId,
+          created: Math.floor(Date.now() / 1000),
+          model: common.model,
+          first: true,
+          toolNamespaces: common.toolNamespaces,
+          customTools: new Set((common.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name)),
+        };
+
+        if (!upstreamRes.ok || errText != null) {
+          if (!lastAttempt && retryableStatus(upstreamRes.status)) {
+            try { await upstreamRes.body?.cancel(); } catch {}
+            dlog(`[gateway:${reqId}] ${targetAccount} ${upstreamRes.status} — trying next account`);
+            continue;
+          }
+          const detail = (errText ?? '').slice(0, 300);
+          finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
+          const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
+          if (common.stream) {
+            res.writeHead(200, agent.streamHeaders());
+            res.write(agent.formatStreamChunk({ type: 'text', text: msg }, ctx));
+            res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+            res.end();
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(agent.formatResponse({ text: msg }, common)));
+          }
+          return;
+        }
+
+        if (common.stream) {
+          res.writeHead(200, agent.streamHeaders());
+          let sawDone = false;
+          let sawError = false;
+          let lastError = '';
+          let terminated = false;
+          let usage = newUsageAcc();
+          let wroteAny = false;
+          let lastWriteAt = Date.now();
+          const tools = toolAccumulator(common.tools);
+          // Honor downstream socket backpressure so a slow/stalled client pauses
+          // upstream reads instead of the gateway buffering the whole stream.
+          // Also resolve on close/error — a dead client must not wedge the loop.
+          const writeChunk = (data: string | Buffer) => {
+            if (data.length) { wroteAny = true; lastWriteAt = Date.now(); }
+            if (res.write(data)) return;
+            return new Promise<void>((resolve) => {
+              const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
+              res.once('drain', done); res.once('close', done); res.once('error', done);
+            });
+          };
+          // SSE comment keepalive once the stream is open (never before the first
+          // event — a bootstrap retry must still be possible).
+          const keepaliveMs = gcfg.streaming.keepaliveSeconds * 1000;
+          const keepalive = keepaliveMs > 0 && agent.streamHeaders()['Content-Type']?.includes('event-stream')
+            ? setInterval(() => {
+                if (wroteAny && !clientClosed && Date.now() - lastWriteAt >= keepaliveMs) {
+                  try { res.write(': keep-alive\n\n'); lastWriteAt = Date.now(); } catch {}
+                }
+              }, Math.max(250, Math.min(keepaliveMs, 1000)))
+            : undefined;
+          const flush = async () => { for (const t of tools.list()) await writeChunk(agent.formatStreamChunk(t, ctx)); tools.clear(); };
+          let bootstrapLeft = gcfg.streaming.bootstrapRetries;
+          try {
+            for (;;) {
+              let threw: any;
+              try {
+                await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
+                  if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
+                  if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
+                  if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
+                  if (ev.type === 'done' || ev.type === 'error') {
+                    // One terminal frame ends the agent stream — upstreams that emit an
+                    // error followed by done must not double the finish/[DONE] frames.
+                    if (terminated) return;
+                    terminated = true;
+                    await flush();
+                    sawDone = true;
+                  }
+                  await writeChunk(agent.formatStreamChunk(ev, ctx));
+                }, { isCancelled: () => clientClosed });
+              } catch (e) {
+                threw = e;
+              }
+              // Upstream died before the first event reached the client: re-run the
+              // upstream call instead of surfacing an empty/broken stream.
+              if (!wroteAny && !sawDone && !clientClosed && tools.list().length === 0 && bootstrapLeft > 0) {
+                bootstrapLeft--;
+                sawError = false;
+                lastError = '';
+                dlog(`[gateway:${reqId}] stream ended before first event — bootstrap retry (${bootstrapLeft} left)`);
+                try { await upstreamRes.body?.cancel(); } catch {}
+                up = buildCommon(cred.token);
+                ({ res: upstreamRes, errText } = await fetchCommon());
+                if (!upstreamRes.ok || errText != null) { threw = new Error(`upstream ${upstreamRes.status}: ${(errText || '').slice(0, 200)}`); }
+                else continue;
+              }
+              if (threw) throw threw;
+              break;
+            }
+            await flush();
+            if (!sawDone && !clientClosed) {
+              await writeChunk(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
               await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
-            } catch {}
+            }
+          } catch (streamErr: any) {
+            requestActivity.fail();
+            sawError = true;
+            if (!clientClosed) {
+              try {
+                await flush();
+                await writeChunk(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
+                await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
+              } catch {}
+            }
+          } finally {
+            if (keepalive) clearInterval(keepalive);
+            try { await upstreamRes.body?.cancel(); } catch {}
+            if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
+            try { res.end(); } catch {}
+            finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : sawDone ? 'ok' : 'error', {
+              httpStatus: upstreamRes.status, stream: true, error: lastError || undefined,
+            });
           }
-        } finally {
-          try { await upstreamRes.body?.cancel(); } catch {}
-          if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
-          try { res.end(); } catch {}
-          finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : sawDone ? 'ok' : 'error', {
-            httpStatus: upstreamRes.status, stream: true, error: lastError || undefined,
-          });
+        } else {
+          let text = '';
+          let finishReason: string | undefined;
+          let sawError = false;
+          let lastError = '';
+          let usage = newUsageAcc();
+          const tools = toolAccumulator(common.tools);
+          // Non-stream keepalive: commit 200 + JSON early and trickle whitespace
+          // (JSON ignores leading blanks) so idle proxies don't cut a long turn.
+          const nsKeepaliveMs = gcfg.streaming.nonStreamKeepaliveSeconds * 1000;
+          const nsKeepalive = nsKeepaliveMs > 0
+            ? setInterval(() => {
+                if (clientClosed) return;
+                try {
+                  if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.write('\n');
+                } catch {}
+              }, nsKeepaliveMs)
+            : undefined;
+          try {
+            await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+              if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
+              if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
+              if (ev.type === 'text') text += ev.text;
+              else if (ev.type === 'error') text += ev.message;
+              else if (ev.type === 'tool_call_delta') tools.push(ev);
+              else if (ev.type === 'done') finishReason = ev.finishReason;
+            }, { isCancelled: () => clientClosed });
+          } catch (streamErr: any) {
+            requestActivity.fail();
+            sawError = true;
+            if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
+          } finally {
+            if (nsKeepalive) clearInterval(nsKeepalive);
+            try { await upstreamRes.body?.cancel(); } catch {}
+            if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
+            finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : 'ok', {
+              httpStatus: upstreamRes.status, stream: false, error: lastError || undefined,
+            });
+          }
+          const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
+          if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
         }
-      } else {
-        let text = '';
-        let finishReason: string | undefined;
-        let sawError = false;
-        let lastError = '';
-        let usage = newUsageAcc();
-        const tools = toolAccumulator(common.tools);
-        try {
-          await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
-            if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
-            if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
-            if (ev.type === 'text') text += ev.text;
-            else if (ev.type === 'error') text += ev.message;
-            else if (ev.type === 'tool_call_delta') tools.push(ev);
-            else if (ev.type === 'done') finishReason = ev.finishReason;
-          }, { isCancelled: () => clientClosed });
-        } catch (streamErr: any) {
-          requestActivity.fail();
-          sawError = true;
-          if (!clientClosed) text += `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}`;
-        } finally {
-          try { await upstreamRes.body?.cancel(); } catch {}
-          if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
-          finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : 'ok', {
-            httpStatus: upstreamRes.status, stream: false, error: lastError || undefined,
-          });
-        }
-        const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
+        return;
       }
     } catch (err: any) {
       requestActivity.fail();
@@ -851,6 +1179,54 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     } finally {
       requestActivity.finish(clientClosed);
     }
+  });
+
+  // Local summarization turn for backends without native compaction: a loopback
+  // non-stream /v1/responses call pinned to the resolved account, so whatever
+  // passthrough / COMMON path that backend needs is reused as-is.
+  async function runLocalCompaction(
+    body: any,
+    account: string,
+    realModel: string,
+    headers: http.IncomingHttpHeaders,
+  ): Promise<{ ok: true; capsule: string; usage: { input: number; output: number } } | { ok: false; status: number; errText: string }> {
+    const summaryReq = { ...buildSummaryRequest(body), model: realModel };
+    try {
+      const r = await fetch(`http://127.0.0.1:${selfPort}/v1/responses`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [INTERNAL_HEADER]: INTERNAL_TOKEN,
+          'x-asx-profile': account,
+          ...(typeof headers['user-agent'] === 'string' ? { 'user-agent': headers['user-agent'] } : {}),
+        },
+        body: JSON.stringify(summaryReq),
+      });
+      const text = await r.text();
+      if (!r.ok) return { ok: false, status: r.status, errText: text };
+      let payload: any = {};
+      try { payload = JSON.parse(text); } catch {}
+      const summary = extractSummaryText(payload).trim();
+      if (!summary || /^\[asx-gateway\] backend .* error/.test(summary)) {
+        return { ok: false, status: 502, errText: JSON.stringify({ error: { message: summary || 'compaction summary was empty', type: 'upstream_error' } }) };
+      }
+      const usage = { input: Number(payload?.usage?.input_tokens) || 0, output: Number(payload?.usage?.output_tokens) || 0 };
+      return { ok: true, capsule: sealCapsule({ summary, model: realModel, account }), usage };
+    } catch (e: any) {
+      return { ok: false, status: 502, errText: JSON.stringify({ error: { message: `compaction failed: ${e?.message || e}`, type: 'upstream_error' } }) };
+    }
+  }
+
+  let selfPort = port;
+
+  // Responses websocket (GET /v1/responses upgrade) and realtime websockets.
+  attachWebsocketHandlers(server, {
+    selfUrl: () => `http://127.0.0.1:${selfPort}`,
+    authorize: (req) => {
+      const keys = getGatewayConfig().apiKeys;
+      return checkInboundAuth(req, keys);
+    },
+    getCredential: (a, f) => getGatewayCredential(opts, a, f),
   });
 
   // Keep harness sockets alive between turns — Node's 5s default closes them,
@@ -875,6 +1251,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     server.listen(port, host, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      selfPort = actualPort;
       const url = `http://${host}:${actualPort}`;
       resolve({
         port: actualPort,
