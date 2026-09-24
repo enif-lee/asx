@@ -16,6 +16,7 @@ export interface WebsocketDeps {
   selfUrl: () => string;
   authorize: (req: http.IncomingMessage) => AuthResult;
   getCredential: (account: string, forceRefresh?: boolean) => Promise<{ token: string; provider: string } | null>;
+  listAccounts: () => Array<{ name: string; provider: string }>;
 }
 
 const MAX_PAYLOAD = 64 * 1024 * 1024;

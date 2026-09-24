@@ -36,7 +36,7 @@ import {
 import { sseHeaders } from '../proxy/adapters/util.js';
 import { AGY_API_BASE, agyAuthHeaders } from '../proxy/adapters/agy.js';
 import { grokToken } from '../proxy/adapters/grok.js';
-import { tryHandleMedia } from './media.js';
+import { isImageOnlyModel, realtimeSecretAccount, tryHandleMedia } from './media.js';
 import { attachWebsocketHandlers } from './responses-ws.js';
 import { normalizeInferencePath } from './paths.js';
 export { normalizeInferencePath } from './paths.js';
@@ -70,6 +70,8 @@ export interface GatewayServerOptions {
   getCredential?: (accountName: string) => Promise<GatewayCredential | null>;
   /** Stats backend override (tests). Defaults to the shared sqlite manager. */
   stats?: GatewayStatsManager;
+  /** Account list override for provider-scoped surfaces (media, alpha search). */
+  listAccounts?: () => Array<{ name: string; provider: string }>;
 }
 
 export interface GatewayHandle {
@@ -201,8 +203,8 @@ function codexForwardHeaders(token: string, agentHeaders: http.IncomingHttpHeade
 }
 
 /** Profile header when it names an account of that provider, else the first such account. */
-export function pickProviderAccount(provider: string, headerProfile?: string): string | undefined {
-  const accounts = listAccounts().filter((a) => normalizeProvider(a.provider) === provider);
+export function pickProviderAccount(provider: string, headerProfile?: string, list: () => Array<{ name: string; provider: string }> = listAccounts): string | undefined {
+  const accounts = list().filter((a) => normalizeProvider(a.provider) === provider);
   return accounts.find((a) => a.name === headerProfile)?.name ?? accounts[0]?.name;
 }
 
@@ -293,7 +295,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // Inbound API keys (gateway.json apiKeys; empty = localhost trust as before).
     const inboundKeys = getGatewayConfig().apiKeys;
-    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath)) {
+    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)) {
       const auth = checkInboundAuth(req, inboundKeys);
       if (!auth.ok) {
         dlog(`[gateway:${reqId}] ${auth.message} for ${req.method} ${urlPath}`);
@@ -613,7 +615,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // Codex web search (POST /v1/alpha/search, /backend-api/codex/alpha/search).
     if (req.method === 'POST' && /^\/(v1\/)?alpha\/search\/?$/.test(urlPath)) {
       const rawBody = await readBody(req);
-      const account = pickProviderAccount('codex', headerProfile);
+      const account = pickProviderAccount('codex', headerProfile, opts.listAccounts);
       const cred = account ? await getGatewayCredential(opts, account) : null;
       if (!account || !cred) {
         sendJson(res, 400, { error: { message: 'alpha search requires a codex account', type: 'invalid_request_error', code: 'unsupported_backend' } });
@@ -791,6 +793,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       // agy/gemini carries the model in the URL path, not body.model.
       const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
       const requestedModel = body.model || pathModel;
+      if (isImageOnlyModel(requestedModel)) {
+        sendJson(res, 503, { error: { message: `model ${requestedModel} is only supported on /v1/images/generations and /v1/images/edits`, type: 'invalid_request_error', code: 'model_not_supported' } });
+        requestActivity.fail(503);
+        return;
+      }
       const first = await resolveTarget(opts, requestedModel, headerProfile);
       if (isUnknownTarget(first, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, requestedModel);
@@ -1224,9 +1231,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     selfUrl: () => `http://127.0.0.1:${selfPort}`,
     authorize: (req) => {
       const keys = getGatewayConfig().apiKeys;
+      if (realtimeSecretAccount(req, (req.url || '').split('?')[0])) return { ok: true };
       return checkInboundAuth(req, keys);
     },
     getCredential: (a, f) => getGatewayCredential(opts, a, f),
+    listAccounts: () => (opts.listAccounts ?? listAccounts)(),
   });
 
   // Keep harness sockets alive between turns — Node's 5s default closes them,
