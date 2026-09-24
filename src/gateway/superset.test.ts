@@ -177,6 +177,20 @@ describe('CLIProxyAPI-superset inference surface', () => {
     expect(text).toContain('"type":"compaction"');
   });
 
+  it('answers Gemini streamGenerateContent without alt=sse as a JSON array', async () => {
+    const g = await start((url) => {
+      if (url.includes('codex/responses')) return new Response(codexSse('hi there'), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }, async () => ({ provider: 'codex', token: CODEX_CRED }));
+    const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] });
+    const plain = await fetch(`${g.url}/v1beta/models/personal.codex--gpt-5.5:streamGenerateContent`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    expect(plain.headers.get('content-type')).toContain('application/json');
+    const arr = JSON.parse(await plain.text());
+    expect(Array.isArray(arr)).toBe(true);
+    expect(JSON.stringify(arr)).toContain('hi there');
+    const sse = await fetch(`${g.url}/v1beta/models/personal.codex--gpt-5.5:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    expect(await sse.text()).toMatch(/^data: /);
+  });
+
   it('runs a Responses websocket turn and merges the follow-up', async () => {
     const bodies: any[] = [];
     const g = await start((url, init) => {

@@ -63,6 +63,7 @@ const cases = [
   // gemini
   { id: 'gemini.generate', tag: 'gemini', method: 'POST', path: () => `/v1beta/models/${encodeURIComponent(M.gemini)}:generateContent`, body: () => ({ contents: [{ role: 'user', parts: [{ text: SAY }] }] }), shape: ['candidates.0.content'] },
   { id: 'gemini.stream-sse', tag: 'gemini', method: 'POST', path: () => `/v1beta/models/${encodeURIComponent(M.gemini)}:streamGenerateContent?alt=sse`, body: () => ({ contents: [{ role: 'user', parts: [{ text: SAY }] }] }), stream: 'data:' },
+  { id: 'gemini.stream-array', tag: 'gemini', method: 'POST', path: () => `/v1beta/models/${encodeURIComponent(M.gemini)}:streamGenerateContent`, body: () => ({ contents: [{ role: 'user', parts: [{ text: SAY }] }] }), shape: ['0.candidates'] },
   { id: 'gemini.countTokens', tag: 'gemini', method: 'POST', path: () => `/v1beta/models/${encodeURIComponent(M.gemini)}:countTokens`, body: () => ({ contents: [{ role: 'user', parts: [{ text: SAY }] }] }), shape: ['totalTokens'] },
   // naming
   { id: 'naming.paren-level', tag: 'naming', method: 'POST', path: '/v1/chat/completions', body: () => ({ model: `${M.chat}(low)`, messages: [{ role: 'user', content: SAY }] }), shape: ['choices.0.message'] },

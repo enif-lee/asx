@@ -9,7 +9,7 @@ import {
   toolAccumulator,
 } from '../proxy/server.js';
 import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily, providerServesFamily } from '../proxy/wire-family.js';
-import { rewritePassthrough, pipeUpstreamResponse } from '../proxy/passthrough.js';
+import { rewritePassthrough, pipeUpstreamResponse, createSseToJsonArray } from '../proxy/passthrough.js';
 import { agyOAuthFromCred } from '../proxy/agy-codeassist.js';
 import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { prewarmProviderOrigins } from '../proxy/http-transport.js';
@@ -831,6 +831,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       }
       const { route } = first;
 
+      // Gemini streamGenerateContent without ?alt=sse (or $alt) expects a JSON array stream.
+      const geminiJsonArray = /:streamGenerateContent/i.test(urlPath) && (() => {
+        const q = new URL(rawUrl || '/', 'http://127.0.0.1').searchParams;
+        return (q.get('alt') ?? q.get('$alt') ?? '') !== 'sse';
+      })();
       const sourceProvider = detectSourceProvider(urlPath, req);
       const sourceFamily = wireFamilyForPath(urlPath) ?? wireFamilyForProvider(sourceProvider);
       // `model(high)` suffix beats whatever the body says (CLIProxyAPI semantics).
@@ -953,6 +958,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
                 onError: () => requestActivity.fail(),
                 unwrapDataKey: up.unwrapDataKey,
                 keepaliveMs: gcfg.streaming.keepaliveSeconds * 1000,
+                sseToJsonArray: geminiJsonArray,
               });
               finishRequest(usage, clientClosed ? 'client_cancelled' : 'ok', {
                 httpStatus: upstreamRes.status, stream: body?.stream !== false,
@@ -1036,9 +1042,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
           const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
           if (common.stream) {
-            res.writeHead(200, agent.streamHeaders());
-            res.write(agent.formatStreamChunk({ type: 'text', text: msg }, ctx));
-            res.write(agent.formatStreamChunk({ type: 'done' }, ctx));
+            const arr = geminiJsonArray ? createSseToJsonArray() : null;
+            res.writeHead(200, arr ? { 'Content-Type': 'application/json; charset=UTF-8' } : agent.streamHeaders());
+            const body1 = agent.formatStreamChunk({ type: 'text', text: msg }, ctx) + agent.formatStreamChunk({ type: 'done' }, ctx);
+            res.write(arr ? arr.push(body1) + arr.end() : body1);
             res.end();
           } else {
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1048,7 +1055,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         }
 
         if (common.stream) {
-          res.writeHead(200, agent.streamHeaders());
+          const arrayOut = geminiJsonArray ? createSseToJsonArray() : null;
+          res.writeHead(200, arrayOut ? { 'Content-Type': 'application/json; charset=UTF-8' } : agent.streamHeaders());
           let sawDone = false;
           let sawError = false;
           let lastError = '';
@@ -1060,8 +1068,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           // Honor downstream socket backpressure so a slow/stalled client pauses
           // upstream reads instead of the gateway buffering the whole stream.
           // Also resolve on close/error — a dead client must not wedge the loop.
-          const writeChunk = (data: string | Buffer) => {
-            if (data.length) { wroteAny = true; lastWriteAt = Date.now(); }
+          const writeChunk = (raw: string | Buffer) => {
+            const data = arrayOut ? arrayOut.push(raw) : raw;
+            if (!data.length) return;
+            wroteAny = true; lastWriteAt = Date.now();
             if (res.write(data)) return;
             return new Promise<void>((resolve) => {
               const done = () => { res.off('drain', done); res.off('close', done); res.off('error', done); resolve(); };
@@ -1071,7 +1081,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           // SSE comment keepalive once the stream is open (never before the first
           // event — a bootstrap retry must still be possible).
           const keepaliveMs = gcfg.streaming.keepaliveSeconds * 1000;
-          const keepalive = keepaliveMs > 0 && agent.streamHeaders()['Content-Type']?.includes('event-stream')
+          const keepalive = keepaliveMs > 0 && !arrayOut && agent.streamHeaders()['Content-Type']?.includes('event-stream')
             ? setInterval(() => {
                 if (wroteAny && !clientClosed && Date.now() - lastWriteAt >= keepaliveMs) {
                   try { res.write(': keep-alive\n\n'); lastWriteAt = Date.now(); } catch {}
@@ -1136,6 +1146,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             if (keepalive) clearInterval(keepalive);
             try { await upstreamRes.body?.cancel(); } catch {}
             if (clientClosed) { try { backend.abortRequest?.(up); } catch {} }
+            if (arrayOut && !clientClosed) { try { res.write(arrayOut.end()); } catch {} }
             try { res.end(); } catch {}
             finishRequest(usage, clientClosed ? 'client_cancelled' : sawError ? 'error' : sawDone ? 'ok' : 'error', {
               httpStatus: upstreamRes.status, stream: true, error: lastError || undefined,

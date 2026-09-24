@@ -1,6 +1,6 @@
 # 추론 섹션 CLIProxyAPI 상위호환 계획
 
-> **상태:** 계획 확정, 구현 전 (2026-09-24 작성)
+> **상태:** 구현 완료, 실제 하네스 검증 완료 (2026-09-24 작성, 2026-09-25 구현). 진행 기록은 10절, 체크리스트는 11절.
 > **대상 독자:** 이 대화의 맥락 없이 계획을 실행하는 에이전트. 이 문서만 읽고 작업을 시작할 수 있도록 썼습니다.
 > **기준 버전:** asx `90572f6` (main), CLIProxyAPI `2430354` (2026-09-23, `~/personal/CLIProxyAPI`)
 
@@ -858,49 +858,114 @@ asx 게이트웨이의 **추론 표면**(에이전트가 호출하는 API)을 CL
 
 단계 번호와 진행 순서가 다른 것은 의도한 것입니다. 5단계(스트리밍·페이로드)가 4단계(분산)보다 작고 독립적이어서 먼저 합니다.
 
-## 10. 진행 중 기록할 것
+## 10. 진행 기록
 
-작업하는 에이전트는 아래를 이 문서에 계속 갱신하세요.
+### 10.1 커밋
 
-- 11절 체크리스트의 완료 표시와 커밋 해시
-- 구현하면서 이 문서와 다르게 결정한 것(이유 포함)
-- "확인 필요"로 표시한 항목의 확인 결과:
-  - D1 상태 코드
-  - Devin 키 전달 방식
-  - Gemini `alt` 형식
-  - Codex WS 설정 키
-  - Grok 구독 자격증명의 미디어 API 사용 가능 여부
-  - Gemini API 키 계정 유형 필요 여부
-  - realtime 업스트림 인증
-- 호환성 체크 결과 요약(단계별 PASS 수)
+| 커밋 | 내용 |
+|---|---|
+| `dca4471` | 0~2·4~6단계 게이트웨이 핵심 (설정, 경로, 모델 이름, 인증 미들웨어, 쿨다운·분산, keepalive, 페이로드, Responses WS) |
+| `39f4dab` | 3.2 호스트 클라이언트와 하네스 키 주입 |
+| `fed3a57` | 7단계 미디어·realtime |
+| `23926ee` | 호환성 체크로 찾은 수정 + `scripts/compat-check.mjs` |
+| `74912f8` | 실제 하네스 검증으로 찾은 수정 + `scripts/verify-superset-harnesses.mjs` |
+
+### 10.2 계획과 다르게 결정한 것
+
+- **웹소켓 구현:** 계획대로 `ws` 패키지를 씁니다. 게이트웨이 번들에서 선택적 네이티브 의존성(`bufferutil`)은 "설치 안 됨" 스텁이 되고, `ws`가 순수 JS로 동작합니다. 업스트림 쪽 웹소켓(realtime 중계)은 `undici`의 `WebSocket`(헤더 지정 가능)을 씁니다.
+- **6.0 추론 처리부 리팩터링:** 하지 않았습니다. WS와 로컬 compact는 게이트웨이 자신의 `POST /v1/responses`를 loopback으로 호출합니다(`INTERNAL_HEADER` 토큰으로 인증 우회, `x-asx-fail-fast`로 같은 계정 재시도 생략). 모든 백엔드·passthrough·COMMON 경로를 그대로 재사용하고 회귀 위험이 없습니다.
+- **계정 풀 재시도 의미:** 계획의 "`requestRetry` 기본 0이면 계정 하나만"은 CLIProxyAPI와 달랐습니다. CLIProxyAPI는 한 라운드에서 모든 자격증명을 시도하고 `request-retry`는 추가 라운드입니다. 이제 맨 모델 이름·별칭 요청은 기본으로 후보 계정 전체를 시도하고(`maxRetryAccounts`로 제한), 마지막 후보가 아니면 같은 계정 재시도 없이 바로 다음 계정으로 넘어갑니다. 실제로 7일 한도를 다 쓴 `ed.claude`가 2분간 멈추던 문제가 이것으로 해결됐습니다.
+- **Codex compact:** ChatGPT의 `/responses/compact`는 이제 404입니다(Codex 0.155는 `remote_compaction_v2`로 `/responses` 안의 `compaction_trigger`를 씁니다). 게이트웨이는 404를 받으면 같은 계정으로 인라인 `compaction_trigger` 턴을 실행해 Codex가 발행한 compaction 항목을 그대로 돌려줍니다.
+- **Codex가 아닌 compact:** 계획대로 모든 백엔드에서 로컬 요약합니다(CLIProxyAPI는 Antigravity만 로컬, Claude·Gemini는 501). asx capsule은 `asx-compact-v1:` + base64url JSON이고, CLIProxyAPI의 `cpa-ag-compact-v1:`(AES-GCM) capsule도 읽습니다.
+- **모르는 모델:** 기본 404, `routing.unknownModelStatus: 400`으로 CLIProxyAPI와 같은 상태 코드를 쓸 수 있습니다. `X-ASX-Profile`(또는 `/asx-profile/<name>` 경로) 고정 요청은 모르는 모델도 그 계정으로 통과시킵니다. `excludedModels`에 걸린 모델은 고정 여부와 관계없이 거부합니다.
+- **realtime:** 모델 웹소켓은 `wss://api.openai.com/v1/realtime`에 Codex ChatGPT 토큰으로 붙습니다(GA API라 `OpenAI-Beta` 헤더를 보내지 않고, 클라이언트 모델을 그대로 씁니다). SDP call·sideband는 `chatgpt.com/backend-api/codex/realtime*`로 보내고, 이쪽만 `gpt-realtime*` → `gpt-live-1-codex` 매핑을 합니다.
+- **bootstrap 재시도:** COMMON 경로에만 적용했습니다. passthrough는 업스트림 헤더를 그대로 먼저 보내므로 첫 바이트 전 재시도 지점이 없습니다(같은 계정 재시도는 `fetchUpstreamWithRetry`가 이미 합니다).
+- **논스트림 keepalive:** COMMON 논스트림에만 적용했습니다(passthrough 논스트림은 업스트림 헤더 대기 중이라 적용 지점이 없음).
+- **재시도 기록:** `attempts` 컬럼은 추가하지 않았습니다. 넘어간 시도는 기록하지 않고 최종 결과 한 줄만 남습니다.
+- **추가로 생긴 것:** `/asx-model/<id>/`, `/asx-profile/<name>/` 기준 URL 접두사. agy 1.2.x가 `settings.json`의 `customModels`를 무시해서(런타임 플래그 `AllowCustomModels`) 게이트웨이 모델을 고를 수 없기 때문에, 런처가 `--model`을 빼서 `GOOGLE_GEMINI_BASE_URL`에 넣습니다.
+
+### 10.3 "확인 필요" 항목의 결과
+
+| 항목 | 결과 |
+|---|---|
+| D1 상태 코드 | 기본 404 유지, 400 선택 가능. 기본값을 400으로 바꿀지는 아직 사용자 확인 전 |
+| Devin 키 전달 방식 | 헤더가 아니라 요청 proto의 metadata(field 1 → field 3, JSON이면 `metadata.apiKey`). `/exa.*`는 본문을 읽은 뒤 이 키로 인증 |
+| Gemini `alt` 형식 | agy는 `alt=sse`로 스트리밍. `alt`(`$alt`)가 `sse`가 아니면 Google API·CLIProxyAPI처럼 JSON 배열 스트림(`[{…},\r\n{…}]`, `application/json`)으로 응답. 업스트림은 항상 SSE로 받아 `createSseToJsonArray`로 다시 묶음(passthrough·COMMON 모두) |
+| Codex WS 설정 키 | Codex 0.155는 기능 플래그(`responses_websockets*`)가 "removed"이고 제공자별 `supports_websockets = true`로 켬. 하네스 기본 주입은 끈 상태 유지 |
+| Grok 구독 자격증명의 미디어 | OIDC(cli-chat-proxy)로 xAI 비디오 작업 생성·조회가 됨(실측). 이미지도 같은 경로 |
+| Gemini API 키 계정 | 이 머신의 agy 계정은 모두 OAuth라 `/v1beta/interactions`는 `unsupported_backend`. API 키 계정 유형은 별도 작업 |
+| realtime 업스트림 인증 | Codex ChatGPT 토큰으로 `api.openai.com/v1/realtime`가 인증됨(텍스트 왕복 "Pong." 실측) |
+| CLIProxyAPI 기준선 | Go와 CLIProxyAPI 인증 파일이 없어 직접 실행한 기준선은 만들지 못함. 체크 스크립트의 기대값은 CLIProxyAPI 코드(2.3절 참조)에서 가져옴 |
+
+### 10.4 검증 결과
+
+2026-09-25, 게이트웨이 `http://127.0.0.1:8080`(vault 컨테이너, 최신 빌드).
+
+**호환성 체크** (`node scripts/compat-check.mjs --with-media`): **29/29 통과**. 모델 목록 5가지 형식, Gemini 단일 조회(존재·404), chat·completions·messages·responses 스트림과 논스트림, `count_tokens`, Codex·Claude compact, `/backend-api/codex/*`, Gemini `generateContent`·SSE·JSON 배열 스트림·`countTokens`, `(low)`·`(2048)` 접미사, 모르는 모델 404, Responses 웹소켓 2턴 맥락 유지, 이미지 생성, realtime client secret.
+
+**실제 하네스** (`npx vite-node scripts/verify-superset-harnesses.mjs [--auth]`): 각 하네스 바이너리를 `asx <harness>`와 같은 방식으로 띄워 "`proof.txt`에 논스를 써라"는 파일 쓰기 과제를 주고, 파일 내용으로 판정합니다.
+
+| 시나리오 | 인증 끔 | 인증 켬 (`apiKeys`) |
+|---|---|---|
+| claude × claude (edr.claude Sonnet 5) | PASS | PASS |
+| codex × codex (ef.codex GPT 5.5) | PASS | PASS |
+| grok × grok (pg Grok 4.7 Fast) | PASS | PASS |
+| agy × agy (pae Gemini 3.6 Flash) | PASS | PASS |
+| cursor × cursor (pc Composer 2.5) | PASS | PASS |
+| devin × devin (pd SWE 1.6 Fast) | PASS | PASS |
+| claude × codex | PASS | PASS |
+| codex × claude | PASS | PASS |
+| grok × zai (pz GLM5.3) | PASS | PASS |
+| agy × codex | PASS | PASS |
+| cursor × claude | PASS | PASS |
+| devin × codex | PASS | PASS |
+| claude `(low)` 접미사 | PASS | PASS |
+| codex `(high)` 접미사 | PASS | PASS |
+| codex Responses 웹소켓 (`supports_websockets=true`, WS 턴 +2 확인) | PASS | PASS |
+| 합계 | **15/15** | **15/15** (+ `asx usage` 저장소 호출, 인증 없는 요청 401) |
+
+pi 하네스는 이 머신에 설치되어 있지 않아 제외했습니다.
+
+**추가 실측:**
+
+| 항목 | 결과 |
+|---|---|
+| xAI 비디오 생성 → 조회 (OIDC 계정) | 성공 (`queued` → progress) |
+| realtime 웹소켓 (`gpt-realtime`, Codex 토큰) | 텍스트 왕복 성공 ("Pong.") |
+| 한도 소진 계정 페일오버 (`claude-sonnet-5` 맨 이름, `ed.claude` 7일 100%) | 다음 계정으로 즉시 넘어감 |
+| `/v1beta/interactions` | OAuth agy 계정뿐이라 `unsupported_backend` (예상대로) |
+
+**단위·통합 테스트:** 847개 중 844개 통과, 2개 skip. 실패 1개는 `vault-login.test.ts`로, 작업 전부터 실패하던 선택 테스트입니다(실행 중인 컨테이너에 `personal.claude` 계정이 있어야 통과). `inference.test.ts`의 Devin 테스트가 다른 파일과 함께 돌 때 가끔 15초 타임아웃에 걸리지만, 재실행하면 통과합니다.
+
+**실측 중 찾아 고친 것:** 한도 소진 계정에서 2분 멈춤, Codex compact 404, 미디어 페일오버, xAI `seconds`/`duration` 중복, realtime 베타 헤더와 모델, agy 모델 선택(런처 base URL), agy passthrough 모델 id 404, Code Assist CRLF 프레이밍, Codex `function_call_output` id 거부, Devin 인증 키 위치. 앞의 두 가지와 Devin 인증은 이번 설계의 결함이었고, 나머지는 원래 있던 문제가 실측에서 드러난 것입니다.
 
 ## 11. 체크리스트
 
-- [ ] 0.1 `gateway.json` 로더
-- [ ] 0.2 `scripts/compat-check.mjs`와 CLIProxyAPI 기준선
-- [ ] 1.1 Codex 별칭, alpha search, compact 재시도
-- [ ] 1.2 Gemini `:countTokens`, `GET /v1beta/models/{m}`
-- [ ] 1.3 `/v1/models` 형식 판별
-- [ ] 1.4 `streamGenerateContent`의 `alt`
-- [ ] 1.5 Codex가 아닌 백엔드의 compact, `compaction_trigger`
-- [ ] 2.1 괄호 thinking 접미사
-- [ ] 2.2 `account/model`
-- [ ] 2.3 모르는 모델 오류 (D1 상태 코드 확인)
-- [ ] 2.4 별칭, 제외 모델
-- [ ] 3.1 게이트웨이 인증 미들웨어, 대시보드 키 입력
-- [ ] 3.2 호스트 클라이언트와 하네스 주입
-- [ ] 4.1 공통 쿨다운
-- [ ] 4.2 계정 풀 전략
-- [ ] 4.3 세션 고정
-- [ ] 4.4 계정을 넘기는 재시도
-- [ ] 5.1 keepalive
-- [ ] 5.2 bootstrap 재시도
-- [ ] 5.3 페이로드 규칙
-- [ ] 6.0 추론 처리부 리팩터링
-- [ ] 6.1 Responses WS (HTTP 재생)
-- [ ] 6.2 Codex 업스트림 WS 직결 (선택)
-- [ ] 7.1 이미지
-- [ ] 7.2 비디오
-- [ ] 7.3 interactions
-- [ ] 7.4 realtime, live
-- [ ] `docs/PROXY_PROTOCOL.md` 범위 갱신
+- [x] 0.1 `gateway.json` 로더
+- [x] 0.2 `scripts/compat-check.mjs` (CLIProxyAPI 실행 기준선은 10.3 참고)
+- [x] 1.1 Codex 별칭, alpha search, compact 재시도
+- [x] 1.2 Gemini `:countTokens`, `GET /v1beta/models/{m}`
+- [x] 1.3 `/v1/models` 형식 판별
+- [x] 1.4 `streamGenerateContent`의 `alt` (10.3)
+- [x] 1.5 Codex가 아닌 백엔드의 compact, `compaction_trigger`
+- [x] 2.1 괄호 thinking 접미사
+- [x] 2.2 `account/model`
+- [x] 2.3 모르는 모델 오류 (기본 404, 400 선택)
+- [x] 2.4 별칭, 제외 모델
+- [x] 3.1 게이트웨이 인증 미들웨어, 대시보드 키 입력
+- [x] 3.2 호스트 클라이언트와 하네스 주입
+- [x] 4.1 공통 쿨다운
+- [x] 4.2 계정 풀 전략
+- [x] 4.3 세션 고정
+- [x] 4.4 계정을 넘기는 재시도
+- [x] 5.1 keepalive
+- [x] 5.2 bootstrap 재시도 (COMMON)
+- [x] 5.3 페이로드 규칙 (`default`/`override`/`filter`)
+- [x] 6.0 추론 처리부 리팩터링 → loopback으로 대체 (10.2)
+- [x] 6.1 Responses WS (HTTP 재생)
+- [ ] 6.2 Codex 업스트림 WS 직결 (선택, 미구현)
+- [x] 7.1 이미지
+- [x] 7.2 비디오
+- [x] 7.3 interactions (API 키 계정 전용)
+- [x] 7.4 realtime, live
+- [x] `docs/PROXY_PROTOCOL.md` 범위 갱신

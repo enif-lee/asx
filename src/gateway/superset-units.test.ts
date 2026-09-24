@@ -4,6 +4,7 @@ import { splitThinkingSuffix, applyThinkingOverride, budgetToLevel } from './mod
 import { parseModelRoute } from './models.js';
 import { parseGatewayConfig, setGatewayConfigOverride } from './gateway-config.js';
 import { applyPayloadRules } from '../proxy/payload-rules.js';
+import { createSseToJsonArray } from '../proxy/passthrough.js';
 import {
   sealCapsule,
   openCapsule,
@@ -129,6 +130,15 @@ describe('payload rules', () => {
   it('never defaults a path the client sent', () => {
     const out = JSON.parse(applyPayloadRules(JSON.stringify({ model: 'gpt-5.5' }), cfg, { model: 'gpt-5.5', upstreamWire: 'responses' }, { store: false }));
     expect(out.store).toBeUndefined();
+  });
+});
+
+describe('SSE → Gemini JSON array', () => {
+  it('re-frames events across chunk splits and handles empty streams', () => {
+    const c = createSseToJsonArray();
+    const out = c.push('data: {"a":1}\r\n\r\nda') + c.push('ta: {"b":2}\n\n') + c.end();
+    expect(JSON.parse(out)).toEqual([{ a: 1 }, { b: 2 }]);
+    expect(createSseToJsonArray().end()).toBe('[]');
   });
 });
 

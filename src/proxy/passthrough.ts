@@ -304,6 +304,8 @@ export interface PipeOptions {
   unwrapDataKey?: string;
   /** SSE only: write `: keep-alive` after this much idle time (0/undefined = off). */
   keepaliveMs?: number;
+  /** Re-frame an SSE body as a Gemini JSON array stream (client sent no alt=sse). */
+  sseToJsonArray?: boolean;
 }
 
 /**
@@ -326,6 +328,9 @@ export async function pipeUpstreamResponse(
     const v = upstreamRes.headers.get(h);
     if (v) headers[h] = v;
   }
+  const toArray = opts.sseToJsonArray && upstreamRes.ok && (headers['content-type'] || '').includes('event-stream')
+    ? createSseToJsonArray() : null;
+  if (toArray) headers['content-type'] = 'application/json; charset=UTF-8';
   res.writeHead(upstreamRes.status, headers);
   const stream = upstreamRes.body;
   if (!stream) { res.end(); return; }
@@ -354,8 +359,10 @@ export async function pipeUpstreamResponse(
           if (!piece.length) continue;
           if (sniff) sniff.push(piece);
           lastWriteAt = Date.now();
-          atBoundary = piece.length >= 2 && piece[piece.length - 1] === 0x0a && piece[piece.length - 2] === 0x0a;
-          if (!res.write(piece)) {
+          atBoundary = !toArray && piece.length >= 2 && piece[piece.length - 1] === 0x0a && piece[piece.length - 2] === 0x0a;
+          const outPiece = toArray ? toArray.push(piece) : piece;
+          if (!outPiece.length) continue;
+          if (!res.write(outPiece)) {
             await new Promise<void>((r) => res.once('drain', r));
           }
         }
@@ -365,9 +372,10 @@ export async function pipeUpstreamResponse(
       for (const piece of unwrap.flush()) {
         if (!piece.length) continue;
         if (sniff) sniff.push(piece);
-        res.write(piece);
+        res.write(toArray ? toArray.push(piece) : piece);
       }
     }
+    if (toArray) res.write(toArray.end());
     sniff?.end();
   } finally {
     if (keepalive) clearInterval(keepalive);
@@ -375,6 +383,39 @@ export async function pipeUpstreamResponse(
     try { await stream.cancel(); } catch {}
     try { res.end(); } catch {}
   }
+}
+
+/**
+ * Gemini `streamGenerateContent` without `?alt=sse` answers a JSON array stream
+ * (`[{…},\n{…}]`). Upstreams are always asked for SSE; this turns each
+ * `data:` event back into an array element for such clients.
+ */
+export function createSseToJsonArray(): { push(chunk: Uint8Array | string): string; end(): string } {
+  let pending = '';
+  let count = 0;
+  const take = (): string => {
+    let out = '';
+    let idx: number;
+    while ((idx = pending.indexOf('\n\n')) >= 0) {
+      const block = pending.slice(0, idx);
+      pending = pending.slice(idx + 2);
+      const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+      if (!data || data === '[DONE]') continue;
+      out += (count++ === 0 ? '[' : ',\r\n') + data;
+    }
+    return out;
+  };
+  return {
+    push(chunk) {
+      pending += (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')).replace(/\r\n/g, '\n');
+      return take();
+    },
+    end() {
+      if (pending.trim()) pending += '\n\n';
+      const out = take();
+      return out + (count === 0 ? '[]' : ']');
+    },
+  };
 }
 
 /**
