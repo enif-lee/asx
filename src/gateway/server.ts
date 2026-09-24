@@ -13,7 +13,7 @@ import { rewritePassthrough, pipeUpstreamResponse, createSseToJsonArray } from '
 import { agyOAuthFromCred } from '../proxy/agy-codeassist.js';
 import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { prewarmProviderOrigins } from '../proxy/http-transport.js';
-import type { CommonUsage, StreamCtx } from '../proxy/types.js';
+import { isContextOverflowMessage, type CommonUsage, type StreamCtx } from '../proxy/types.js';
 import { mergeUsage, newUsageAcc } from '../proxy/usage-events.js';
 import { defaultTokenManager } from './token-manager.js';
 import { claudeAccountCooledUntil } from './claude-ratelimit.js';
@@ -206,6 +206,46 @@ function planAttempts(
   return attempts;
 }
 
+/**
+ * Upstream failure → the client's own wire error, with a status its harness
+ * retries on (429 / 5xx) instead of a 200 whose assistant text says "error".
+ * Upstream 401/403 are the gateway's stored credential failing — never the
+ * harness's key — so they surface as 502 (a 401 makes Claude Code ask for /login).
+ */
+export function upstreamErrorResponse(family: string | undefined, upstreamStatus: number, message: string): { status: number; body: unknown } {
+  if (isContextOverflowMessage(message)) {
+    // Say it the way the harness recognizes, so it compacts and continues.
+    if (family === 'messages') return { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${message}` } } };
+    if (family === 'generateContent') return { status: 400, body: { error: { code: 400, message: `The input token count exceeds the maximum number of tokens allowed. ${message}`, status: 'INVALID_ARGUMENT' } } };
+    return { status: 400, body: { error: { message, type: 'invalid_request_error', code: 'context_length_exceeded' } } };
+  }
+  const status = upstreamStatus === 401 || upstreamStatus === 403 ? 502
+    : upstreamStatus >= 400 ? upstreamStatus : 502;
+  if (family === 'messages') {
+    const type = status === 400 ? 'invalid_request_error'
+      : status === 404 ? 'not_found_error'
+        : status === 413 ? 'request_too_large'
+          : status === 429 ? 'rate_limit_error'
+            : status === 503 || status === 529 ? 'overloaded_error' : 'api_error';
+    return { status, body: { type: 'error', error: { type, message } } };
+  }
+  if (family === 'generateContent') {
+    const gstatus = status === 429 ? 'RESOURCE_EXHAUSTED' : status === 400 ? 'INVALID_ARGUMENT' : status === 404 ? 'NOT_FOUND' : status === 503 ? 'UNAVAILABLE' : 'INTERNAL';
+    return { status, body: { error: { code: status, message, status: gstatus } } };
+  }
+  const type = status === 429 ? 'rate_limit_exceeded' : status >= 500 ? 'server_error' : 'invalid_request_error';
+  return { status, body: { error: { message, type, code: status === 429 ? 'rate_limit_exceeded' : null } } };
+}
+
+function sendUpstreamError(res: http.ServerResponse, family: string | undefined, upstream: Response | undefined, status: number, message: string): void {
+  const { status: out, body } = upstreamErrorResponse(family, status, message);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const ra = upstream?.headers.get('retry-after');
+  if (ra) headers['retry-after'] = ra;
+  res.writeHead(out, headers);
+  res.end(JSON.stringify(body));
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -262,6 +302,41 @@ function xaiCompactBody(body: any, model: string): any {
   for (const f of ['tools', 'tool_choice', 'temperature', 'top_p', 'stream', 'parallel_tool_calls']) delete next[f];
   if (Array.isArray(next.input)) next.input = next.input.filter((it: any) => it?.type !== 'compaction_trigger');
   return next;
+}
+
+/**
+ * History hygiene before a cross-wire build: a tool call without a name (e.g. a
+ * provider's server-side tool fragment an older gateway leaked into history)
+ * is rejected by every backend, and so is its orphaned result.
+ */
+export function dropNamelessToolCalls<T extends { messages: Array<{ role: string; toolCalls?: Array<{ id: string; name: string }>; toolCallId?: string; content?: string; parts?: unknown[] }> }>(req: T): T {
+  const dropped = new Set<string>();
+  let changed = false;
+  const messages = [];
+  for (const m of req.messages) {
+    if (m.toolCalls?.some((tc) => !tc.name)) {
+      changed = true;
+      for (const tc of m.toolCalls) if (!tc.name && tc.id) dropped.add(tc.id);
+      const keep = m.toolCalls.filter((tc) => tc.name);
+      if (keep.length || m.content || m.parts?.length) messages.push({ ...m, toolCalls: keep.length ? keep : undefined });
+      continue;
+    }
+    if (m.role === 'tool' && m.toolCallId && dropped.has(m.toolCallId)) { changed = true; continue; }
+    messages.push(m);
+  }
+  return changed ? { ...req, messages } : req;
+}
+
+/** The human message inside a provider error body (Anthropic / OpenAI / Gemini / ChatGPT shapes). */
+export function upstreamErrorMessage(errText: string | undefined): string {
+  if (!errText) return '';
+  try {
+    const j = JSON.parse(errText);
+    const e = Array.isArray(j) ? j[0]?.error : j?.error ?? j;
+    const m = e?.message ?? j?.detail ?? j?.message;
+    if (typeof m === 'string' && m) return m.slice(0, 500);
+  } catch {}
+  return errText.replace(/\s+/g, ' ').slice(0, 300);
 }
 
 /** Gemini generateContent body → rough token estimate (chars / 4). */
@@ -722,12 +797,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       let last: CompactResult | undefined;
       for (const a of attempts) {
         const cred = a.cred !== undefined ? a.cred : await getGatewayCredential(opts, a.account);
-        if (!cred) { last = { ok: false, status: 401, errText: JSON.stringify({ error: `No active credential found for account '${a.account}'. Run: asx login <provider>` }) }; continue; }
+        if (!cred) { last = { ok: false, status: 503, errText: JSON.stringify({ error: `No active credential found for account '${a.account}'. Run: asx login <provider>` }) }; continue; }
         last = await compactOnce(bodyObj, a.account, cred, a.realModel, req.headers, a !== attempts[attempts.length - 1]);
         if (last.ok || (last.status !== 429 && last.status < 500)) break;
         dlog(`[gateway:${reqId}] compact on ${a.account} failed (${last.status}) — trying next account`);
       }
-      if (!last) last = { ok: false, status: 401, errText: JSON.stringify({ error: 'No active credential' }) };
+      if (!last) last = { ok: false, status: 503, errText: JSON.stringify({ error: 'No active credential' }) };
       if (last.ok) sendJson(res, 200, last.body);
       else { res.writeHead(last.status, { 'Content-Type': 'application/json' }); res.end(last.errText); }
       return;
@@ -863,10 +938,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         if (!cred) {
           if (!lastAttempt) continue;
           requestActivity.setRequester(targetAccount, null);
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>`,
-          }));
+          requestActivity.fail(503);
+          // 503, not 401: the harness's own key is fine — the vault account is not.
+          sendUpstreamError(res, sourceFamily, undefined, 503, `No active credential found for account '${targetAccount}'. Run: asx login <provider>`);
           return;
         }
 
@@ -979,8 +1053,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               finishRequest(newUsageAcc(), 'upstream_error', {
                 httpStatus: upstreamRes.status, stream: body?.stream !== false, error: (errText || '').slice(0, 300),
               });
-              res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
-              res.end(errText || JSON.stringify({ error: `upstream ${upstreamRes.status}` }));
+              if (upstreamRes.status === 401 || upstreamRes.status === 403 || !errText) {
+                // Same wire, but the stored credential failed: don't let the
+                // harness read it as its own auth error.
+                sendUpstreamError(res, passthroughFamily, upstreamRes, upstreamRes.status,
+                  `[asx-gateway] ${targetAccount} upstream ${upstreamRes.status}: ${upstreamErrorMessage(errText) || 'no body'}`);
+              } else {
+                const headers: Record<string, string> = { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' };
+                const ra = upstreamRes.headers.get('retry-after');
+                if (ra) headers['retry-after'] = ra;
+                res.writeHead(upstreamRes.status, headers);
+                res.end(errText);
+              }
               return;
             }
           } else {
@@ -1002,7 +1086,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           return;
         }
 
-        const common = agent.parseRequest(urlPath, body);
+        const common = dropNamelessToolCalls(agent.parseRequest(urlPath, body));
         common.sourceFamily = sourceFamily;
         const buildCommon = (token: string) => {
           const built = backend.buildRequest(common, token);
@@ -1050,17 +1134,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
           const detail = (errText ?? '').slice(0, 300);
           finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
-          const msg = `[asx-gateway] backend ${targetProvider} error ${upstreamRes.status}: ${detail}`;
-          if (common.stream) {
-            const arr = geminiJsonArray ? createSseToJsonArray() : null;
-            res.writeHead(200, arr ? { 'Content-Type': 'application/json; charset=UTF-8' } : agent.streamHeaders());
-            const body1 = agent.formatStreamChunk({ type: 'text', text: msg }, ctx) + agent.formatStreamChunk({ type: 'done' }, ctx);
-            res.write(arr ? arr.push(body1) + arr.end() : body1);
-            res.end();
-          } else {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(agent.formatResponse({ text: msg }, common)));
-          }
+          const msg = `[asx-gateway] backend ${targetProvider} (${targetAccount}) error ${upstreamRes.status}: ${upstreamErrorMessage(errText) || detail}`;
+          try { await upstreamRes.body?.cancel(); } catch {}
+          sendUpstreamError(res, sourceFamily, upstreamRes, upstreamRes.ok ? 502 : upstreamRes.status, msg);
           return;
         }
 
@@ -1139,8 +1215,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             }
             await flush();
             if (!sawDone && !clientClosed) {
-              await writeChunk(agent.formatStreamChunk({ type: 'text', text: '\n[asx-gateway] upstream stream ended unexpectedly' }, ctx));
-              await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
+              sawError = true;
+              await writeChunk(agent.formatStreamChunk({ type: 'error', message: 'upstream stream ended unexpectedly' }, ctx));
             }
           } catch (streamErr: any) {
             requestActivity.fail();
@@ -1148,8 +1224,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             if (!clientClosed) {
               try {
                 await flush();
-                await writeChunk(agent.formatStreamChunk({ type: 'text', text: `\n[asx-gateway] stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
-                await writeChunk(agent.formatStreamChunk({ type: 'done' }, ctx));
+                await writeChunk(agent.formatStreamChunk({ type: 'error', message: `stream interrupted: ${streamErr?.message || 'connection lost'}` }, ctx));
               } catch {}
             }
           } finally {

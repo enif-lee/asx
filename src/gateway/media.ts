@@ -100,7 +100,7 @@ async function forward(
   const cred = await ctx.getCredential(account);
   if (!cred) {
     if (tryNext) return false;
-    sendJson(ctx.res, 401, { error: `No active credential found for account '${account}'` });
+    sendJson(ctx.res, 503, { error: `No active credential found for account '${account}'` });
     return true;
   }
   const first = build(cred.token);

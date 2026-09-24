@@ -282,3 +282,32 @@ describe('responses websocket request normalization', () => {
     expect(normalizeWsRequest({ type: 'response.create', model: 'm', input: [], generate: false }, { lastOutput: [] }).prewarm).toBe(true);
   });
 });
+
+describe('upstream error responses', () => {
+  it('maps upstream failures to retryable wire errors', async () => {
+    const { upstreamErrorResponse, upstreamErrorMessage } = await import('./server.js');
+    expect(upstreamErrorResponse('messages', 429, 'slow down')).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } } });
+    expect(upstreamErrorResponse('messages', 401, 'x').status).toBe(502);
+    expect((upstreamErrorResponse('messages', 401, 'x').body as any).error.type).toBe('api_error');
+    expect(upstreamErrorResponse('responses', 503, 'm')).toEqual({ status: 503, body: { error: { message: 'm', type: 'server_error', code: null } } });
+    expect(upstreamErrorResponse('generateContent', 429, 'q').body).toEqual({ error: { code: 429, message: 'q', status: 'RESOURCE_EXHAUSTED' } });
+    expect(upstreamErrorMessage('{"type":"error","error":{"type":"rate_limit_error","message":"too many"}}')).toBe('too many');
+    expect(upstreamErrorMessage('{"detail":"nope"}')).toBe('nope');
+  });
+});
+
+describe('context overflow re-phrasing', () => {
+  it('turns any provider overflow into the harness compaction trigger', async () => {
+    const { upstreamErrorResponse } = await import('./server.js');
+    const codexMsg = 'Your input exceeds the context window of this model. Please adjust your input and try again.';
+    expect(upstreamErrorResponse('messages', 400, codexMsg)).toEqual({ status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${codexMsg}` } } });
+    expect((upstreamErrorResponse('responses', 400, 'prompt is too long: 250000 tokens > 200000 maximum').body as any).error.code).toBe('context_length_exceeded');
+    const { claudeAgent } = await import('../proxy/adapters/claude.js');
+    const out = claudeAgent.formatStreamChunk({ type: 'error', message: 'maximum context length is 128000 tokens' }, { id: 'm', created: 0, model: 'x', first: false } as any);
+    expect(out).toContain('prompt is too long');
+    const { codexAgent } = await import('../proxy/adapters/codex.js');
+    const c = codexAgent.formatStreamChunk({ type: 'error', message: 'This model\'s maximum context length is 131072 tokens' }, { id: 'r', created: 0, model: 'x', first: false } as any);
+    expect(c).toContain('context_length_exceeded');
+    expect(c).toContain('response.failed');
+  });
+});

@@ -97,7 +97,7 @@ export async function injectProxyEndpoint(
   if (prov === 'codex') {
     await injectCodexProxy(tmpDir, proxyBaseUrl, env, choices, modelAliases);
   } else if (prov.includes('claude')) {
-    await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir);
+    await injectClaudeProxy(env, proxyBaseUrl, choices.map((c) => c.id), tmpDir, new Map(choices.map((c) => [c.id, injectContextWindow(c)])));
   } else if (prov === 'grok') {
     await injectGrokProxy(tmpDir, proxyBaseUrl, env, choices, auxModels);
   } else if (prov === 'pi') {
@@ -213,6 +213,14 @@ function slotRank(id: string): number {
   return 8;
 }
 
+/** Smallest known window below Claude Code's 200k assumption, else undefined. */
+export function claudeContextCap(ids: string[], windows?: Map<string, number>): number | undefined {
+  const known = ids.map((id) => windows?.get(id)).filter((w): w is number => typeof w === 'number' && w > 0);
+  if (!known.length) return undefined;
+  const min = Math.min(...known);
+  return min < 200_000 ? min : undefined;
+}
+
 /** Session default: skip Fable so older Claude Code CLIs can start. */
 export function pickClaudeDefaultModel(ids: string[]): string | undefined {
   return ids.find((id) => !/fable/i.test(id)) || ids[0];
@@ -265,7 +273,7 @@ function seedClaudeJson(tmpDir: string, env: NodeJS.ProcessEnv): void {
   writeJsonFile(dest, overlayJsonObject(base, { hasCompletedOnboarding: true }));
 }
 
-async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, models: string[], tmpDir?: string) {
+async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, models: string[], tmpDir?: string, windows?: Map<string, number>) {
   // Isolate Claude's config home so auth status does not read the user's real Keychain.
   // Sessions / hooks / plugins / skills are symlinked from ~/.claude for continuity.
   const userHome = resolveUserHarnessHome(env, 'CLAUDE_CONFIG_DIR', '.claude');
@@ -311,6 +319,12 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   // rejects Fable 5.1 before the first turn.
   const sessionModel = pickClaudeDefaultModel(models);
   if (sessionModel && !env.ANTHROPIC_MODEL) env.ANTHROPIC_MODEL = sessionModel;
+  // Gateway ids aren't in Claude Code's model catalog, so it assumes a 200k
+  // window and auto-compacts to that. A backend with a smaller window would
+  // overflow first in a long session; cap to the smallest window among the
+  // session and slot models (only ever lowers the default).
+  const cap = claudeContextCap([env.ANTHROPIC_MODEL, ...slots].filter(Boolean) as string[], windows);
+  if (cap && !env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(cap);
   // Also help openai-shim paths if claude is in shim mode
   env.OPENAI_BASE_URL = proxyBaseUrl;
 }

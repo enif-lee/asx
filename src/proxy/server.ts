@@ -392,12 +392,14 @@ export async function forEachUpstreamEvent(
   }
   const decoder = new TextDecoder();
   let buf = '';
+  const parse = (backend as { createEventParser?: () => (b: string) => CommonEvent[] }).createEventParser?.()
+    ?? ((b: string) => backend.parseStreamChunk(b));
   const drain = async () => {
     let idx;
     while ((idx = buf.indexOf('\n\n')) >= 0) {
       const block = buf.slice(0, idx);
       buf = buf.slice(idx + 2);
-      await emitAll(backend.parseStreamChunk(block));
+      await emitAll(parse(block));
     }
   };
   try {
@@ -417,7 +419,7 @@ export async function forEachUpstreamEvent(
     }
     buf += decoder.decode(); // flush any trailing multi-byte sequence
     await drain();
-    if (buf.trim()) await emitAll(backend.parseStreamChunk(buf));
+    if (buf.trim()) await emitAll(parse(buf));
   } finally {
     try { reader.releaseLock(); } catch {}
   }
@@ -440,7 +442,9 @@ export function toolAccumulator(declared?: CommonToolDef[]) {
       if (ev.argsDelta) t.args += ev.argsDelta;
     },
     list(): Array<CommonEvent & { type: 'tool_call' }> {
-      return order.map((i) => {
+      // A fragment with no tool name (e.g. a provider's server-side tool input)
+      // is never a call the agent can run.
+      return order.filter((i) => byIndex.get(i)!.name).map((i) => {
         const t = byIndex.get(i)!;
         return { type: 'tool_call' as const, id: t.id, name: t.name, arguments: repairToolArguments(t.name, normalizeToolArguments(t.args), declared) };
       });

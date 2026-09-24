@@ -8,6 +8,7 @@
 //   tool result:    user content:[{type:'tool_result', tool_use_id, content}]
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
+import { isContextOverflowMessage } from '../types.js';
 import { anthropicToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
@@ -211,7 +212,18 @@ export const claudeAgent: AgentAdapter = {
     }
     if (ev.type !== 'done' && ev.type !== 'error') return ''; // unknown events are dropped, never treated as stream end
     // done or error: surface error text, ensure at least one block, then close the message.
-    if (ev.type === 'error') { out += closeThinking() + openText(); out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: `[asx-proxy] ${ev.message}` } }); }
+    if (ev.type === 'error') {
+      // Anthropic's mid-stream error frame: Claude Code discards the partial
+      // turn and retries, instead of keeping "[asx] error" text in the history.
+      out += closeAny();
+      if (isContextOverflowMessage(ev.message)) {
+        return out + anthEvent('error', { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${ev.message}` } });
+      }
+      const type = /rate.?limit|429/i.test(ev.message) ? 'rate_limit_error'
+        : /invalid|400|not supported/i.test(ev.message) && !/idle|interrupt|ended unexpectedly/i.test(ev.message) ? 'invalid_request_error'
+          : 'overloaded_error';
+      return out + anthEvent('error', { type: 'error', error: { type, message: `[asx-gateway] ${ev.message}` } });
+    }
     // Empty end_turn (backend returned only finish_reason / reasoning) still needs a text
     // block so Claude Code's print-mode agent loop materializes a result message. Without
     // any content block the stream is valid Anthropic SSE but Claude Code often exits with
@@ -595,6 +607,48 @@ export const claudeBackend: BackendAdapter = {
         'x-claude-code-session-id': sessionId,
       },
       body: JSON.stringify(body),
+    };
+  },
+  createEventParser() {
+    // Server-side tools (web_search) stream as server_tool_use (input via
+    // input_json_delta at that block index) + web_search_tool_result. Keep their
+    // input out of the client tool accumulator and pair query with results.
+    const server = new Map<number, { id: string; name: string; json: string }>();
+    const queries = new Map<string, string>();
+    return (block: string): CommonEvent[] => {
+      const out: CommonEvent[] = [];
+      const rest: string[] = [];
+      for (const line of block.split('\n')) {
+        if (!line.startsWith('data:')) { rest.push(line); continue; }
+        let j: any; try { j = JSON.parse(line.slice(5).trim()); } catch { rest.push(line); continue; }
+        const idx = j.index ?? 0;
+        if (j.type === 'content_block_start' && j.content_block?.type === 'server_tool_use') {
+          server.set(idx, { id: j.content_block.id || '', name: j.content_block.name || '', json: j.content_block.input && Object.keys(j.content_block.input).length ? JSON.stringify(j.content_block.input) : '' });
+          continue;
+        }
+        if (j.type === 'content_block_delta' && j.delta?.type === 'input_json_delta' && server.has(idx)) {
+          server.get(idx)!.json += j.delta.partial_json || '';
+          continue;
+        }
+        if (j.type === 'content_block_stop' && server.has(idx)) {
+          const s = server.get(idx)!;
+          let q = '';
+          try { q = String(JSON.parse(s.json || '{}').query || ''); } catch {}
+          queries.set(s.id, q);
+          server.delete(idx);
+          continue;
+        }
+        if (j.type === 'content_block_start' && j.content_block?.type === 'web_search_tool_result') {
+          const b = j.content_block;
+          const results = (Array.isArray(b.content) ? b.content : [])
+            .filter((r: any) => r?.type === 'web_search_result' && r.url)
+            .map((r: any) => ({ url: r.url, ...(r.title ? { title: r.title } : {}) }));
+          out.push({ type: 'web_search', id: b.tool_use_id || `ws_${idx}`, query: queries.get(b.tool_use_id) || '', results });
+          continue;
+        }
+        rest.push(line);
+      }
+      return rest.length ? [...out, ...claudeBackend.parseStreamChunk(rest.join('\n'))] : out;
     };
   },
   parseStreamChunk(block: string): CommonEvent[] {

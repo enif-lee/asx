@@ -97,14 +97,14 @@ it('tracks concurrent streams, completion and cancellation without counting heal
 it('reports credential failures before dispatch', async () => {
   authorized = false;
   const result = await post();
-  expect(result.status).toBe(401);
+  expect(result.status).toBe(503);
   await result.text();
   expect(await activity()).toMatchObject({
     activeRequests: 0,
     providers: [],
     activeAccounts: [],
-    lastResult: { status: 'error', httpStatus: 401, provider: null },
-    accountResults: { 'test.codex': { status: 'error', httpStatus: 401, provider: null } },
+    lastResult: { status: 'error', httpStatus: 503, provider: null },
+    accountResults: { 'test.codex': { status: 'error', httpStatus: 503, provider: null } },
   });
 });
 

@@ -79,9 +79,9 @@ function prompts(kind, harness, cwd, n) {
     ];
   }
   return [
-    `Create the file ${cwd}/notes.txt containing a single line: ALPHA. Also remember this secret code word for later, but do not write it anywhere yet: ZEBRA-${n}. Reply OK.`,
+    `Create the file ${cwd}/notes.txt containing a single line: ALPHA. Also remember the code word ZEBRA-${n}; you will add it to the file in a later step. Reply OK.`,
     `Append a second line BETA to ${cwd}/notes.txt. Reply OK.`,
-    `Append a third line to ${cwd}/notes.txt containing the secret code word I gave you in my first message. Reply DONE.`,
+    `Append a third line to ${cwd}/notes.txt containing the code word I gave you in my first message, as planned. Reply DONE.`,
   ];
 }
 

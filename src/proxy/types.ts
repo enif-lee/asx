@@ -49,6 +49,15 @@ export interface CommonMessage {
   isError?: boolean;     // tool turns: the tool execution failed (Anthropic tool_result.is_error)
 }
 
+/**
+ * A provider's "context window exceeded" error in any wording. Harnesses only
+ * compact on their own phrasing (Claude Code: 400 "prompt is too long", Codex:
+ * code context_length_exceeded), so agents re-phrase these.
+ */
+export function isContextOverflowMessage(message: string | undefined): boolean {
+  return /prompt is too long|context[_ .-]?(length|window)[_ .-]?exceeded|exceeds? (the )?(model'?s? )?(maximum )?context|maximum context length|input (is )?too (long|large)|too many (input )?tokens|token limit|request too large for model/i.test(message || '');
+}
+
 // A tool the agent exposes to the model, normalized to name + JSON-schema params.
 export interface CommonToolDef {
   name: string;
@@ -153,6 +162,10 @@ export interface BackendAdapter {
   };
   // Parse one upstream SSE event block into COMMON events.
   parseStreamChunk(eventBlock: string): CommonEvent[];
+  // Optional per-stream stateful SSE parser (blocks whose meaning depends on an
+  // earlier block, e.g. Anthropic server_tool_use input deltas). When present
+  // the server uses a fresh one per upstream stream instead of parseStreamChunk.
+  createEventParser?(): (eventBlock: string) => CommonEvent[];
   // Binary-wire backends implement this instead: per-stream stateful parsing of
   // raw response chunks. When present the server feeds raw bytes here and never
   // calls parseStreamChunk.

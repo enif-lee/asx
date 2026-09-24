@@ -106,3 +106,46 @@ describe('forced tool_choice fallback', () => {
     CLAUDE_NO_FORCED_TOOL_CHOICE.clear();
   });
 });
+
+describe('Claude Code context window cap', () => {
+  it('only lowers the 200k assumption', async () => {
+    const { claudeContextCap } = await import('./inject.js');
+    const w = new Map([['a', 128_000], ['b', 400_000]]);
+    expect(claudeContextCap(['a', 'b'], w)).toBe(128_000);
+    expect(claudeContextCap(['b'], w)).toBeUndefined();
+    expect(claudeContextCap(['x'], w)).toBeUndefined();
+  });
+});
+
+describe('tool-result images across wires', () => {
+  const img = { type: 'image' as const, mime: 'image/png', data: 'AAAA' };
+  const msgs: any[] = [
+    { role: 'user', content: 'look' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'Read', arguments: '{}' }, { id: 'c2', name: 'Read', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: '', parts: [img] },
+    { role: 'tool', toolCallId: 'c2', content: 'text only' },
+    { role: 'user', content: 'what colour?' },
+  ];
+  it('chat wire: images follow the contiguous tool messages as a user message', async () => {
+    const { chatMessagesFromCommon } = await import('./adapters/util.js');
+    const out = chatMessagesFromCommon(undefined, msgs);
+    expect(out.map((m: any) => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'user', 'user']);
+    expect(out[4].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } });
+  });
+  it('responses wire: images follow the function_call_outputs as input_image', async () => {
+    const { messagesToInput } = await import('./adapters/codex.js');
+    const out = messagesToInput(msgs, false);
+    const kinds = out.map((i: any) => i.type + (i.role ? `:${i.role}` : ''));
+    expect(kinds).toEqual(['message:user', 'function_call', 'function_call', 'function_call_output', 'function_call_output', 'message:user', 'message:user']);
+    expect(out[5].content[1]).toEqual({ type: 'input_image', image_url: 'data:image/png;base64,AAAA' });
+  });
+  it('drops nameless tool calls and their results before dispatch', async () => {
+    const { dropNamelessToolCalls } = await import('../gateway/server.js');
+    const r = dropNamelessToolCalls({ messages: [
+      { role: 'assistant', content: '', toolCalls: [{ id: 'x', name: '' }] },
+      { role: 'tool', toolCallId: 'x', content: 'r' },
+      { role: 'user', content: 'go' },
+    ] } as any);
+    expect(r.messages).toEqual([{ role: 'user', content: 'go' }]);
+  });
+});

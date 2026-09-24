@@ -705,3 +705,19 @@ describe('UsageSniffer (passthrough stats observation)', () => {
     expect(seen).toEqual([{ input: 8, output: 1 }, { input: 0, output: 9 }]);
   });
 });
+
+describe('pipeUpstreamResponse idle timeout', () => {
+  it('ends the client response when the upstream stalls', async () => {
+    const { pipeUpstreamResponse } = await import('./passthrough.js');
+    const stalled = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode('data: {"a":1}\n\n')); } });
+    const upstream = new Response(stalled, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    const chunks: string[] = [];
+    let ended = false;
+    let errored = false;
+    const res: any = { writeHead() {}, write: (c: any) => { chunks.push(String(c)); return true; }, end: () => { ended = true; }, once() {} };
+    await pipeUpstreamResponse(upstream, res, () => false, { idleTimeoutMs: 50, onError: () => { errored = true; } });
+    expect(chunks.join('')).toContain('data: {"a":1}');
+    expect(ended).toBe(true);
+    expect(errored).toBe(true);
+  });
+});

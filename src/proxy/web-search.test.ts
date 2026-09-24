@@ -48,3 +48,33 @@ describe('cross-wire web search', () => {
     expect(nonStream.content.map((c: any) => c.type)).toEqual(['server_tool_use', 'web_search_tool_result', 'text']);
   });
 });
+
+describe('Anthropic server-side web search through the Claude backend', () => {
+  it('keeps server_tool_use input out of client tool calls and pairs query with results', async () => {
+    const { claudeBackend } = await import('./adapters/claude.js');
+    const { toolAccumulator } = await import('./server.js');
+    const parse = claudeBackend.createEventParser!();
+    const ev = (o: any) => `event: x\ndata: ${JSON.stringify(o)}`;
+    const events = [
+      ev({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: {} } }),
+      ev({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"node lts"}' } }),
+      ev({ type: 'content_block_stop', index: 0 }),
+      ev({ type: 'content_block_start', index: 1, content_block: { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [{ type: 'web_search_result', url: 'https://nodejs.org', title: 'Node' }] } }),
+      ev({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'answer' } }),
+    ].flatMap((b) => parse(b));
+    expect(events).toContainEqual({ type: 'web_search', id: 'srvtoolu_1', query: 'node lts', results: [{ url: 'https://nodejs.org', title: 'Node' }] });
+    expect(events.some((e) => e.type === 'tool_call_delta')).toBe(false);
+    expect(events).toContainEqual({ type: 'text', text: 'answer' });
+    const acc = toolAccumulator();
+    acc.push({ index: 0, argsDelta: '{"query":"x"}' });
+    expect(acc.list()).toEqual([]);
+  });
+
+  it('renders the search as a Codex web_search_call item', async () => {
+    const { codexAgent } = await import('./adapters/codex.js');
+    const ctx: any = { id: 'r', created: 0, model: 'm', first: true };
+    const out = codexAgent.formatStreamChunk({ type: 'web_search', id: 'srvtoolu_1', query: 'node lts', results: [{ url: 'https://nodejs.org' }] }, ctx);
+    expect(out).toContain('"type":"web_search_call"');
+    expect(out).toContain('"query":"node lts"');
+  });
+});

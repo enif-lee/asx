@@ -306,6 +306,14 @@ export interface PipeOptions {
   keepaliveMs?: number;
   /** Re-frame an SSE body as a Gemini JSON array stream (client sent no alt=sse). */
   sseToJsonArray?: boolean;
+  /** Max silence between upstream bytes before the pipe gives up (default ASX_PROXY_IDLE_TIMEOUT_MS / 300s). */
+  idleTimeoutMs?: number;
+}
+
+function pipeIdleMs(opts: PipeOptions): number {
+  if (opts.idleTimeoutMs && opts.idleTimeoutMs > 0) return opts.idleTimeoutMs;
+  const env = Number(process.env.ASX_PROXY_IDLE_TIMEOUT_MS);
+  return Number.isFinite(env) && env > 0 ? env : 300_000;
 }
 
 /**
@@ -348,10 +356,24 @@ export async function pipeUpstreamResponse(
         }
       }, Math.max(250, Math.min(keepaliveMs, 1000)))
     : undefined;
+  // A stalled upstream (no bytes for the idle budget) must not hang the
+  // harness turn forever: cancel and end the response so the client retries.
+  const idleMs = pipeIdleMs(opts);
+  const readNext = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const idle = new Promise<'idle'>((resolve) => { timer = setTimeout(() => resolve('idle'), idleMs); (timer as any).unref?.(); });
+    return Promise.race([reader.read(), idle]).finally(() => { if (timer) clearTimeout(timer); });
+  };
   try {
     for (;;) {
       if (isClosed()) break;
-      const { done, value } = await reader.read();
+      const r = await readNext();
+      if (r === 'idle') {
+        dlog(`[asx-proxy] passthrough upstream idle for ${Math.round(idleMs / 1000)}s — closing`);
+        opts.onError?.();
+        break;
+      }
+      const { done, value } = r;
       if (done) break;
       if (value?.length) {
         const out = unwrap ? unwrap.push(value) : [Buffer.from(value)];

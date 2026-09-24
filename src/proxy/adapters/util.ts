@@ -66,9 +66,25 @@ export function chatContentFromParts(parts: import('../types.js').CommonPart[] |
 export function chatMessagesFromCommon(system: string | undefined, messages: CommonMessage[]): any[] {
   const out: any[] = [];
   if (system) out.push({ role: 'system', content: system });
+  // Chat tool messages are text-only. Images a tool returned (Claude Read on a
+  // png, Codex view_image) ride a user message right after the tool results —
+  // placed after the whole run so tool messages stay contiguous.
+  let pendingImages: any[] = [];
+  const flushImages = () => {
+    if (!pendingImages.length) return;
+    out.push({ role: 'user', content: [{ type: 'text', text: 'Image(s) returned by the tool call(s) above:' }, ...pendingImages] });
+    pendingImages = [];
+  };
   for (const m of messages) {
     if (m.role === 'system') continue;
-    if (m.role === 'tool') { out.push({ role: 'tool', tool_call_id: m.toolCallId || '', content: m.content ?? '' }); continue; }
+    if (m.role === 'tool') {
+      out.push({ role: 'tool', tool_call_id: m.toolCallId || '', content: m.content || (m.parts?.some((p) => p.type === 'image') ? '(image attached below)' : '') });
+      for (const p of m.parts || []) {
+        if (p.type === 'image') pendingImages.push({ type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.data}` } });
+      }
+      continue;
+    }
+    flushImages();
     if (m.role === 'assistant' && m.toolCalls?.length) {
       out.push({
         role: 'assistant',
@@ -79,6 +95,7 @@ export function chatMessagesFromCommon(system: string | undefined, messages: Com
     }
     out.push({ role: m.role, content: m.parts?.length ? chatContentFromParts(m.parts, m.content) : m.content });
   }
+  flushImages();
   return out;
 }
 

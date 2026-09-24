@@ -8,6 +8,8 @@
 //   SSE: response.output_text.delta {delta}, response.output_text.done {text},
 //        response.output_item.added/done {item:{type:function_call,...}},
 //        response.function_call_arguments.delta {delta}, response.completed.
+import { isContextOverflowMessage } from '../types.js';
+import { claudeUuidFromSeed } from './claude.js';
 import { normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { randomUUID, createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
@@ -145,9 +147,21 @@ export function messagesToInput(messages: CommonMessage[], replayReasoning: bool
   let synthSeq = 0;
   const pending: string[] = [];
   const callIdFor = (id: string | undefined) => id || `call_asx_${++synthSeq}`;
+  // Tool-result images (Claude Read on a png, grok read_file) ride an
+  // input_image user message after the run of outputs; function_call_output is text.
+  let pendingImages: any[] = [];
+  const flushImages = () => {
+    if (!pendingImages.length) return;
+    out.push({ type: 'message', id: `msg_${msgSeq++}`, role: 'user', content: [{ type: 'input_text', text: 'Image(s) returned by the tool call(s) above:' }, ...pendingImages] });
+    pendingImages = [];
+  };
   for (const m of messages) {
     if (m.role === 'system') continue; // folded into instructions
+    if (m.role !== 'tool') flushImages();
     if (m.role === 'tool') {
+      for (const p of m.parts || []) {
+        if (p.type === 'image') pendingImages.push({ type: 'input_image', image_url: `data:${p.mime};base64,${p.data}` });
+      }
       let callId = m.toolCallId || '';
       if (!callId) callId = pending.shift() || callIdFor(undefined);
       else { const i = pending.indexOf(callId); if (i >= 0) pending.splice(i, 1); }
@@ -157,7 +171,7 @@ export function messagesToInput(messages: CommonMessage[], replayReasoning: bool
       out.push({
         type: 'function_call_output',
         call_id: callId,
-        output: m.content ?? '',
+        output: m.content || (m.parts?.some((p) => p.type === 'image') ? '(image attached below)' : ''),
       });
       continue;
     }
@@ -186,6 +200,7 @@ export function messagesToInput(messages: CommonMessage[], replayReasoning: bool
       content: responsesContent(m.parts, m.content, false),
     });
   }
+  flushImages();
   return out;
 }
 
@@ -205,6 +220,8 @@ export const codexBackend: BackendAdapter = {
     // The agent sends the picked choice id (e.g. "gpt-5.6-sol-high") as the model.
     const choice = resolveChoice('codex', req.model);
     const tools = toResponsesTools(req.tools);
+    const firstUser = req.messages.find((m) => m.role === 'user');
+    const conversationKey = claudeUuidFromSeed(`asx:codex:session:${sys.slice(0, 2000)}\u0000${firstUser?.content ?? ''}`);
     const body = {
       model: choice.model,
       instructions: sys || 'You are a helpful assistant.',
@@ -218,6 +235,9 @@ export const codexBackend: BackendAdapter = {
       // Ask for signed reasoning blobs so the next turn's input can replay them,
       // and for the pages a server-side web_search visited.
       include: ['reasoning.encrypted_content', ...(tools.some((t: any) => t.type === 'web_search') ? ['web_search_call.action.sources'] : [])],
+      // Stable per conversation so ChatGPT's prompt cache hits across turns
+      // (a fresh key per request made every cross-wire turn a cold prefill).
+      prompt_cache_key: conversationKey,
     };
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -225,7 +245,7 @@ export const codexBackend: BackendAdapter = {
       originator: 'codex_cli_rs',
       'content-type': 'application/json',
       accept: 'text/event-stream',
-      session_id: randomUUID(),
+      session_id: conversationKey,
     };
     if (account) headers['chatgpt-account-id'] = account; // omit, never send ''
     return {
@@ -524,6 +544,23 @@ export const codexAgent: AgentAdapter = {
       return out + resp('response.output_text.delta', { type: 'response.output_text.delta', item_id: ctx.itemId, output_index: ctx.textIndex, content_index: 0, delta: ev.text });
     }
 
+    if (ev.type === 'web_search') {
+      // A backend's server-side search (e.g. Anthropic web_search) as the
+      // Responses item Codex renders ("Searched …"). Citation-only events add nothing.
+      if (!ev.query) return out;
+      out += closeText();
+      const idx = ctx.nextIndex!++;
+      const item = {
+        id: `ws_${String(ev.id).replace(/[^A-Za-z0-9_]/g, '').slice(-40) || idx}`,
+        type: 'web_search_call',
+        status: 'completed',
+        action: { type: 'search', query: ev.query, ...(ev.results.length ? { sources: ev.results.map((r) => ({ type: 'url', url: r.url })) } : {}) },
+      };
+      ctx.items!.push(item);
+      return out
+        + resp('response.output_item.added', { type: 'response.output_item.added', output_index: idx, item: { ...item, status: 'in_progress' } })
+        + resp('response.output_item.done', { type: 'response.output_item.done', output_index: idx, item });
+    }
     if (ev.type === 'tool_call') {
       out += closeText(); // finish any open text item before starting a function call
       const idx = ctx.nextIndex!++;
@@ -561,7 +598,13 @@ export const codexAgent: AgentAdapter = {
     if (ev.type === 'thinking_delta' || ev.type === 'image' || ev.type === 'tool_call_delta') return out;
 
     // done or error: surface any error text, ensure at least one well-formed item, then complete.
-    if (ev.type === 'error') { out += openText(); ctx.acc = (ctx.acc || '') + `[asx-proxy] ${ev.message}`; }
+    if (ev.type === 'error') {
+      // Responses mid-stream failure: Codex retries the turn on response.failed.
+      out += closeText();
+      const code = isContextOverflowMessage(ev.message) ? 'context_length_exceeded'
+        : /rate.?limit|429/i.test(ev.message) ? 'rate_limit_exceeded' : 'server_error';
+      return out + resp('response.failed', { type: 'response.failed', response: { id: ctx.id, object: 'response', status: 'failed', model: ctx.model, output: ctx.items, error: { code, message: `[asx-gateway] ${ev.message}` } } });
+    }
     if (!ctx.textOpen && !ctx.items!.length) out += openText();
     out += closeText();
     return out + resp('response.completed', { type: 'response.completed', response: { id: ctx.id, object: 'response', status: 'completed', model: ctx.model, output: ctx.items } });
