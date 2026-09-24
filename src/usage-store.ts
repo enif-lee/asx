@@ -6,6 +6,7 @@
 // pages (and once split the DB in two). The CLI therefore goes through the
 // gateway API and opens the file itself only when no gateway is listening.
 import type { QuotaWindow } from './gateway/types.js';
+import { gatewayClientKey } from './gateway/gateway-config.js';
 import type { RequestLog, UsageHistoryFilter, UsageHistoryRow } from './gateway/request-log.js';
 
 export interface CachedUsageText { ts: number; text: string }
@@ -45,7 +46,9 @@ export function createUsageStore(opts: {
   const call = async (path: string, init?: RequestInit): Promise<Response | typeof NO_GATEWAY> => {
     let res: Response;
     try {
-      res = await fetch(`${base}${path}`, { ...init, signal: AbortSignal.timeout(10_000) });
+      const key = gatewayClientKey();
+      const headers = key ? { ...(init?.headers as Record<string, string> | undefined), authorization: `Bearer ${key}` } : init?.headers;
+      res = await fetch(`${base}${path}`, { ...init, headers, signal: AbortSignal.timeout(10_000) });
     } catch (e) {
       if (isConnRefused(e)) return NO_GATEWAY;
       throw new GatewayStoreError(`gateway ${path}: ${(e as Error)?.message || e}`);

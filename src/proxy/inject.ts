@@ -5,6 +5,14 @@ import { dlog } from '../utils/log.js';
 import { backendChoices, refreshBackendChoices, type BackendChoice } from './models.js';
 import { slugPresentedModelId, contextWindowForModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
+import { gatewayClientKey } from '../gateway/gateway-config.js';
+
+// The configured gateway key (gateway.json apiKeys[0]) replaces the dummy
+// secret harnesses send, so enabling inbound auth keeps `asx run` working.
+const DUMMY_KEY = 'asx-proxy-dummy';
+function proxyKey(current?: string): string {
+  return gatewayClientKey() || current || DUMMY_KEY;
+}
 import {
   isAsxScratchPath,
   overlayJsonObject,
@@ -104,7 +112,7 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   const model = models[0]?.id || 'asx-proxy';
   const modelWindow = models[0] ? injectContextWindow(models[0]) : 200_000;
   const base = proxyBaseUrl.replace(/\/+$/, '');
-  env.ASX_PROXY_API_KEY = env.ASX_PROXY_API_KEY || 'asx-proxy-dummy';
+  env.ASX_PROXY_API_KEY = proxyKey(env.ASX_PROXY_API_KEY);
 
   const q = (s: string) => JSON.stringify(s);
   const merged = overlayToml(readTextIfExists(cfgPath), {
@@ -153,7 +161,7 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
     }
     fs.writeFileSync(catalogPath, JSON.stringify({ models: entries }, null, 2), { mode: 0o600 });
     fs.writeFileSync(cfgPath, merged, { mode: 0o600 });
-    env.OPENAI_API_KEY = env.OPENAI_API_KEY || 'asx-proxy-dummy';
+    env.OPENAI_API_KEY = proxyKey(env.OPENAI_API_KEY);
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
       auth_mode: 'apikey',
       OPENAI_API_KEY: env.OPENAI_API_KEY,
@@ -242,7 +250,7 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
     seedClaudeJson(tmpDir, env);
     try {
       fs.writeFileSync(path.join(tmpDir, '.credentials.json'), JSON.stringify({
-        claudeAiOauth: { accessToken: 'asx-proxy-dummy' },
+        claudeAiOauth: { accessToken: proxyKey() },
       }), { mode: 0o600 });
     } catch {}
     const settingsPath = path.join(tmpDir, 'settings.json');
@@ -258,8 +266,8 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   // Claude Code respects ANTHROPIC_BASE_URL for all model calls.
   // We point it at our proxy. Auth is handled inside proxy using target cred.
   env.ANTHROPIC_BASE_URL = proxyBaseUrl.replace(/\/$/, '');
-  env.ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY || 'asx-proxy-dummy';
-  env.ANTHROPIC_AUTH_TOKEN = env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-token';
+  env.ANTHROPIC_API_KEY = proxyKey(env.ANTHROPIC_API_KEY);
+  env.ANTHROPIC_AUTH_TOKEN = gatewayClientKey() || env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-token';
   // Four built-in slots cannot hide Claude names; remap them onto a diverse slice of the
   // union (one per account when possible so grok/glm appear, not four Codex effort rows).
   // Extra union models show up via gateway discovery; ids are claude-asx- wrapped in formatModels.
@@ -312,7 +320,7 @@ async function injectGrokProxy(tmpDir: string | undefined, proxyBaseUrl: string,
       base_url: q(`${base}/v1`),
       name: q(c.id),
       api_backend: q('chat_completions'),
-      api_key: q('asx-proxy-dummy'),
+      api_key: q(proxyKey()),
       context_window: String(injectContextWindow(c)),
     };
   }
@@ -384,7 +392,7 @@ async function injectPiProxy(
       'asx-proxy': {
         baseUrl,
         api: 'openai-completions',
-        apiKey: 'asx-proxy-dummy',
+        apiKey: proxyKey(),
         authHeader: true,
         compat: {
           supportsDeveloperRole: false,
@@ -463,7 +471,7 @@ async function injectAgyProxy(tmpDir: string | undefined, proxyBaseUrl: string, 
   const base = proxyBaseUrl.replace(/\/+$/, '');
   const host = base.replace(/^https?:\/\//, '');
   env.GOOGLE_GEMINI_BASE_URL = base;
-  env.GEMINI_API_KEY = env.GEMINI_API_KEY || 'asx-proxy-dummy';
+  env.GEMINI_API_KEY = proxyKey(env.GEMINI_API_KEY);
   env.GOOGLE_API_KEY = env.GEMINI_API_KEY;
 
   const list = models.length ? models : ['asx-proxy'];
@@ -555,8 +563,8 @@ function injectCursorProxy(
   const v1 = `${base}/v1`;
   env.CURSOR_LOCAL_AGENT_BASE_URL = v1;
   env.ANTHROPIC_BASE_URL = v1;
-  env.CURSOR_LOCAL_AGENT_API_KEY = env.CURSOR_LOCAL_AGENT_API_KEY || 'asx-proxy-dummy';
-  env.ANTHROPIC_AUTH_TOKEN = env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-dummy';
+  env.CURSOR_LOCAL_AGENT_API_KEY = proxyKey(env.CURSOR_LOCAL_AGENT_API_KEY);
+  env.ANTHROPIC_AUTH_TOKEN = proxyKey(env.ANTHROPIC_AUTH_TOKEN);
   env.CURSOR_ENABLE_AUTHLESS = '1';
   env.CURSOR_LOCAL_AGENT_MAX_RETRIES = env.CURSOR_LOCAL_AGENT_MAX_RETRIES || '1';
   if (models.length) env.AGENT_LOCAL_MODELS = models.join(',');
@@ -598,7 +606,7 @@ function injectDevinProxy(tmpDir: string | undefined, proxyBaseUrl: string, env:
   const credPath = path.join(dataDir, 'credentials.toml');
   const merged = overlayToml(userDevin ? readTextIfExists(path.join(userDevin, 'credentials.toml')) : '', {
     preamble: {
-      windsurf_api_key: '"asx-proxy-dummy"',
+      windsurf_api_key: JSON.stringify(proxyKey()),
       api_server_url: JSON.stringify(base),
     },
   });

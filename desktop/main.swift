@@ -181,7 +181,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func pollUsage() {
         guard !usageInFlight, let url = URL(string: "http://127.0.0.1:\(gatewayPort())/api/usage?cached=1") else { return }
         usageInFlight = true
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        if let key = gatewayKey() { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let rows = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
                 ? data.flatMap { try? JSONDecoder().decode([UsageRow].self, from: $0) } : nil
@@ -528,9 +529,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         ProcessInfo.processInfo.environment["ASX_GATEWAY_PORT"] ?? "8080"
     }
 
+    /// First inbound key from gateway.json (nil = gateway auth off).
+    func gatewayKey() -> String? {
+        if let k = ProcessInfo.processInfo.environment["ASX_GATEWAY_KEY"], !k.isEmpty { return k }
+        let path = ProcessInfo.processInfo.environment["ASX_GATEWAY_CONFIG"]
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/asx/gateway.json")
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let keys = obj["apiKeys"] as? [String], let first = keys.first, !first.isEmpty else { return nil }
+        return first
+    }
+
     func loadDashboard() {
         let port = gatewayPort()
-        guard let url = URL(string: "http://127.0.0.1:\(port)/dashboard") else { return }
+        var comps = URLComponents(string: "http://127.0.0.1:\(port)/dashboard")
+        if let key = gatewayKey() { comps?.queryItems = [URLQueryItem(name: "key", value: key)] }
+        guard let url = comps?.url else { return }
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4))
     }
 

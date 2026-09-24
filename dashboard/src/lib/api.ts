@@ -10,6 +10,51 @@ export interface ModelGroupsResponse {
   families: Record<string, string>;
 }
 
+// Inbound API key (gateway.json apiKeys). `/dashboard?key=…` (the menubar opens
+// it that way) stores it; a 401 asks once. Without keys configured nothing changes.
+const KEY_STORAGE = 'asx-gateway-key';
+
+function storedKey(): string | null {
+  try { return localStorage.getItem(KEY_STORAGE); } catch { return null; }
+}
+
+function storeKey(key: string | null): void {
+  try {
+    if (key) localStorage.setItem(KEY_STORAGE, key);
+    else localStorage.removeItem(KEY_STORAGE);
+  } catch {}
+}
+
+(() => {
+  try {
+    const url = new URL(window.location.href);
+    const key = url.searchParams.get('key');
+    if (key) {
+      storeKey(key);
+      url.searchParams.delete('key');
+      window.history.replaceState(null, '', url.toString());
+    }
+  } catch {}
+})();
+
+let prompting: Promise<string | null> | null = null;
+
+export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const withKey = (key: string | null): RequestInit => (key
+    ? { ...init, headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${key}` } }
+    : init);
+  let r = await fetch(input, withKey(storedKey()));
+  if (r.status !== 401) return r;
+  prompting ??= Promise.resolve(window.prompt('asx gateway API key (gateway.json apiKeys)'))
+    .finally(() => { setTimeout(() => { prompting = null; }, 0); });
+  const key = await prompting;
+  if (!key) return r;
+  storeKey(key);
+  r = await fetch(input, withKey(key));
+  if (r.status === 401) storeKey(null);
+  return r;
+}
+
 export async function fetchHealth(): Promise<boolean> {
   try {
     const r = await fetch('/healthz');
@@ -27,7 +72,7 @@ export interface UsageResponse {
 }
 
 export async function fetchUsage(force = false): Promise<UsageResponse> {
-  const r = await fetch(force ? '/api/usage?refresh=1' : '/api/usage');
+  const r = await apiFetch(force ? '/api/usage?refresh=1' : '/api/usage');
   const refreshIn = Number(r.headers.get('x-usage-refresh-in'));
   const j = await r.json();
   let rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
@@ -54,7 +99,7 @@ export interface StatsSummary {
 
 export async function fetchStatsSummary(days = 30): Promise<StatsSummary | null> {
   try {
-    const r = await fetch(`/api/stats/summary?days=${days}`);
+    const r = await apiFetch(`/api/stats/summary?days=${days}`);
     const j = await r.json();
     return j && Array.isArray(j.daily) ? j : null;
   } catch {
@@ -71,13 +116,13 @@ export interface StatsAccountRow {
 }
 
 export async function fetchStats(): Promise<StatsAccountRow[]> {
-  const r = await fetch('/api/stats');
+  const r = await apiFetch('/api/stats');
   const j = await r.json();
   return Array.isArray(j) ? j : [];
 }
 
 export async function fetchModelGroups(force = false): Promise<ModelGroupsResponse> {
-  const r = await fetch(force ? '/api/model-groups?refresh=1' : '/api/model-groups');
+  const r = await apiFetch(force ? '/api/model-groups?refresh=1' : '/api/model-groups');
   const j = await r.json();
   return {
     groups: j.groups || [],
@@ -87,7 +132,7 @@ export async function fetchModelGroups(force = false): Promise<ModelGroupsRespon
 }
 
 export async function saveRoutePriority(policy: RoutePriorityPolicy): Promise<RoutePriorityPolicy> {
-  const r = await fetch('/api/route-priority', {
+  const r = await apiFetch('/api/route-priority', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ policy }),
@@ -97,7 +142,7 @@ export async function saveRoutePriority(policy: RoutePriorityPolicy): Promise<Ro
 }
 
 export async function preferBackend(modelId: string, provider: string): Promise<RoutePriorityPolicy | undefined> {
-  const r = await fetch('/api/route-priority/prefer', {
+  const r = await apiFetch('/api/route-priority/prefer', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ modelId, provider }),
