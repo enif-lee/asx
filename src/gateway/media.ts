@@ -26,7 +26,7 @@ import { CODEX_URL, codexAuthFromCred } from '../proxy/adapters/codex.js';
 import { grokUpstream } from '../proxy/adapters/grok.js';
 import { AGY_API_BASE, agyAuthHeaders } from '../proxy/adapters/agy.js';
 import { agyOAuthFromCred } from '../proxy/agy-codeassist.js';
-import { noteUpstreamResult } from './cooldown.js';
+import { accountCooledUntil, noteUpstreamResult } from './cooldown.js';
 import { acceptWebSocket, registerUpgradeHandler, rejectUpgrade, type WebsocketDeps } from './responses-ws.js';
 import { dlog } from '../utils/log.js';
 
@@ -66,16 +66,9 @@ async function readRaw(req: http.IncomingMessage): Promise<Buffer> {
 /** Accounts of a provider, profile-header account first. */
 function accountsFor(provider: string, headerProfile?: string, list: () => Array<{ name: string; provider: string }> = listAccounts): string[] {
   const names = list().filter((a) => normalizeProvider(a.provider) === provider).map((a) => a.name);
-  const ordered = headerProfile && names.includes(headerProfile) ? [headerProfile, ...names.filter((n) => n !== headerProfile)] : names;
-  return ordered;
-}
-
-async function firstCred(ctx: MediaContext, provider: string, accept: (c: Cred) => boolean = () => true): Promise<{ account: string; cred: Cred } | null> {
-  for (const account of accountsFor(provider, ctx.headerProfile, ctx.opts.listAccounts)) {
-    const cred = await ctx.getCredential(account).catch(() => null);
-    if (cred && accept(cred)) return { account, cred };
-  }
-  return null;
+  if (headerProfile && names.includes(headerProfile)) return [headerProfile, ...names.filter((n) => n !== headerProfile)];
+  // Routable accounts first; cooling ones (quota hit) only as a last resort.
+  return [...names.filter((n) => !accountCooledUntil(n)), ...names.filter((n) => accountCooledUntil(n))];
 }
 
 function codexHeaders(cred: string, extra: Record<string, string> = {}): Record<string, string> {
@@ -101,10 +94,15 @@ async function forward(
   model: string,
   build: (token: string) => { url: string; headers: Record<string, string>; body: string | Uint8Array; method?: string },
   transform?: (j: any) => any,
-): Promise<void> {
+  tryNext = false,
+): Promise<boolean> {
   const started = Date.now();
   const cred = await ctx.getCredential(account);
-  if (!cred) { sendJson(ctx.res, 401, { error: `No active credential found for account '${account}'` }); return; }
+  if (!cred) {
+    if (tryNext) return false;
+    sendJson(ctx.res, 401, { error: `No active credential found for account '${account}'` });
+    return true;
+  }
   const first = build(cred.token);
   let upstreamRes: Response;
   let errText: string | undefined;
@@ -114,7 +112,7 @@ async function forward(
       if (!upstreamRes.ok) errText = await upstreamRes.text();
     } else {
       ({ res: upstreamRes, errText } = await fetchUpstreamWithRetry(first, undefined, {
-        retries: 2,
+        retries: tryNext ? 0 : 2,
         onAuthRefresh: async () => {
           const fresh = await ctx.getCredential(account, true).catch(() => null);
           return fresh ? build(fresh.token) : null;
@@ -122,10 +120,15 @@ async function forward(
       }));
     }
   } catch (e: any) {
+    if (tryNext) return false;
     sendJson(ctx.res, 502, { error: { message: `upstream request failed: ${e?.message || e}`, type: 'upstream_error' } });
-    return;
+    return true;
   }
   noteUpstreamResult(account, provider, upstreamRes.status, upstreamRes.headers, errText);
+  if (tryNext && (upstreamRes.status === 429 || upstreamRes.status >= 500)) {
+    dlog(`[asx-gateway] media ${model} on ${account}: HTTP ${upstreamRes.status} — trying next account`);
+    return false;
+  }
   ctx.stats.recordRequest({
     account, provider, model, source: 'media', stream: false,
     status: upstreamRes.ok && errText == null ? 'ok' : 'upstream_error', httpStatus: upstreamRes.status,
@@ -134,14 +137,36 @@ async function forward(
   if (errText != null) {
     ctx.res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
     ctx.res.end(errText);
-    return;
+    return true;
   }
   if (transform && (upstreamRes.headers.get('content-type') || '').includes('json')) {
     const j = await upstreamRes.json().catch(() => null);
     sendJson(ctx.res, upstreamRes.status, j == null ? {} : transform(j));
-    return;
+    return true;
   }
   await pipeUpstreamResponse(upstreamRes, ctx.res, () => false);
+  return true;
+}
+
+/** Try each account of a provider in order until one answers (429/5xx fail over). */
+async function forwardAcross(
+  ctx: MediaContext,
+  provider: string,
+  accept: (c: Cred) => boolean,
+  model: string,
+  build: (token: string) => { url: string; headers: Record<string, string>; body: string | Uint8Array; method?: string },
+  transform?: (j: any, account: string) => any,
+): Promise<boolean> {
+  const candidates: string[] = [];
+  for (const account of accountsFor(provider, ctx.headerProfile, ctx.opts.listAccounts)) {
+    const cred = await ctx.getCredential(account).catch(() => null);
+    if (cred && accept(cred)) candidates.push(account);
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const account = candidates[i];
+    if (await forward(ctx, account, provider, model, build, transform ? (j) => transform(j, account) : undefined, i < candidates.length - 1)) return true;
+  }
+  return false;
 }
 
 // --- images -------------------------------------------------------------------
@@ -190,32 +215,30 @@ async function handleImages(ctx: MediaContext, kind: 'generations' | 'edits'): P
   }
   const model = imageBaseModel(body.model);
   if (XAI_IMAGE_MODELS.has(model)) {
-    const hit = await firstCred(ctx, 'grok');
-    if (!hit) { unsupported(ctx.res, `/v1/images/${kind} with ${model}`, 'grok'); return; }
     const xbody: any = { ...body, model };
     // xAI takes a single `image` reference for edits.
     if (kind === 'edits' && Array.isArray(xbody.images) && xbody.images[0] && !xbody.image) {
       xbody.image = { url: xbody.images[0].image_url, type: 'image_url' };
       delete xbody.images;
     }
-    await forward(ctx, hit.account, 'grok', model, (token) => {
+    const done = await forwardAcross(ctx, 'grok', () => true, model, (token) => {
       const { base, headers } = xaiBase(token, model);
       return { url: `${base}/images/${kind}`, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(xbody) };
     });
+    if (!done) unsupported(ctx.res, `/v1/images/${kind} with ${model}`, 'grok');
     return;
   }
   if (!CODEX_IMAGE_MODELS.has(model)) {
     sendJson(ctx.res, 400, { error: { message: `unsupported image model ${body.model}`, type: 'invalid_request_error', param: 'model' } });
     return;
   }
-  const hit = await firstCred(ctx, 'codex');
-  if (!hit) { unsupported(ctx.res, `/v1/images/${kind}`, 'codex'); return; }
   const cbody = { ...body, model };
-  await forward(ctx, hit.account, 'codex', model, (token) => ({
+  const done = await forwardAcross(ctx, 'codex', () => true, model, (token) => ({
     url: `${CODEX_BASE}/images/${kind}`,
     headers: codexHeaders(token, { 'content-type': 'application/json', accept: cbody.stream ? 'text/event-stream' : 'application/json' }),
     body: JSON.stringify(cbody),
   }));
+  if (!done) unsupported(ctx.res, `/v1/images/${kind}`, 'codex');
 }
 
 // --- videos -------------------------------------------------------------------
@@ -256,7 +279,11 @@ async function handleVideoCreate(ctx: MediaContext, endpoint: 'generations' | 'e
   const account = await videoAccount(ctx);
   if (!account) { unsupported(ctx.res, '/v1/videos', 'grok'); return; }
   const xbody = { ...body, model };
-  if (openaiShape && xbody.seconds != null && xbody.duration == null) xbody.duration = Number(xbody.seconds);
+  // OpenAI's `seconds` is xAI's `duration` (xAI rejects both together).
+  if (xbody.seconds != null) {
+    if (xbody.duration == null) xbody.duration = Number(xbody.seconds);
+    delete xbody.seconds;
+  }
   await forward(ctx, account, 'grok', model, (token) => {
     const { base, headers } = xaiBase(token, model);
     return { url: `${base}/videos/${endpoint}`, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(xbody) };
@@ -323,14 +350,13 @@ async function handleInteractions(ctx: MediaContext): Promise<void> {
   }
   if (typeof body.model === 'string') body.model = body.model.replace(/^models\//, '');
   // Interactions is a Gemini API surface; Code Assist OAuth accounts don't serve it.
-  const hit = await firstCred(ctx, 'agy', (c) => !agyOAuthFromCred(c.token));
-  if (!hit) { unsupported(ctx.res, '/v1beta/interactions', 'Gemini API-key (agy)'); return; }
   const qs = body.stream ? '?alt=sse' : '';
-  await forward(ctx, hit.account, 'agy', body.model || body.agent, (token) => ({
+  const done = await forwardAcross(ctx, 'agy', (c) => !agyOAuthFromCred(c.token), body.model || body.agent, (token) => ({
     url: `${AGY_API_BASE}/v1beta/interactions${qs}`,
     headers: { 'Content-Type': 'application/json', ...agyAuthHeaders(token) },
     body: JSON.stringify(body),
   }));
+  if (!done) unsupported(ctx.res, '/v1beta/interactions', 'Gemini API-key (agy)');
 }
 
 // --- realtime / live ----------------------------------------------------------
@@ -436,7 +462,9 @@ export function realtimeUpstreamUrl(urlPath: string, rawUrl: string): string | u
   if (/^\/v1\/realtime\/?$/.test(urlPath)) {
     const callId = q.get('call_id');
     if (callId) return `${wsBase}/realtime?intent=quicksilver&call_id=${encodeURIComponent(callId)}`;
-    return `${OPENAI_REALTIME_WS}?model=${encodeURIComponent(liveModel(q.get('model')))}`;
+    // api.openai.com serves the public realtime models; gpt-live-1-codex is
+    // only valid on the ChatGPT call / sideband surface.
+    return `${OPENAI_REALTIME_WS}?model=${encodeURIComponent(q.get('model') || 'gpt-realtime')}`;
   }
   return undefined;
 }
@@ -472,7 +500,7 @@ async function handleRealtimeUpgrade(req: http.IncomingMessage, socket: Duplex, 
     rejectUpgrade(socket, 400, 'Bad Request', JSON.stringify({ error: { message: 'realtime requires a codex account', code: 'unsupported_backend' } }));
     return true;
   }
-  const headers = codexHeaders(cred.token, { 'OpenAI-Beta': 'realtime=v1' });
+  const headers = codexHeaders(cred.token);
   for (const h of LIVE_HEADERS) { const v = req.headers[h]; if (typeof v === 'string' && v) headers[h] = v; }
   dlog(`[asx-gateway] realtime websocket ${urlPath} → ${target.replace(/\?.*/, '')} (${account})`);
   const upstream = new UpstreamWebSocket(target, { headers } as any);

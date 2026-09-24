@@ -126,7 +126,7 @@ describe('media and realtime surfaces', () => {
   });
 
   it('maps realtime websocket paths to upstream URLs', () => {
-    expect(realtimeUpstreamUrl('/v1/realtime', '/v1/realtime?model=gpt-realtime')).toBe('wss://api.openai.com/v1/realtime?model=gpt-live-1-codex');
+    expect(realtimeUpstreamUrl('/v1/realtime', '/v1/realtime?model=gpt-realtime')).toBe('wss://api.openai.com/v1/realtime?model=gpt-realtime');
     expect(realtimeUpstreamUrl('/v1/realtime', '/v1/realtime?call_id=rtc_1')).toBe('wss://chatgpt.com/backend-api/codex/realtime?intent=quicksilver&call_id=rtc_1');
     expect(realtimeUpstreamUrl('/v1/realtime/calls/rtc_2', '/v1/realtime/calls/rtc_2')).toBe('wss://chatgpt.com/backend-api/codex/realtime/calls/rtc_2');
     expect(realtimeUpstreamUrl('/v1/live/c3', '/v1/live/c3')).toBe('wss://chatgpt.com/backend-api/codex/live/c3');

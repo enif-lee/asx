@@ -20,7 +20,9 @@ import { claudeAccountCooledUntil } from './claude-ratelimit.js';
 import { noteUpstreamResult } from './cooldown.js';
 import { bindAffinity, orderCandidates, sessionAffinityKey } from './account-selector.js';
 import { getGatewayConfig } from './gateway-config.js';
-import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath } from './inbound-auth.js';
+import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isInternalRequest } from './inbound-auth.js';
+
+const FAIL_FAST_HEADER = 'x-asx-fail-fast';
 import { findModelForLookup, formatModelsList, geminiModelObject, selectModelsFormat } from './models-format.js';
 import { applyThinkingOverride } from './model-suffix.js';
 import { applyPayloadRules } from '../proxy/payload-rules.js';
@@ -161,6 +163,45 @@ export async function resolveTarget(
  */
 function isUnknownTarget(t: { unknown: boolean; route: ParsedModelRoute }, headerProfile: string | undefined, opts: GatewayServerOptions): boolean {
   return t.unknown && (!!t.route.excluded || (!headerProfile && !opts.defaultProfile));
+}
+
+type Attempt = { account: string; realModel: string; cred?: GatewayCredential | null };
+type CompactResult = { ok: true; body: any } | { ok: false; status: number; errText: string };
+
+/**
+ * Accounts to try for one request. Pinned requests get their one account; a bare /
+ * aliased model walks every serving account in selector order (CLIProxyAPI:
+ * one round covers all credentials, capped by maxRetryAccounts; requestRetry
+ * adds whole rounds).
+ */
+function planAttempts(
+  first: { route: ParsedModelRoute; targetAccount: string; cred: GatewayCredential | null },
+  requestedModel: string,
+  headerProfile: string | undefined,
+  headers: http.IncomingHttpHeaders,
+  body: any,
+): Attempt[] {
+  const { route } = first;
+  if (route.pinned || headerProfile || (route.candidates?.length ?? 0) < 2) {
+    return [{ account: first.targetAccount, realModel: route.realModel, cred: first.cred }];
+  }
+  const gcfg = getGatewayConfig();
+  const affinityKey = gcfg.routing.sessionAffinity.enabled ? sessionAffinityKey(headers, body) : undefined;
+  const decoration = route.realModel.startsWith(route.candidates![0].realModel)
+    ? route.realModel.slice(route.candidates![0].realModel.length) : '';
+  const ordered = orderCandidates(route.candidates!, { cfg: gcfg, key: requestedModel, affinityKey });
+  const perRound = ordered.slice(0, gcfg.retry.maxRetryAccounts || ordered.length);
+  const attempts: Attempt[] = [];
+  for (let r = 0; r < 1 + gcfg.retry.requestRetry; r++) {
+    for (const c of perRound) {
+      attempts.push({
+        account: c.accountName,
+        realModel: `${c.realModel}${decoration}`,
+        ...(r === 0 && c.accountName === first.targetAccount ? { cred: first.cred } : {}),
+      });
+    }
+  }
+  return attempts;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -650,59 +691,27 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const rawBody = await readBody(req);
       let bodyObj: any = {};
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
+      if (bodyObj.stream === true) {
+        sendJson(res, 400, { error: { message: 'stream is not supported on /responses/compact', type: 'invalid_request_error', param: 'stream' } });
+        return;
+      }
       const target = await resolveTarget(opts, bodyObj.model || '', headerProfile);
       if (isUnknownTarget(target, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, bodyObj.model);
         return;
       }
-      const { cred, targetAccount, route } = target;
-      if (!cred) {
-        sendJson(res, 401, { error: `No active credential found for account '${targetAccount}'. Run: asx login <provider>` });
-        return;
+      const attempts = planAttempts(target, bodyObj.model || '', headerProfile, req.headers, bodyObj);
+      let last: CompactResult | undefined;
+      for (const a of attempts) {
+        const cred = a.cred !== undefined ? a.cred : await getGatewayCredential(opts, a.account);
+        if (!cred) { last = { ok: false, status: 401, errText: JSON.stringify({ error: `No active credential found for account '${a.account}'. Run: asx login <provider>` }) }; continue; }
+        last = await compactOnce(bodyObj, a.account, cred, a.realModel, req.headers, a !== attempts[attempts.length - 1]);
+        if (last.ok || (last.status !== 429 && last.status < 500)) break;
+        dlog(`[gateway:${reqId}] compact on ${a.account} failed (${last.status}) — trying next account`);
       }
-      const provider = cred.provider.toLowerCase();
-      if (bodyObj.stream === true) {
-        sendJson(res, 400, { error: { message: 'stream is not supported on /responses/compact', type: 'invalid_request_error', param: 'stream' } });
-        return;
-      }
-      const upstreamCompact = provider === 'codex'
-        ? (token: string) => ({ url: `${CODEX_URL}/compact`, headers: codexForwardHeaders(token, req.headers), body: JSON.stringify({ ...expandCompactionCapsules(bodyObj), model: route.realModel }) })
-        : provider === 'grok' && isXaiApiKeyCred(cred.token)
-          ? (token: string) => ({
-            url: 'https://api.x.ai/v1/responses/compact',
-            headers: { 'content-type': 'application/json', Authorization: `Bearer ${grokToken(token)}` },
-            body: JSON.stringify(xaiCompactBody(expandCompactionCapsules(bodyObj), route.realModel)),
-          })
-          : undefined;
-      const started = Date.now();
-      if (upstreamCompact) {
-        try {
-          const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(upstreamCompact(cred.token), undefined, {
-            onAuthRefresh: async () => {
-              const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-              return fresh ? upstreamCompact(fresh.token) : null;
-            },
-          });
-          noteUpstreamResult(targetAccount, provider, upstreamRes.status, upstreamRes.headers, errText);
-          stats.recordRequest({ account: targetAccount, provider, model: route.realModel, source: 'codex', stream: false, status: upstreamRes.ok ? 'ok' : 'upstream_error', httpStatus: upstreamRes.status, durationMs: Date.now() - started });
-          if (errText != null) {
-            res.writeHead(upstreamRes.status, { 'Content-Type': upstreamRes.headers.get('content-type') || 'application/json' });
-            res.end(errText);
-          } else {
-            await pipeUpstreamResponse(upstreamRes, res, () => false);
-          }
-        } catch (e: any) {
-          sendJson(res, 502, { error: 'compact upstream failed', message: e?.message || String(e) });
-        }
-        return;
-      }
-      const local = await runLocalCompaction(bodyObj, targetAccount, route.realModel, req.headers);
-      if (!local.ok) {
-        res.writeHead(local.status, { 'Content-Type': 'application/json' });
-        res.end(local.errText);
-        return;
-      }
-      sendJson(res, 200, compactionResponse(route.realModel, local.capsule, local.usage));
+      if (!last) last = { ok: false, status: 401, errText: JSON.stringify({ error: 'No active credential' }) };
+      if (last.ok) sendJson(res, 200, last.body);
+      else { res.writeHead(last.status, { 'Content-Type': 'application/json' }); res.end(last.errText); }
       return;
     }
 
@@ -815,26 +824,15 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
       // Candidate accounts: one for pinned requests; for a bare / aliased model the
       // selector orders every account serving it (strategy, affinity, cooldowns).
-      type Attempt = { account: string; realModel: string; cred?: GatewayCredential | null };
-      let attempts: Attempt[] = [{ account: first.targetAccount, realModel: route.realModel, cred: first.cred }];
       const affinityKey = gcfg.routing.sessionAffinity.enabled ? sessionAffinityKey(req.headers, body) : undefined;
-      if (!route.pinned && !headerProfile && (route.candidates?.length ?? 0) > 1) {
-        const decoration = route.realModel.startsWith(route.candidates![0].realModel)
-          ? route.realModel.slice(route.candidates![0].realModel.length) : '';
-        const ordered = orderCandidates(route.candidates!, { cfg: gcfg, key: requestedModel, affinityKey });
-        const cap = gcfg.retry.requestRetry > 0
-          ? Math.min(ordered.length, 1 + gcfg.retry.requestRetry, gcfg.retry.maxRetryAccounts || ordered.length)
-          : 1;
-        attempts = ordered.slice(0, cap).map((c) => ({
-          account: c.accountName,
-          realModel: `${c.realModel}${decoration}`,
-          ...(c.accountName === first.targetAccount ? { cred: first.cred } : {}),
-        }));
-      }
+      const attempts = planAttempts(first, requestedModel, headerProfile, req.headers, body);
 
       for (let attemptIdx = 0; attemptIdx < attempts.length; attemptIdx++) {
         const attempt = attempts[attemptIdx];
+        // Internal loopback turns with more accounts to try skip same-account retries.
+        const failFast = isInternalRequest(req) && req.headers[FAIL_FAST_HEADER] === '1';
         const lastAttempt = attemptIdx === attempts.length - 1;
+        const upstreamRetries = lastAttempt && !failFast ? {} : { retries: 0 };
         const targetAccount = attempt.account;
         const realModel = attempt.realModel;
         const cred = attempt.cred !== undefined ? attempt.cred : await getGatewayCredential(opts, targetAccount);
@@ -918,7 +916,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (up) {
             dlog(`[gateway:${reqId}] passthrough ${targetAccount} (${sourceFamily}, model: ${realModel})`);
             const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(up, pickBackend(targetProvider) ?? undefined, {
-              ...(lastAttempt ? {} : { retries: 1 }),
+              ...upstreamRetries,
               // L1: a claude-family 401 can be a stale OAuth token — force-refresh
               // the account credential once and retry with a rebuilt request.
               onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
@@ -990,7 +988,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
         const fetchCommon = () => fetchUpstreamWithRetry(up, backend, {
-          ...(lastAttempt ? {} : { retries: 1 }),
+          ...upstreamRetries,
           // L1: claude-family OAuth — one force-refresh + rebuild on a 401.
           // agy OAuth gets the same treatment (expired access token → refresh → retry).
           onAuthRefresh: (targetFamily === 'messages' || (targetFamily === 'generateContent' && agyOAuthFromCred(cred.token)))
@@ -1188,6 +1186,55 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
   });
 
+  // One compaction attempt on one account: Codex / xAI-key compact upstream
+  // (Codex falls back to an inline compaction_trigger turn when the retired
+  // endpoint 404s); everything else summarizes locally.
+  async function compactOnce(bodyObj: any, account: string, cred: GatewayCredential, realModel: string, headers: http.IncomingHttpHeaders, failFast = false): Promise<CompactResult> {
+    const provider = cred.provider.toLowerCase();
+    const started = Date.now();
+    const record = (ok: boolean, httpStatus: number) => stats.recordRequest({
+      account, provider, model: realModel, source: 'codex', stream: false,
+      status: ok ? 'ok' : 'upstream_error', httpStatus, durationMs: Date.now() - started,
+    });
+    const upstreamCompact = provider === 'codex'
+      ? (token: string) => ({ url: `${CODEX_URL}/compact`, headers: codexForwardHeaders(token, headers), body: JSON.stringify({ ...expandCompactionCapsules(bodyObj), model: realModel }) })
+      : provider === 'grok' && isXaiApiKeyCred(cred.token)
+        ? (token: string) => ({
+          url: 'https://api.x.ai/v1/responses/compact',
+          headers: { 'content-type': 'application/json', Authorization: `Bearer ${grokToken(token)}` },
+          body: JSON.stringify(xaiCompactBody(expandCompactionCapsules(bodyObj), realModel)),
+        })
+        : undefined;
+    if (upstreamCompact) {
+      try {
+        const { res: upstreamRes, errText } = await fetchUpstreamWithRetry(upstreamCompact(cred.token), undefined, {
+          retries: 1,
+          onAuthRefresh: async () => {
+            const fresh = await getGatewayCredential(opts, account, true).catch(() => null);
+            return fresh ? upstreamCompact(fresh.token) : null;
+          },
+        });
+        noteUpstreamResult(account, provider, upstreamRes.status, upstreamRes.headers, errText);
+        // ChatGPT retired /responses/compact (Codex ≥0.15x compacts with an inline
+        // compaction_trigger). Run that natively so the item stays Codex-issued.
+        if (provider === 'codex' && upstreamRes.status === 404) {
+          const native = await runCodexTriggerCompaction(bodyObj, account, realModel, headers, failFast);
+          record(native.ok, native.ok ? 200 : native.status);
+          return native.ok ? { ok: true, body: native.body } : native;
+        }
+        const text = errText ?? await upstreamRes.text();
+        record(upstreamRes.ok && errText == null, upstreamRes.status);
+        if (!upstreamRes.ok || errText != null) return { ok: false, status: upstreamRes.status, errText: text };
+        try { return { ok: true, body: JSON.parse(text) }; } catch { return { ok: false, status: 502, errText: text }; }
+      } catch (e: any) {
+        return { ok: false, status: 502, errText: JSON.stringify({ error: 'compact upstream failed', message: e?.message || String(e) }) };
+      }
+    }
+    const local = await runLocalCompaction(bodyObj, account, realModel, headers, failFast);
+    record(local.ok, local.ok ? 200 : local.status);
+    return local.ok ? { ok: true, body: compactionResponse(realModel, local.capsule, local.usage) } : local;
+  }
+
   // Local summarization turn for backends without native compaction: a loopback
   // non-stream /v1/responses call pinned to the resolved account, so whatever
   // passthrough / COMMON path that backend needs is reused as-is.
@@ -1196,6 +1243,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     account: string,
     realModel: string,
     headers: http.IncomingHttpHeaders,
+    failFast = false,
   ): Promise<{ ok: true; capsule: string; usage: { input: number; output: number } } | { ok: false; status: number; errText: string }> {
     const summaryReq = { ...buildSummaryRequest(body), model: realModel };
     try {
@@ -1205,6 +1253,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           'content-type': 'application/json',
           [INTERNAL_HEADER]: INTERNAL_TOKEN,
           'x-asx-profile': account,
+          ...(failFast ? { [FAIL_FAST_HEADER]: '1' } : {}),
           ...(typeof headers['user-agent'] === 'string' ? { 'user-agent': headers['user-agent'] } : {}),
         },
         body: JSON.stringify(summaryReq),
@@ -1219,6 +1268,63 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       }
       const usage = { input: Number(payload?.usage?.input_tokens) || 0, output: Number(payload?.usage?.output_tokens) || 0 };
       return { ok: true, capsule: sealCapsule({ summary, model: realModel, account }), usage };
+    } catch (e: any) {
+      return { ok: false, status: 502, errText: JSON.stringify({ error: { message: `compaction failed: ${e?.message || e}`, type: 'upstream_error' } }) };
+    }
+  }
+
+  // Codex-native compaction through an inline compaction_trigger turn (loopback,
+  // pinned to the account). Returns a /responses/compact-shaped body.
+  async function runCodexTriggerCompaction(
+    body: any,
+    account: string,
+    realModel: string,
+    headers: http.IncomingHttpHeaders,
+    failFast = false,
+  ): Promise<{ ok: true; body: any } | { ok: false; status: number; errText: string }> {
+    const input = Array.isArray(body?.input) ? body.input
+      : typeof body?.input === 'string' ? [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: body.input }] }] : [];
+    const turn = { ...body, model: realModel, stream: true, input: [...input.filter((it: any) => it?.type !== 'compaction_trigger'), { type: 'compaction_trigger' }] };
+    try {
+      const fwd: Record<string, string> = {};
+      for (const h of ['user-agent', 'originator', 'session_id', 'conversation_id', 'version']) {
+        const v = headers[h];
+        if (typeof v === 'string' && v) fwd[h] = v;
+      }
+      const r = await fetch(`http://127.0.0.1:${selfPort}/v1/responses`, {
+        method: 'POST',
+        headers: { ...fwd, 'content-type': 'application/json', accept: 'text/event-stream', [INTERNAL_HEADER]: INTERNAL_TOKEN, 'x-asx-profile': account, ...(failFast ? { [FAIL_FAST_HEADER]: '1' } : {}) },
+        body: JSON.stringify(turn),
+      });
+      const text = await r.text();
+      if (!r.ok) return { ok: false, status: r.status, errText: text };
+      const items: any[] = [];
+      let completed: any;
+      for (const line of text.split('\n')) {
+        if (!line.startsWith('data:')) continue;
+        try {
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev?.type === 'response.output_item.done' && ev.item) items.push(ev.item);
+          if (ev?.type === 'response.completed') completed = ev.response;
+        } catch {}
+      }
+      const output = items.filter((it) => it?.type === 'compaction' || it?.type === 'compaction_summary');
+      if (!output.length) {
+        const m = text.match(/backend codex error (\d{3})/);
+        return { ok: false, status: m ? Number(m[1]) : 502, errText: JSON.stringify({ error: { message: 'codex returned no compaction item', type: 'upstream_error' } }) };
+      }
+      return {
+        ok: true,
+        body: {
+          id: completed?.id || `resp_asx_compact_${Date.now()}`,
+          object: 'response.compaction',
+          status: 'completed',
+          created_at: completed?.created_at || Math.floor(Date.now() / 1000),
+          model: realModel,
+          output,
+          ...(completed?.usage ? { usage: completed.usage } : {}),
+        },
+      };
     } catch (e: any) {
       return { ok: false, status: 502, errText: JSON.stringify({ error: { message: `compaction failed: ${e?.message || e}`, type: 'upstream_error' } }) };
     }
