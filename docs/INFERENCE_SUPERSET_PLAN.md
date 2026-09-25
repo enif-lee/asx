@@ -969,3 +969,31 @@ pi 하네스는 이 머신에 설치되어 있지 않아 제외했습니다.
 - [x] 7.3 interactions (API 키 계정 전용)
 - [x] 7.4 realtime, live
 - [x] `docs/PROXY_PROTOCOL.md` 범위 갱신
+
+## 12. 교차 하네스 장기 세션 점검 (2026-09-25)
+
+claude·codex·grok 하네스 × claude·codex·grok 백엔드(일부 cursor 포함)를 실제 하네스 바이너리로 돌렸습니다. 러너는 `scripts/verify-long-sessions.mjs`와 `scripts/verify-native-features.mjs`입니다.
+
+| 묶음 | 시나리오 | 결과 |
+|---|---|---|
+| 서브에이전트, `/goal`, 3턴 resume | 3 × 3 × 3 = 27 | 전부 통과 |
+| 편집 도구, 이미지 입력, 웹 페치, 웹 검색, `/compact` | 3 × 3 × 5 = 45 | 전부 통과 |
+| 10턴 연속 세션, 세션 중 게이트웨이 재시작 | 3 × 3 × 2 = 18 | 전부 통과 |
+| cursor 하네스·백엔드 (서브에이전트, goal, resume) | 12 | 전부 통과 |
+
+실패로 기록된 실행 중 일부는 맥북이 배터리 상태에서 덮개가 닫혀 잠든 동안 생긴 것(`pmset` 로그로 확인)이었고, 깨어난 뒤 재실행해 통과했습니다.
+
+### 찾아서 고친 장기 세션 문제
+
+| 문제 | 영향 | 수정 |
+|---|---|---|
+| undici HTTP/2가 큰 요청 본문(약 128KB)에서 멈춤 | 대화가 길어지거나 `/compact`하면 응답이 10분간 없음 | 업스트림 HTTP/1.1 keep-alive 기본, `ASX_PROXY_ENABLE_H2=1`로 선택 |
+| Codex 롤아웃이 임시 `CODEX_HOME`에 저장되고 SQLite를 파일별로 링크 | `asx codex` 세션 resume 불가, DB 열기 실패 | 프로필별 고정 홈, `sqlite_home`을 `~/.codex`로 지정 |
+| grok OIDC 토큰 만료 시 갱신 없음 | 세션 도중 모든 요청 401 | 모든 프로바이더에서 401이면 강제 갱신 후 1회 재시도 |
+| `/v1/models`가 매번 원격 카탈로그 새로고침 | 하네스·서브에이전트 시작마다 8초 | 10분 TTL, 백그라운드 갱신 |
+| `tool_choice`가 wire 변환 없이 전달 | grok 서브에이전트·goal 보조 호출 400 | COMMON 정규화, 백엔드별 렌더링 |
+| Claude `input_schema` 최상위 `oneOf` | grok 도구가 Claude 백엔드에서 400 | 스키마 병합 |
+| Claude Code WebSearch가 grok 백엔드에서 결과 없음 | 검색 불가 | COMMON `web_search` 이벤트, xAI Responses로 검색 |
+| 도구 결과 이미지 유실 | chat·Responses 백엔드에서 이미지 못 봄 | 이미지 user 메시지로 전달 |
+| 업스트림 오류를 200 텍스트로 전달 | 하네스가 재시도·compact하지 못하고 오류를 기록에 남김 | wire별 오류 상태·프레임, 컨텍스트 초과는 compact 트리거 문구 |
+| 이름 없는 도구 호출, 빈 call id, 빈 input | 다음 턴부터 계속 400 | 히스토리 정리, id 생성, 최소 input |
