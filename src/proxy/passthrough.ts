@@ -22,6 +22,7 @@ import {
   claudeTokenFromCred,
   stripClaudeThinkingForForcedTools,
   stripSynthesizedSearchBlocks,
+  claudeBetaHeader,
 } from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
@@ -87,9 +88,7 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
   const url = `${CLAUDE_API_BASE}${isCountTokens ? '/v1/messages/count_tokens' : '/v1/messages'}?beta=true`;
   // Merge the agent's beta list with the OAuth-required entries so feature betas
   // (interleaved-thinking, context-1m, ...) survive while auth keeps working.
-  const agentBeta = String(agentHeaders?.['anthropic-beta'] || '')
-    .split(',').map((s) => s.trim()).filter(Boolean);
-  const beta = [...new Set(['claude-code-20250219', 'oauth-2025-04-20', ...agentBeta])].join(',');
+  const beta = claudeBetaHeader(String(agentHeaders?.['anthropic-beta'] || ''));
   // Forward the client-fingerprint headers a real Claude Code sends (openclaude
   // client.ts: x-app, X-Claude-Code-Session-Id, x-stainless-*, x-client-request-id).
   const fwd: Record<string, string> = {};

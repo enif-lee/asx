@@ -97,6 +97,10 @@ export interface CommonRequest {
   // backends can apply family-specific rules (e.g. Claude keeps thinking only for
   // Claude-family agents that can store signed thinking blocks).
   sourceFamily?: string;
+  /** Anthropic auto-mode body field. Opaque; only the Claude backend echoes it. */
+  anthropicSafeguards?: unknown;
+  /** Agent `anthropic-beta` values, split and trimmed. Claude backend merges them. */
+  anthropicBeta?: string[];
 }
 
 // Events flow backend -> COMMON -> agent.
@@ -126,6 +130,8 @@ export type CommonEvent =
   | { type: 'tool_call'; id: string; name: string; arguments: string; signature?: string }
   | { type: 'usage'; usage: CommonUsage }
   | { type: 'web_search'; id: string; query: string; results: WebSearchResult[] }
+  // Anthropic auto-mode classifier verdicts (message_delta.delta.safeguard_results).
+  | { type: 'safeguard_results'; results: unknown }
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string };
 
@@ -135,6 +141,8 @@ export interface CommonResponse {
   toolCalls?: CommonToolCall[];
   finishReason?: string;
   usage?: CommonUsage;
+  /** Anthropic auto-mode classifier verdicts, keyed by tool-use id. */
+  safeguardResults?: unknown;
 }
 
 // Provider acting as the AGENT (the binary talking TO the proxy).
@@ -208,6 +216,7 @@ export interface StreamCtx {
   toolNamespaces?: string[]; // from CommonRequest — split `${ns}__${name}` back into namespaced calls
   customTools?: Set<string>; // tool names declared as codex custom/freeform — emit custom_tool_call
   webSearches?: number;      // web_search result blocks already emitted (Anthropic agent)
+  safeguardResults?: unknown; // Anthropic auto-mode verdicts to put on the final message_delta
 }
 
 export interface ProxyStartOptions {

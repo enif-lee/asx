@@ -126,6 +126,8 @@ export const claudeAgent: AgentAdapter = {
       tools: tools && tools.length ? tools : undefined,
       toolChoice: normalizeToolChoice(body.tool_choice),
       parallelToolCalls: body.tool_choice?.disable_parallel_tool_use === true ? false : undefined,
+      // Auto-mode server classifier request: opaque, echoed to Anthropic only.
+      ...(Array.isArray(body.safeguards) ? { anthropicSafeguards: body.safeguards } : {}),
       stream: !!body.stream,
       maxTokens: body.max_tokens,
       temperature: body.temperature,
@@ -236,7 +238,17 @@ export const claudeAgent: AgentAdapter = {
     out += closeAny();
     const stopReason = ctx.items!.length ? 'tool_use' : 'end_turn';
     return out
-      + anthEvent('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 0 } })
+      + anthEvent('message_delta', {
+        type: 'message_delta',
+        delta: {
+          stop_reason: stopReason,
+          stop_sequence: null,
+          // Auto-mode verdicts ride the same final delta Anthropic puts them on;
+          // a turn without them latches Claude Code to local classification.
+          ...(ctx.safeguardResults !== undefined ? { safeguard_results: ctx.safeguardResults } : {}),
+        },
+        usage: { output_tokens: 0 },
+      })
       + anthEvent('message_stop', { type: 'message_stop' });
   },
   formatResponse(resp: CommonResponse, _req: CommonRequest) {
@@ -263,7 +275,12 @@ export const claudeAgent: AgentAdapter = {
       content.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
     }
     if (!content.length) content.push({ type: 'text', text: '' });
-    return { id: 'msg_asx', type: 'message', role: 'assistant', content, stop_reason: (resp.toolCalls || []).length ? 'tool_use' : 'end_turn', usage: ZERO_USAGE };
+    return {
+      id: 'msg_asx', type: 'message', role: 'assistant', content,
+      stop_reason: (resp.toolCalls || []).length ? 'tool_use' : 'end_turn',
+      usage: ZERO_USAGE,
+      ...(resp.safeguardResults !== undefined ? { safeguard_results: resp.safeguardResults } : {}),
+    };
   },
   // Anthropic GET /v1/models shape. Claude Code only queries this when
   // CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 (set by the proxy injector); the returned
@@ -458,6 +475,18 @@ function commonToAnthMessages(messages: CommonMessage[], replayThinking = false)
   return out;
 }
 
+/**
+ * `anthropic-beta` for Anthropic OAuth inference: the OAuth pair first, then
+ * the agent's own values (auto-mode-classifier, dangerous-tool-use, …) in order,
+ * deduped. Accepts the raw header or a split list. Never allowlist — Claude Code
+ * adds betas every release.
+ */
+export function claudeBetaHeader(agentBeta: string | string[] | undefined): string {
+  const list = Array.isArray(agentBeta) ? agentBeta : String(agentBeta || '').split(',');
+  const agent = list.map((s) => s.trim()).filter(Boolean);
+  return [...new Set(['claude-code-20250219', 'oauth-2025-04-20', ...agent])].join(',');
+}
+
 /** Ids of search blocks the gateway synthesized from another provider's search. */
 export const ASX_SEARCH_ID_PREFIX = 'srvtoolu_asx_';
 
@@ -576,6 +605,8 @@ export const claudeBackend: BackendAdapter = {
       max_tokens: req.maxTokens || 8192,
       // The API expects subscriber clients to send this identity triple.
       metadata: { user_id: claudeMetadataUserId(cred, sessionId) },
+      // Auto-mode server classifier check (only a Messages agent sets it).
+      ...(req.anthropicSafeguards !== undefined ? { safeguards: req.anthropicSafeguards } : {}),
     };
     // Extended thinking: a cross-provider agent (codex/grok) cannot store Anthropic
     // thinking blocks + signatures, and replaying a tool-use turn without them is a hard
@@ -630,7 +661,7 @@ export const claudeBackend: BackendAdapter = {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,
         'anthropic-version': '2023-06-01',
-        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+        'anthropic-beta': claudeBetaHeader(req.anthropicBeta),
         'anthropic-dangerous-direct-browser-access': 'true',
         'User-Agent': CLAUDE_CLI_USER_AGENT,
         'x-app': 'cli',
@@ -690,6 +721,10 @@ export const claudeBackend: BackendAdapter = {
       let j: any; try { j = JSON.parse(payload); } catch { continue; }
       const u = anthropicUsage(j);
       if (u) out.push({ type: 'usage', usage: u });
+      // Presence, not truthiness: an empty verdict list still has to come back.
+      if (j.type === 'message_delta' && j.delta && typeof j.delta === 'object' && 'safeguard_results' in j.delta) {
+        out.push({ type: 'safeguard_results', results: j.delta.safeguard_results });
+      }
       if (j.type === 'content_block_start' && j.content_block?.type === 'tool_use') {
         out.push({ type: 'tool_call_delta', index: j.index ?? 0, id: j.content_block.id, name: j.content_block.name });
       } else if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') {

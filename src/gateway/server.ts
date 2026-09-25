@@ -333,6 +333,20 @@ export function dropNamelessToolCalls<T extends { messages: Array<{ role: string
   return changed ? { ...req, messages } : req;
 }
 
+/** `anthropic-beta` header → trimmed list. */
+export function splitBetaHeader(v: string | string[] | undefined): string[] {
+  return (Array.isArray(v) ? v.join(',') : String(v || '')).split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+/** errText when it is an Anthropic error object (`{type:'error', error:{…}}`). */
+export function anthropicErrorBody(errText: string | undefined): unknown {
+  if (!errText) return undefined;
+  try {
+    const j = JSON.parse(errText);
+    return j && j.type === 'error' && j.error && typeof j.error === 'object' ? j : undefined;
+  } catch { return undefined; }
+}
+
 /** The human message inside a provider error body (Anthropic / OpenAI / Gemini / ChatGPT shapes). */
 export function upstreamErrorMessage(errText: string | undefined): string {
   if (!errText) return '';
@@ -1094,6 +1108,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
         const common = dropNamelessToolCalls(agent.parseRequest(urlPath, body));
         common.sourceFamily = sourceFamily;
+        if (sourceFamily === 'messages') common.anthropicBeta = splitBetaHeader(req.headers['anthropic-beta']);
         const buildCommon = (token: string) => {
           const built = backend.buildRequest(common, token);
           return { ...built, body: applyPayloadRules(built.body, gcfg, payloadTarget(targetFamily), clientBody) };
@@ -1143,6 +1158,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
           const detail = (errText ?? '').slice(0, 300);
           finishRequest(newUsageAcc(), 'upstream_error', { httpStatus: upstreamRes.status, stream: common.stream, error: detail });
+          // Anthropic's own error JSON goes back untouched: Claude Code reads the
+          // status + message (e.g. a rejected dangerous-tool-use beta) verbatim.
+          const rawAnthropic = sourceFamily === 'messages' && targetFamily === 'messages' ? anthropicErrorBody(errText) : undefined;
+          if (rawAnthropic && upstreamRes.status >= 400 && upstreamRes.status !== 401 && upstreamRes.status !== 403) {
+            try { await upstreamRes.body?.cancel(); } catch {}
+            const h: Record<string, string> = { 'Content-Type': 'application/json' };
+            const ra = upstreamRes.headers.get('retry-after');
+            if (ra) h['retry-after'] = ra;
+            res.writeHead(upstreamRes.status, h);
+            res.end(errText);
+            return;
+          }
           const msg = `[asx-gateway] backend ${targetProvider} (${targetAccount}) error ${upstreamRes.status}: ${upstreamErrorMessage(errText) || detail}`;
           try { await upstreamRes.body?.cancel(); } catch {}
           sendUpstreamError(res, sourceFamily, upstreamRes, upstreamRes.ok ? 502 : upstreamRes.status, msg);
@@ -1192,6 +1219,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
                 await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
                   if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
                   if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
+                  if (ev.type === 'safeguard_results') { ctx.safeguardResults = ev.results; return; }
                   if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
                   if (ev.type === 'done' || ev.type === 'error') {
                     // One terminal frame ends the agent stream — upstreams that emit an
@@ -1270,6 +1298,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
               if (ev.type === 'error') { requestActivity.fail(); sawError = true; lastError = ev.message || ''; }
               if (ev.type === 'usage') { usage = mergeUsage(usage, ev.usage); return; }
+              if (ev.type === 'safeguard_results') { ctx.safeguardResults = ev.results; return; }
               if (ev.type === 'text') text += ev.text;
               else if (ev.type === 'web_search') searches.push(ev);
               else if (ev.type === 'error') text += ev.message;
@@ -1298,7 +1327,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           }
           if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
           const parts = searches.length ? [...searches, ...(text ? [{ type: 'text' as const, text }] : [])] : undefined;
-          res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason, ...(parts ? { parts } : {}) }, common)));
+          res.end(JSON.stringify(agent.formatResponse({
+            text, toolCalls, finishReason,
+            ...(parts ? { parts } : {}),
+            ...(ctx.safeguardResults !== undefined ? { safeguardResults: ctx.safeguardResults } : {}),
+          }, common)));
         }
         return;
       }

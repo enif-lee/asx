@@ -65,6 +65,7 @@ describe('same-schema passthrough (Phase 1)', () => {
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG_ABC"}}\n\n',
       'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"tool_use_id":"toolu_01ABC","verdict":"allow"}]},"usage":{"output_tokens":3}}\n\n',
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('');
     const restore = mockUpstream((url, init) => {
@@ -89,11 +90,12 @@ describe('same-schema passthrough (Phase 1)', () => {
         ],
         tools: [{ type: 'web_search_20250305', name: 'web_search' }],
         custom_provider_field: { keep: 'me' },
+        safeguards: [{ type: 'dangerous_tool_use', classifier_context: 'opaque' }],
         stream: true,
       };
       const res = await nativeFetch(`${proxy.url}/v1/messages`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'interleaved-thinking-2025-05-14' },
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'anthropic-beta': 'interleaved-thinking-2025-05-14,auto-mode-classifier-2026-07-16,dangerous-tool-use-2026-09-03' },
         body: JSON.stringify(reqBody),
       });
       expect(res.status).toBe(200);
@@ -115,6 +117,10 @@ describe('same-schema passthrough (Phase 1)', () => {
       expect(captured!.body.messages[1].content[0]).toEqual({ type: 'thinking', thinking: 'prior', signature: 'SIG_OLD' });
       expect(captured!.body.tools).toEqual([{ type: 'web_search_20250305', name: 'web_search' }]);
       expect(captured!.body.custom_provider_field).toEqual({ keep: 'me' });
+      // Auto-mode classifier request rides through untouched.
+      expect(captured!.body.safeguards).toEqual([{ type: 'dangerous_tool_use', classifier_context: 'opaque' }]);
+      expect(String(captured!.headers['anthropic-beta'])).toContain('auto-mode-classifier-2026-07-16');
+      expect(String(captured!.headers['anthropic-beta'])).toContain('dangerous-tool-use-2026-09-03');
 
       // Auth rewritten to the backend credential; agent beta features merged in.
       expect(captured!.headers.authorization ?? captured!.headers.Authorization).toBe('Bearer sk-ant-oat-XYZ');

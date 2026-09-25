@@ -151,6 +151,10 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
 
       const common = agent.parseRequest(urlPath, body);
       common.sourceFamily = sourceFamily;
+      if (sourceFamily === 'messages') {
+        const beta = req.headers['anthropic-beta'];
+        common.anthropicBeta = (Array.isArray(beta) ? beta.join(',') : String(beta || '')).split(',').map((s) => s.trim()).filter(Boolean);
+      }
       dlog(`[asx-proxy] req model=${common.model} msgs=${common.messages.length} stream=${common.stream} prompt~="${(common.messages.at(-1)?.content || '').slice(0, 50)}"`);
 
       const up = backend.buildRequest(common, cred);
@@ -166,6 +170,13 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
       if (!upstreamRes.ok || errText != null) {
         const detail = (errText ?? '').slice(0, 300);
         dlog(`[asx-proxy] upstream error ${upstreamRes.status}: ${detail}`);
+        // Anthropic error JSON on a Messages → Claude call: real status + raw body,
+        // not a fake assistant message (Claude Code reads beta rejections from it).
+        if (sourceFamily === 'messages' && wireFamilyForProvider(backendProvider) === 'messages' && upstreamRes.status >= 400 && isAnthropicErrorText(errText)) {
+          res.writeHead(upstreamRes.status, { 'Content-Type': 'application/json' });
+          res.end(errText);
+          return;
+        }
         const msg = `[asx-proxy] backend ${backendProvider} error ${upstreamRes.status}: ${detail}`;
         if (common.stream) {
           res.writeHead(200, agent.streamHeaders());
@@ -199,6 +210,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         const flush = async () => { for (const t of tools.list()) await writeChunk(agent.formatStreamChunk(t, ctx)); tools.clear(); };
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, async (ev) => {
+            if (ev.type === 'safeguard_results') { ctx.safeguardResults = ev.results; return; }
             if (ev.type === 'tool_call_delta') { tools.push(ev); return; }
             if (ev.type === 'done' || ev.type === 'error') {
               // A terminal frame ends the agent stream exactly once — upstreams
@@ -247,6 +259,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         const tools = toolAccumulator(common.tools);
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
+            if (ev.type === 'safeguard_results') { ctx.safeguardResults = ev.results; return; }
             if (ev.type === 'text') text += ev.text;
             else if (ev.type === 'tool_call_delta') tools.push(ev);
             else if (ev.type === 'done') finishReason = ev.finishReason;
@@ -260,7 +273,7 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         }
         const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason }, common)));
+        res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason, ...(ctx.safeguardResults !== undefined ? { safeguardResults: ctx.safeguardResults } : {}) }, common)));
       }
     } catch (err: any) {
       dlog('[asx-proxy] error:', err?.message || err);
@@ -281,6 +294,11 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
   const url = `http://127.0.0.1:${port}`;
   dlog(`[asx-proxy] listening on ${url} (agent=${agentProvider} backend=${backendProvider})`);
   return { url, port, stop: () => { try { server.close(); } catch {} } };
+}
+
+function isAnthropicErrorText(errText: string | undefined): boolean {
+  if (!errText) return false;
+  try { const j = JSON.parse(errText); return j?.type === 'error' && !!j.error && typeof j.error === 'object'; } catch { return false; }
 }
 
 // Rough Anthropic-compatible token estimate for count_tokens stubs.

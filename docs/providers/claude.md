@@ -57,6 +57,20 @@ User-Agent: claude-code/2.1.69
 
 thinking 블록: `{type:'thinking', thinking, signature}` 또는 `{type:'redacted_thinking', data}` → COMMON `parts` (`opaque: true`는 교차 경로에서 drop).
 
+### Auto mode 서버 분류기 (billing)
+
+Claude Code 2.1.278+의 auto mode는 무과금 서버 분류기를 일반 `/v1/messages` 요청에 붙여 보냅니다. 게이트웨이가 지켜야 하는 것은 세 가지입니다.
+
+- 요청 body의 `safeguards`와 에이전트의 `anthropic-beta` 목록(`auto-mode-classifier-*`, `dangerous-tool-use-*` 등, 허용 목록 없이 전부)이 `api.anthropic.com`까지 가야 합니다.
+- 응답의 `safeguard_results`가 SSE `message_delta.delta`(논스트림은 메시지 최상위)로 돌아와야 합니다. 판정은 tool-use id로 묶이므로 id를 바꾸면 안 됩니다.
+- 이 조건에서 받은 400(Anthropic 오류 JSON)은 상태와 본문을 그대로 돌려줘야 합니다. Claude Code는 이 오류로 beta를 끌지 판단합니다.
+
+passthrough는 원래 body·헤더·SSE 바이트를 그대로 보존해서 이미 됩니다. COMMON(교차 wire 또는 passthrough 429/5xx 폴백)도 이제 같은 결과를 냅니다. `CommonRequest.anthropicSafeguards`·`anthropicBeta`, `safeguard_results` 이벤트, `claudeBetaHeader`를 씁니다. 결과가 한 번이라도 빠지면 Claude Code는 그 세션을 로컬 분류로 고정합니다.
+
+Claude가 아닌 백엔드(Codex, Grok, Gemini, Z.AI, Cursor, Devin)는 분류기를 실행할 수 없으므로 `safeguard_results`를 만들어 내지 않습니다. 그런 모델을 쓰는 세션에서 `/status`의 **Auto mode server**는 `Disabled`가 정상입니다.
+
+자세한 내용은 `docs/plans/auto-mode-classifier-billing.md`, <https://code.claude.com/docs/en/auto-mode-classifier-billing>, <https://code.claude.com/docs/en/llm-gateway-protocol>를 참고하세요.
+
 ## COMMON / passthrough
 
 - 패밀리 `messages`. claude→claude는 passthrough (auth + model만 교체, thinking/이미지/native tool 보존).
