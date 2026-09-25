@@ -174,3 +174,36 @@ describe('codex view_image output', () => {
     expect(tool.content).toBe('');
   });
 });
+
+describe('codex sqlite state', () => {
+  it('adopts scratch-only databases without touching the user copy', async () => {
+    const fsm = await import('node:fs'); const osm = await import('node:os'); const pm = await import('node:path');
+    const { adoptCodexSqlite } = await import('./inject.js');
+    const user = fsm.mkdtempSync(pm.join(osm.tmpdir(), 'cx-user-'));
+    const scratch = fsm.mkdtempSync(pm.join(osm.tmpdir(), 'cx-scratch-'));
+    fsm.writeFileSync(pm.join(scratch, 'new_1.sqlite'), 'scratch-only');
+    fsm.writeFileSync(pm.join(scratch, 'state_5.sqlite'), 'scratch-dup');
+    fsm.writeFileSync(pm.join(user, 'state_5.sqlite'), 'user');
+    fsm.writeFileSync(pm.join(user, 'state_5.sqlite-wal'), 'user-wal');
+    fsm.symlinkSync(pm.join(user, 'state_5.sqlite-wal'), pm.join(scratch, 'state_5.sqlite-wal'));
+    adoptCodexSqlite(scratch, user);
+    expect(fsm.readFileSync(pm.join(user, 'new_1.sqlite'), 'utf8')).toBe('scratch-only');
+    expect(fsm.readFileSync(pm.join(user, 'state_5.sqlite'), 'utf8')).toBe('user');
+    expect(fsm.readFileSync(pm.join(user, 'state_5.sqlite-wal'), 'utf8')).toBe('user-wal');
+    expect(fsm.readdirSync(scratch).filter((n) => n.includes('.sqlite'))).toEqual([]);
+  });
+
+  it('points Codex sqlite_home at the user home and never links sqlite files', async () => {
+    const fsm = await import('node:fs'); const osm = await import('node:os'); const pm = await import('node:path');
+    const { injectProxyEndpoint } = await import('./inject.js');
+    const home = fsm.mkdtempSync(pm.join(osm.tmpdir(), 'cx-home-'));
+    fsm.mkdirSync(pm.join(home, '.codex'));
+    fsm.writeFileSync(pm.join(home, '.codex', 'state_5.sqlite'), 'x');
+    const tmp = fsm.mkdtempSync(pm.join(osm.tmpdir(), 'cx-tmp-'));
+    const env: NodeJS.ProcessEnv = { HOME: home };
+    await injectProxyEndpoint('codex', env, 'http://127.0.0.1:1', tmp, 'codex', undefined, ['m']);
+    const cfg = fsm.readFileSync(pm.join(env.CODEX_HOME!, 'config.toml'), 'utf8');
+    expect(cfg).toContain(`sqlite_home = ${JSON.stringify(pm.join(home, '.codex'))}`);
+    expect(fsm.existsSync(pm.join(env.CODEX_HOME!, 'state_5.sqlite'))).toBe(false);
+  });
+});

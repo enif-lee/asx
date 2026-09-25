@@ -71,6 +71,8 @@ export interface ShareHarnessHomeOptions {
    * scratch home, which is deleted when the launch ends.
    */
   ensureDirs?: string[];
+  /** Basenames matching this are never linked or copied. */
+  skipPattern?: RegExp;
   /** Basenames to copy (not symlink). Defaults to HARNESS_OVERRIDE_FILES. */
   override?: string[];
 }
@@ -111,7 +113,7 @@ export function shareHarnessHome(
   try { names = fs.readdirSync(userHome); } catch { return; }
 
   for (const name of names) {
-    if (shouldSkipName(name, extraSkip) || override.has(name)) continue;
+    if (shouldSkipName(name, extraSkip) || override.has(name) || opts.skipPattern?.test(name)) continue;
     const src = path.join(userHome, name);
     const dest = path.join(scratchHome, name);
     if (fs.existsSync(dest)) continue;

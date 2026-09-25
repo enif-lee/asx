@@ -171,7 +171,7 @@ function read(p) { try { return fs.readFileSync(p, 'utf8'); } catch { return nul
 function run(command, args, env, cwd) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { env: { ...env, NO_COLOR: '1' }, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
@@ -218,7 +218,7 @@ for (const harness of HARNESSES) {
         if (turnNo > 0 && harness === 'codex' && !sessionId) { failedTurn = turnNo; break; }
         const plan = await planHostAgentLaunch(profile, harness, harnessArgs(harness, model, turn, cwd, resume), { gatewayUrl: GATEWAY, cwd });
         last = await run(plan.command, plan.args, plan.env, cwd);
-        if (harness === 'codex' && turnNo === 0) sessionId = last.out.match(/session id:\s*([0-9a-f-]{36})/i)?.[1];
+        if (harness === 'codex' && turnNo === 0) sessionId = last.out.replace(/\x1b\[[0-9;]*m/g, '').match(/session id:\s*([0-9a-f-]{36})/i)?.[1];
         plan.cleanup?.();
         turnNo++;
         if (last.code !== 0) { failedTurn = turnNo; break; }

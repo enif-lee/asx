@@ -111,7 +111,7 @@ function check(kind, cwd, n) {
 function run(command, args, env, cwd) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { env: { ...env, NO_COLOR: '1' }, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
@@ -152,7 +152,7 @@ for (const harness of HARNESSES) {
         const args = baseArgs(harness, model, turns[t], cwd, resume);
         plan = await planHostAgentLaunch(profile, harness, args, { gatewayUrl: GATEWAY, cwd });
         last = await run(plan.command, plan.args, plan.env, cwd);
-        if (harness === 'codex' && t === 0) sessionId = last.out.match(/session id:\s*([0-9a-f-]{36})/i)?.[1];
+        if (harness === 'codex' && t === 0) sessionId = last.out.replace(/\x1b\[[0-9;]*m/g, '').match(/session id:\s*([0-9a-f-]{36})/i)?.[1];
         plan.cleanup?.();
         if (last.code !== 0) break;
       }

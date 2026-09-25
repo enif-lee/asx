@@ -42,6 +42,42 @@ export function stableHarnessHome(harness: string, profile: string): string {
   return dir;
 }
 
+/**
+ * Earlier launches symlinked Codex *.sqlite files one by one; a database first
+ * created inside the scratch home stayed a real file there while its later
+ * -wal/-shm pointed into ~/.codex — "unable to open database file". Move any
+ * such database into the user home when the user home has none, and remove
+ * every sqlite entry from the scratch home.
+ */
+export function adoptCodexSqlite(scratchHome: string, userHome: string): void {
+  let names: string[];
+  try { names = fs.readdirSync(scratchHome); } catch { return; }
+  for (const name of names.filter((n) => /\.sqlite$/.test(n))) {
+    const p = path.join(scratchHome, name);
+    let st: fs.Stats;
+    try { st = fs.lstatSync(p); } catch { continue; }
+    if (st.isFile()) {
+      const target = path.join(userHome, name);
+      // Never overwrite the user's own database (its -wal may hold data the
+      // main file doesn't show yet); only adopt names the user home lacks.
+      if (!fs.existsSync(target)) {
+        try {
+          fs.mkdirSync(userHome, { recursive: true });
+          fs.renameSync(p, target);
+          for (const suf of ['-wal', '-shm', '-journal']) {
+            try { if (fs.lstatSync(p + suf).isFile()) fs.renameSync(p + suf, target + suf); } catch {}
+          }
+        } catch (e: any) { dlog(`[asx-proxy] adopt ${name}: ${e?.message || e}`); }
+      } else {
+        dlog(`[asx-proxy] ${name}: user home already has one — dropping the scratch copy`);
+      }
+    }
+  }
+  for (const name of names.filter((n) => /\.sqlite(-wal|-shm|-journal)?$/.test(n))) {
+    try { fs.rmSync(path.join(scratchHome, name), { force: true }); } catch {}
+  }
+}
+
 /** Process-temp scratch when the caller omitted tmpDir. Not a persistent profile home. */
 function scratchAgentHome(provider: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-${provider}-`));
@@ -129,7 +165,14 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   // Codex keeps thread metadata in state_*.sqlite (shared) but rollouts under
   // sessions/ — which ~/.codex may not have yet. Without it the rollouts land
   // in the scratch home and `resume` fails later with "no rollout found".
-  shareHarnessHome(userHome, codexHome, { ensureDirs: ['sessions', 'archived_sessions'] });
+  // SQLite state (threads, goals, memories, logs) opens straight from the user
+  // home via sqlite_home: per-file symlinks broke because SQLite keeps its
+  // -wal/-shm beside the path it opened, not beside the symlink target.
+  if (userHome) adoptCodexSqlite(codexHome, userHome);
+  shareHarnessHome(userHome, codexHome, {
+    ensureDirs: ['sessions', 'archived_sessions'],
+    skipPattern: userHome ? /\.sqlite(-wal|-shm|-journal)?$/ : undefined,
+  });
 
   const cfgPath = path.join(codexHome, 'config.toml');
   const catalogPath = path.join(codexHome, 'models.json');
@@ -149,6 +192,7 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
       model_auto_compact_token_limit: String(Math.floor(modelWindow * 0.8)),
       model_supports_reasoning_summaries: 'false',
       model_reasoning_summary: q('none'),
+      ...(userHome ? { sqlite_home: q(userHome) } : {}),
       // Print/TUI analysis must be able to read the cwd without -b.
       approval_policy: q('on-failure'),
       approval_mode: q('on-failure'),
