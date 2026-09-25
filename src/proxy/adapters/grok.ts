@@ -4,7 +4,8 @@
 //   body { model, messages:[{role,content}], temperature, max_tokens, tools?, stream }
 //   stream response: strict chat.completion.chunk (id/object/created/model/choices required),
 //   terminated by `data: [DONE]`. Tool calls stream as delta.tool_calls[] and finish_reason=tool_calls.
-import { chatToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
+import { isContextOverflowMessage } from '../types.js';
+import { chatToolChoice, fitToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { codexBackend, messagesToInput } from './codex.js';
 import { crossWireFunctionTool } from '../native-tools.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx } from '../types.js';
@@ -61,9 +62,11 @@ export const grokAgent: AgentAdapter = {
       return chunk(delta, null);
     }
     if (ev.type === 'error') {
-      const delta: any = { content: `[asx-proxy] ${ev.message}` };
-      if (ctx.first) { delta.role = 'assistant'; ctx.first = false; }
-      return chunk(delta, null) + chunk({}, 'stop') + 'data: [DONE]\n\n';
+      // OpenAI mid-stream error chunk (no finish_reason, no [DONE]): SDKs raise
+      // and the harness retries, instead of storing the error as a reply.
+      const overflow = isContextOverflowMessage(ev.message);
+      const type = overflow ? 'invalid_request_error' : /rate.?limit|429/i.test(ev.message) ? 'rate_limit_exceeded' : 'server_error';
+      return `data: ${JSON.stringify({ error: { message: `[asx-gateway] ${ev.message}`, type, code: overflow ? 'context_length_exceeded' : type } })}\n\n`;
     }
     if (ev.type === 'done') {
       const reason = ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop');
@@ -156,7 +159,7 @@ export const grokBackend: BackendAdapter = {
         tools,
         include: ['web_search_call.action.sources'],
       };
-      const tc = responsesToolChoice(req.toolChoice);
+      const tc = responsesToolChoice(fitToolChoice(req.toolChoice, tools.map((t: any) => t.name).filter(Boolean)));
       if (tc) body.tool_choice = tc;
       if (req.maxTokens) body.max_output_tokens = req.maxTokens;
       return { url: upstream.url.replace(/\/chat\/completions$/, '/responses'), headers: upstream.headers, body: JSON.stringify(body) };
@@ -168,7 +171,7 @@ export const grokBackend: BackendAdapter = {
     const tools = chatToolsFromCommon(req.tools);
     if (tools) {
       body.tools = tools;
-      if (req.toolChoice) body.tool_choice = chatToolChoice(req.toolChoice);
+      if (req.toolChoice) body.tool_choice = chatToolChoice(fitToolChoice(req.toolChoice, tools.map((t: any) => t.function?.name)));
       if (req.parallelToolCalls != null) body.parallel_tool_calls = req.parallelToolCalls;
     }
     const upstream = grokUpstream(cred, choice.model);

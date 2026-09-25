@@ -55,7 +55,10 @@ export interface CommonMessage {
  * code context_length_exceeded), so agents re-phrase these.
  */
 export function isContextOverflowMessage(message: string | undefined): boolean {
-  return /prompt is too long|context[_ .-]?(length|window)[_ .-]?exceeded|exceeds? (the )?(model'?s? )?(maximum )?context|maximum context length|input (is )?too (long|large)|too many (input )?tokens|token limit|request too large for model/i.test(message || '');
+  const m = message || '';
+  // Quota / rate wording ("monthly token limit", "tokens per minute") is not an overflow.
+  if (/per (minute|hour|day)|monthly|quota|rate.?limit/i.test(m)) return false;
+  return /prompt is too long|context[_ .-]?(length|window)[_ .-]?exceeded|exceeds? (the )?(model'?s? )?(maximum )?context|maximum context length|input token count .* exceeds|maximum prompt length is|prompt exceeds max length|input (is )?too (long|large)|request too large for model/i.test(m);
 }
 
 // A tool the agent exposes to the model, normalized to name + JSON-schema params.

@@ -9,7 +9,7 @@
 //   streaming:      content_block_start{tool_use} -> content_block_delta{input_json_delta} ->
 //                   content_block_stop, then message_delta{stop_reason:'tool_use'}.
 import { isContextOverflowMessage } from '../types.js';
-import { anthropicToolChoice, normalizeToolChoice } from '../tool-choice.js';
+import { anthropicToolChoice, fitToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
 import { anthropicUsage } from '../usage-events.js';
@@ -200,7 +200,7 @@ export const claudeAgent: AgentAdapter = {
       if (!ev.query && (ctx.webSearches || 0) > 0) return '';
       ctx.webSearches = (ctx.webSearches || 0) + 1;
       out += closeAny();
-      const id = `srvtoolu_${String(ev.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24) || ctx.webSearches}`;
+      const id = `${ASX_SEARCH_ID_PREFIX}${String(ev.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24) || ctx.webSearches}`;
       const useIdx = ctx.nextIndex!++;
       const resIdx = ctx.nextIndex!++;
       return out
@@ -244,7 +244,7 @@ export const claudeAgent: AgentAdapter = {
     // parts is the normalized form when present; content falls back to resp.text.
     for (const p of resp.parts || []) {
       if (p.type === 'web_search') {
-        const id = `srvtoolu_${String(p.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24)}`;
+        const id = `${ASX_SEARCH_ID_PREFIX}${String(p.id).replace(/[^A-Za-z0-9_]/g, '').slice(-24)}`;
         content.push({ type: 'server_tool_use', id, name: 'web_search', input: { query: p.query } });
         content.push({ type: 'web_search_tool_result', tool_use_id: id, content: webSearchResultBlocks(p.results) });
       } else if (p.type === 'text' && p.text) content.push({ type: 'text', text: p.text });
@@ -458,6 +458,35 @@ function commonToAnthMessages(messages: CommonMessage[], replayThinking = false)
   return out;
 }
 
+/** Ids of search blocks the gateway synthesized from another provider's search. */
+export const ASX_SEARCH_ID_PREFIX = 'srvtoolu_asx_';
+
+/**
+ * Real Anthropic rejects replayed synthesized search blocks (no
+ * encrypted_content), e.g. after a mid-session switch to a Claude model:
+ * turn them into plain text before a Claude upstream sees them.
+ */
+export function stripSynthesizedSearchBlocks(messages: any[] | undefined): any[] | undefined {
+  if (!Array.isArray(messages)) return messages;
+  let changed = false;
+  const out = messages.map((m: any) => {
+    if (!Array.isArray(m?.content)) return m;
+    const content: any[] = [];
+    for (const b of m.content) {
+      if (b?.type === 'server_tool_use' && String(b.id || '').startsWith(ASX_SEARCH_ID_PREFIX)) { changed = true; continue; }
+      if (b?.type === 'web_search_tool_result' && String(b.tool_use_id || '').startsWith(ASX_SEARCH_ID_PREFIX)) {
+        changed = true;
+        const lines = (Array.isArray(b.content) ? b.content : []).map((r: any) => `- ${r.title || r.url}: ${r.url}`);
+        content.push({ type: 'text', text: `Web search results:\n${lines.join('\n')}` });
+        continue;
+      }
+      content.push(b);
+    }
+    return content.length === m.content.length && !changed ? m : { ...m, content: content.length ? content : [{ type: 'text', text: '' }] };
+  });
+  return changed ? out : messages;
+}
+
 function webSearchResultBlocks(results: Array<{ url: string; title?: string }>): any[] {
   return results.map((r) => ({ type: 'web_search_result', url: r.url, title: r.title || r.url, encrypted_content: '', page_age: null }));
 }
@@ -583,10 +612,11 @@ export const claudeBackend: BackendAdapter = {
       .filter((t: any) => t && t.name);
     if (tools.length) {
       body.tools = tools;
-      let tc = anthropicToolChoice(req.toolChoice) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
+      let tc = anthropicToolChoice(fitToolChoice(req.toolChoice, tools.map((t: any) => t.name))) || (req.parallelToolCalls === false ? { type: 'auto' } : undefined);
       // Some models (e.g. claude-opus-5-5) reject forced tool use outright.
       if (tc && (tc.type === 'any' || tc.type === 'tool') && CLAUDE_NO_FORCED_TOOL_CHOICE.has(choice.model)) tc = { type: 'auto' };
-      if (tc) body.tool_choice = req.parallelToolCalls === false ? { ...tc, disable_parallel_tool_use: true } : tc;
+      // disable_parallel_tool_use is only valid on auto / any / tool.
+      if (tc) body.tool_choice = req.parallelToolCalls === false && tc.type !== 'none' ? { ...tc, disable_parallel_tool_use: true } : tc;
     }
     // Anthropic 400s when thinking is combined with forced tool use (any/tool).
     if (body.tool_choice?.type === 'any' || body.tool_choice?.type === 'tool') {

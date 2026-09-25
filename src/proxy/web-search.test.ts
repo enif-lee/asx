@@ -78,3 +78,18 @@ describe('Anthropic server-side web search through the Claude backend', () => {
     expect(out).toContain('"query":"node lts"');
   });
 });
+
+describe('synthesized search blocks on a real Claude upstream', () => {
+  it('turns gateway-made search blocks into text, keeps real ones', async () => {
+    const { stripSynthesizedSearchBlocks } = await import('./adapters/claude.js');
+    const msgs = [{ role: 'assistant', content: [
+      { type: 'server_tool_use', id: 'srvtoolu_asx_1', name: 'web_search', input: { query: 'q' } },
+      { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_asx_1', content: [{ type: 'web_search_result', url: 'https://a', title: 'A' }] },
+      { type: 'server_tool_use', id: 'srvtoolu_real', name: 'web_search', input: { query: 'q' } },
+      { type: 'text', text: 'answer' },
+    ] }];
+    const out: any = stripSynthesizedSearchBlocks(msgs);
+    expect(out[0].content.map((b: any) => b.type)).toEqual(['text', 'server_tool_use', 'text']);
+    expect(out[0].content[0].text).toContain('https://a');
+  });
+});

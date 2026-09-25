@@ -63,7 +63,8 @@ export function chatContentFromParts(parts: import('../types.js').CommonPart[] |
 
 // COMMON messages -> Chat Completions messages, restoring assistant tool_calls and role=tool
 // results so a multi-turn tool session survives the round trip.
-export function chatMessagesFromCommon(system: string | undefined, messages: CommonMessage[]): any[] {
+export function chatMessagesFromCommon(system: string | undefined, messages: CommonMessage[], opts: { images?: boolean } = {}): any[] {
+  const allowImages = opts.images !== false;
   const out: any[] = [];
   if (system) out.push({ role: 'system', content: system });
   // Chat tool messages are text-only. Images a tool returned (Claude Read on a
@@ -78,9 +79,12 @@ export function chatMessagesFromCommon(system: string | undefined, messages: Com
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
-      out.push({ role: 'tool', tool_call_id: m.toolCallId || '', content: m.content || (m.parts?.some((p) => p.type === 'image') ? '(image attached below)' : '') });
-      for (const p of m.parts || []) {
-        if (p.type === 'image') pendingImages.push({ type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.data}` } });
+      const hasImage = m.parts?.some((p) => p.type === 'image');
+      out.push({ role: 'tool', tool_call_id: m.toolCallId || '', content: m.content || (hasImage ? (allowImages ? '(image attached below)' : '(image omitted: this model does not accept images)') : '') });
+      if (allowImages) {
+        for (const p of m.parts || []) {
+          if (p.type === 'image') pendingImages.push({ type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.data}` } });
+        }
       }
       continue;
     }

@@ -144,12 +144,12 @@ export function buildVirtualModels(): VirtualModelInfo[] {
 const MODEL_REFRESH_TTL_MS = 10 * 60_000;
 const FIRST_REFRESH_BUDGET_MS = 3_000;
 const refreshedAt = new Map<string, number>();
-let inflight: Promise<void> | null = null;
+const inflight = new Map<string, Promise<void>>();
 
 /** Test hook: forget refresh timestamps. */
 export function resetModelRefreshState(): void {
   refreshedAt.clear();
-  inflight = null;
+  inflight.clear();
 }
 
 export async function refreshAndBuildVirtualModels(
@@ -164,19 +164,25 @@ export async function refreshAndBuildVirtualModels(
   // Explicit fetch/credential injection (tests, CLI) keeps the old synchronous path.
   if (opts.force || opts.fetchImpl || opts.getCredential) {
     await refreshAccounts(accounts, opts);
+    for (const a of accounts) refreshedAt.set(a.name, Date.now());
     return buildVirtualModelsFrom(accounts);
   }
   const now = Date.now();
-  const stale = accounts.filter((a) => now - (refreshedAt.get(a.name) ?? 0) > MODEL_REFRESH_TTL_MS);
-  if (stale.length && !inflight) {
-    const neverLoaded = stale.some((a) => !refreshedAt.has(a.name));
-    for (const a of stale) refreshedAt.set(a.name, now);
-    inflight = refreshAccounts(stale, opts).finally(() => { inflight = null; });
-    // First load: give it a short budget so the picker isn't empty; afterwards
-    // the stale list is served and the refresh finishes in the background.
-    if (neverLoaded) {
-      await Promise.race([inflight, new Promise((r) => setTimeout(r, FIRST_REFRESH_BUDGET_MS).unref?.())]);
+  const waitFor: Promise<void>[] = [];
+  for (const a of accounts) {
+    const neverLoaded = !refreshedAt.has(a.name);
+    let job = inflight.get(a.name);
+    if (!job && (neverLoaded || now - refreshedAt.get(a.name)! > MODEL_REFRESH_TTL_MS)) {
+      // Timestamp on completion, so a concurrent first-load caller waits too.
+      job = refreshAccounts([a], opts).finally(() => { refreshedAt.set(a.name, Date.now()); inflight.delete(a.name); });
+      inflight.set(a.name, job);
     }
+    // First load: a short budget so the picker isn't empty; afterwards the
+    // cached list is served and the refresh finishes in the background.
+    if (job && neverLoaded) waitFor.push(job);
+  }
+  if (waitFor.length) {
+    await Promise.race([Promise.all(waitFor), new Promise((r) => setTimeout(r, FIRST_REFRESH_BUDGET_MS).unref?.())]);
   }
   return buildVirtualModelsFrom(accounts);
 }

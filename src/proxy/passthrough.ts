@@ -21,6 +21,7 @@ import {
   claudeSessionIdForMessages,
   claudeTokenFromCred,
   stripClaudeThinkingForForcedTools,
+  stripSynthesizedSearchBlocks,
 } from './adapters/claude.js';
 import { CODEX_URL, codexAuthFromCred } from './adapters/codex.js';
 import { AGY_API_BASE, agyAuthHeaders } from './adapters/agy.js';
@@ -102,7 +103,8 @@ function rewriteClaude({ path, body, cred, model, agentHeaders }: RewriteInput):
   // The session id in metadata.user_id must match the header the real client sends.
   const sessionId = fwd['x-claude-code-session-id'] || claudeSessionIdForMessages(body?.messages);
   fwd['x-claude-code-session-id'] = sessionId;
-  const rewritten = stripClaudeThinkingForForcedTools(withClaudeCodeIdentity(body, cred, sessionId));
+  const cleaned = body?.messages ? { ...body, messages: stripSynthesizedSearchBlocks(body.messages) } : body;
+  const rewritten = stripClaudeThinkingForForcedTools(withClaudeCodeIdentity(cleaned, cred, sessionId));
   return {
     url,
     headers: {
@@ -310,6 +312,14 @@ export interface PipeOptions {
   idleTimeoutMs?: number;
 }
 
+function idleErrorFrame(family: WireFamily | undefined, message: string): string {
+  const msg = `[asx-gateway] ${message}`;
+  if (family === 'messages') return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: msg } })}\n\n`;
+  if (family === 'responses') return `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { status: 'failed', error: { code: 'server_error', message: msg } } })}\n\n`;
+  if (family === 'generateContent') return `data: ${JSON.stringify({ error: { code: 503, message: msg, status: 'UNAVAILABLE' } })}\n\n`;
+  return `data: ${JSON.stringify({ error: { message: msg, type: 'server_error', code: 'server_error' } })}\n\n`;
+}
+
 function pipeIdleMs(opts: PipeOptions): number {
   if (opts.idleTimeoutMs && opts.idleTimeoutMs > 0) return opts.idleTimeoutMs;
   const env = Number(process.env.ASX_PROXY_IDLE_TIMEOUT_MS);
@@ -371,6 +381,8 @@ export async function pipeUpstreamResponse(
       if (r === 'idle') {
         dlog(`[asx-proxy] passthrough upstream idle for ${Math.round(idleMs / 1000)}s — closing`);
         opts.onError?.();
+        // End with the wire's own error frame so the harness retries the turn.
+        if (!toArray) { try { res.write(idleErrorFrame(opts.family, `upstream stream idle for ${Math.round(idleMs / 1000)}s`)); } catch {} }
         break;
       }
       const { done, value } = r;
@@ -385,7 +397,12 @@ export async function pipeUpstreamResponse(
           const outPiece = toArray ? toArray.push(piece) : piece;
           if (!outPiece.length) continue;
           if (!res.write(outPiece)) {
-            await new Promise<void>((r) => res.once('drain', r));
+            // Resolve on close/error too: a client that vanished while
+            // backpressured must not strand the pipe (and its upstream socket).
+            await new Promise<void>((r) => {
+              const done = () => { res.off?.('drain', done); res.off?.('close', done); res.off?.('error', done); r(); };
+              res.once('drain', done); res.once('close', done); res.once('error', done);
+            });
           }
         }
       }

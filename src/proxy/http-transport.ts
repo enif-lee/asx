@@ -28,7 +28,9 @@ let agent: Agent | undefined;
 export function upstreamDispatcher(): Dispatcher {
   if (!agent) {
     agent = new Agent({
-      connections: 32,
+      // HTTP/1.1 holds one socket per in-flight stream; many parallel
+      // subagents must not queue behind a small per-origin cap.
+      connections: Number(process.env.ASX_PROXY_MAX_CONNECTIONS) > 0 ? Number(process.env.ASX_PROXY_MAX_CONNECTIONS) : 256,
       // Sockets survive the gaps between agent turns instead of re-handshaking.
       keepAliveTimeout: 120_000,
       keepAliveMaxTimeout: 600_000,

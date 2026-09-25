@@ -311,3 +311,47 @@ describe('context overflow re-phrasing', () => {
     expect(c).toContain('response.failed');
   });
 });
+
+describe('review fixes', () => {
+  it('does not treat quota / rate wording as a context overflow', async () => {
+    const { isContextOverflowMessage } = await import('../proxy/types.js');
+    const { upstreamErrorResponse } = await import('./server.js');
+    expect(isContextOverflowMessage('You exceeded your monthly token limit')).toBe(false);
+    expect(isContextOverflowMessage('too many tokens per minute')).toBe(false);
+    expect(isContextOverflowMessage('The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).')).toBe(true);
+    expect(isContextOverflowMessage("This model's maximum prompt length is 131072 but the request contains 140000 tokens.")).toBe(true);
+    expect(upstreamErrorResponse('messages', 429, 'maximum context length reached for quota').status).toBe(429);
+  });
+
+  it('ends chat and Gemini streams with an error payload, not a success finish', async () => {
+    const { grokAgent } = await import('../proxy/adapters/grok.js');
+    const { agyAgent } = await import('../proxy/adapters/agy.js');
+    const g = grokAgent.formatStreamChunk({ type: 'error', message: 'upstream 503' }, { id: 'x', created: 0, model: 'm', first: false } as any);
+    expect(g).toContain('"error"');
+    expect(g).not.toContain('[DONE]');
+    expect(g).not.toContain('"finish_reason":"stop"');
+    const a = agyAgent.formatStreamChunk({ type: 'error', message: 'upstream 503' }, { id: 'x', created: 0, model: 'm', first: false } as any);
+    expect(a).toContain('"UNAVAILABLE"');
+    expect(a).not.toContain('SAFETY');
+  });
+
+  it('pairs id-less results only with the preceding assistant turn', async () => {
+    const { messagesToInput } = await import('../proxy/adapters/codex.js');
+    const out = messagesToInput([
+      { role: 'assistant', content: '', toolCalls: [{ id: '', name: 'a', arguments: '{}' }] },
+      { role: 'assistant', content: 'moved on' },
+      { role: 'tool', content: 'late result' },
+    ] as any, false);
+    expect(out.some((i: any) => i.type === 'function_call_output')).toBe(false);
+    expect(JSON.stringify(out)).toContain('Tool result: late result');
+  });
+
+  it('writes an error frame when the passthrough upstream goes idle', async () => {
+    const { pipeUpstreamResponse } = await import('../proxy/passthrough.js');
+    const stalled = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode('event: message_start\ndata: {}\n\n')); } });
+    const chunks: string[] = [];
+    const res: any = { writeHead() {}, write: (c: any) => { chunks.push(String(c)); return true; }, end() {}, once() {} };
+    await pipeUpstreamResponse(new Response(stalled, { headers: { 'content-type': 'text/event-stream' } }), res, () => false, { family: 'messages', idleTimeoutMs: 30 });
+    expect(chunks.join('')).toContain('event: error');
+  });
+});

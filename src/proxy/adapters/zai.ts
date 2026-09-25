@@ -1,5 +1,5 @@
 import type { BackendAdapter, CommonRequest, CommonEvent } from '../types.js';
-import { chatToolChoice } from '../tool-choice.js';
+import { chatToolChoice, fitToolChoice } from '../tool-choice.js';
 import { chatUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { chatMessagesFromCommon, chatToolsFromCommon, parseChatToolDeltas } from './util.js';
@@ -32,7 +32,8 @@ export const zaiBackend: BackendAdapter = {
 
   buildRequest(req: CommonRequest, cred: string) {
     const choice = resolveChoice('zai', req.model);
-    const messages = chatMessagesFromCommon(req.system, req.messages);
+    // GLM text models 400 on any image in history; only the V (vision) line takes them.
+    const messages = chatMessagesFromCommon(req.system, req.messages, { images: /glm-?\d[\d.]*v/i.test(choice.model) });
     const body: any = {
       model: choice.model,
       messages,
@@ -50,7 +51,7 @@ export const zaiBackend: BackendAdapter = {
     else if (effort && effort !== 'none' && effort !== 'off') body.thinking = { type: 'enabled' };
     else body.thinking = { type: 'disabled' };
     const tools = chatToolsFromCommon(req.tools);
-    if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = chatToolChoice(req.toolChoice); }
+    if (tools) { body.tools = tools; if (req.toolChoice) body.tool_choice = chatToolChoice(fitToolChoice(req.toolChoice, tools.map((t: any) => t.function?.name))); }
     return {
       url: ZAI_URL,
       headers: {

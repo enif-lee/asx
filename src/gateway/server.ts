@@ -213,7 +213,7 @@ function planAttempts(
  * harness's key — so they surface as 502 (a 401 makes Claude Code ask for /login).
  */
 export function upstreamErrorResponse(family: string | undefined, upstreamStatus: number, message: string): { status: number; body: unknown } {
-  if (isContextOverflowMessage(message)) {
+  if ((upstreamStatus === 400 || upstreamStatus === 413) && isContextOverflowMessage(message)) {
     // Say it the way the harness recognizes, so it compacts and continues.
     if (family === 'messages') return { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${message}` } } };
     if (family === 'generateContent') return { status: 400, body: { error: { code: 400, message: `The input token count exceeds the maximum number of tokens allowed. ${message}`, status: 'INVALID_ARGUMENT' } } };
@@ -311,17 +311,23 @@ function xaiCompactBody(body: any, model: string): any {
  */
 export function dropNamelessToolCalls<T extends { messages: Array<{ role: string; toolCalls?: Array<{ id: string; name: string }>; toolCallId?: string; content?: string; parts?: unknown[] }> }>(req: T): T {
   const dropped = new Set<string>();
+  let dropIdless = false; // a nameless call had no id: its result carries none either
   let changed = false;
   const messages = [];
   for (const m of req.messages) {
+    if (m.role !== 'tool') dropIdless = false;
     if (m.toolCalls?.some((tc) => !tc.name)) {
       changed = true;
-      for (const tc of m.toolCalls) if (!tc.name && tc.id) dropped.add(tc.id);
+      for (const tc of m.toolCalls) {
+        if (tc.name) continue;
+        if (tc.id) dropped.add(tc.id);
+        else dropIdless = true;
+      }
       const keep = m.toolCalls.filter((tc) => tc.name);
       if (keep.length || m.content || m.parts?.length) messages.push({ ...m, toolCalls: keep.length ? keep : undefined });
       continue;
     }
-    if (m.role === 'tool' && m.toolCallId && dropped.has(m.toolCallId)) { changed = true; continue; }
+    if (m.role === 'tool' && ((m.toolCallId && dropped.has(m.toolCallId)) || (!m.toolCallId && dropIdless))) { changed = true; continue; }
     messages.push(m);
   }
   return changed ? { ...req, messages } : req;
@@ -1092,7 +1098,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           const built = backend.buildRequest(common, token);
           return { ...built, body: applyPayloadRules(built.body, gcfg, payloadTarget(targetFamily), clientBody) };
         };
-        let up = buildCommon(cred.token);
+        // Track the token a 401 refresh handed out so later rebuilds (forced
+        // tool_choice retry, bootstrap retries) don't resend the stale one.
+        let currentToken = cred.token;
+        let up = buildCommon(currentToken);
 
         dlog(`[gateway:${reqId}] dispatching ${targetAccount} (${sourceProvider} -> ${targetProvider}, model: ${common.model})`);
 
@@ -1102,7 +1111,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           // agy OAuth gets the same treatment (expired access token → refresh → retry).
           onAuthRefresh: async () => {
             const fresh = await getGatewayCredential(opts, targetAccount, true).catch(() => null);
-            return fresh && fresh.token !== cred.token ? buildCommon(fresh.token) : null;
+            if (!fresh || fresh.token === currentToken) return null;
+            currentToken = fresh.token;
+            return buildCommon(currentToken);
           },
         });
         let { res: upstreamRes, errText } = await fetchCommon();
@@ -1110,7 +1121,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         if (targetFamily === 'messages' && isForcedToolChoiceUnsupported(upstreamRes.status, errText)) {
           CLAUDE_NO_FORCED_TOOL_CHOICE.add(resolveChoice('claude', common.model).model);
           dlog(`[gateway:${reqId}] ${common.model} rejects forced tool_choice — retrying with auto`);
-          up = buildCommon(cred.token);
+          up = buildCommon(currentToken);
           ({ res: upstreamRes, errText } = await fetchCommon());
         }
         noteUpstreamResult(targetAccount, targetProvider, upstreamRes.status, upstreamRes.headers, errText);
@@ -1203,7 +1214,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
                 lastError = '';
                 dlog(`[gateway:${reqId}] stream ended before first event — bootstrap retry (${bootstrapLeft} left)`);
                 try { await upstreamRes.body?.cancel(); } catch {}
-                up = buildCommon(cred.token);
+                up = buildCommon(currentToken);
                 ({ res: upstreamRes, errText } = await fetchCommon());
                 if (!upstreamRes.ok || errText != null) { threw = new Error(`upstream ${upstreamRes.status}: ${(errText || '').slice(0, 200)}`); }
                 else continue;
@@ -1278,6 +1289,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             });
           }
           const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
+          // Upstream failed with nothing usable: a real (retryable) error, not a
+          // 200 whose assistant text is the error.
+          if (sawError && !res.headersSent && !toolCalls.length && !searches.length) {
+            const why = lastError || text || 'stream failed';
+            sendUpstreamError(res, sourceFamily, undefined, isContextOverflowMessage(why) ? 400 : 502, `[asx-gateway] backend ${targetProvider} (${targetAccount}): ${why}`);
+            return;
+          }
           if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json' });
           const parts = searches.length ? [...searches, ...(text ? [{ type: 'text' as const, text }] : [])] : undefined;
           res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason, ...(parts ? { parts } : {}) }, common)));

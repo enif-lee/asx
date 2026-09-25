@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { geminiToolConfig } from '../tool-choice.js';
+import { isContextOverflowMessage } from '../types.js';
+import { fitToolChoice, geminiToolConfig } from '../tool-choice.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
 import { geminiUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -411,15 +412,11 @@ export const agyAgent: AgentAdapter = {
     }
 
     if (ev.type === 'error') {
-      return sse({
-        candidates: [{
-          finishReason: 'SAFETY',
-          content: {
-            role: 'model',
-            parts: [{ text: ev.message }],
-          },
-        }],
-      });
+      // Gemini API error payload (the shape google-genai raises on), not a
+      // SAFETY finish that the CLI would treat as a blocked answer.
+      const overflow = isContextOverflowMessage(ev.message);
+      const rate = /rate.?limit|429|resource.?exhausted/i.test(ev.message);
+      return sse({ error: { code: overflow ? 400 : rate ? 429 : 503, message: `[asx-gateway] ${ev.message}`, status: overflow ? 'INVALID_ARGUMENT' : rate ? 'RESOURCE_EXHAUSTED' : 'UNAVAILABLE' } });
     }
 
     return '';
@@ -522,7 +519,8 @@ export const agyBackend: BackendAdapter = {
     const tools = geminiToolsFromCommon(req.tools);
     if (tools) {
       body.tools = tools;
-      const toolConfig = tools.some((t: any) => t.functionDeclarations) ? geminiToolConfig(req.toolChoice) : undefined;
+      const fnNames = tools.flatMap((t: any) => (t.functionDeclarations || []).map((f: any) => f.name));
+      const toolConfig = fnNames.length ? geminiToolConfig(fitToolChoice(req.toolChoice, fnNames)) : undefined;
       if (toolConfig) body.toolConfig = toolConfig;
     }
 

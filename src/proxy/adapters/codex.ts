@@ -10,7 +10,7 @@
 //        response.function_call_arguments.delta {delta}, response.completed.
 import { isContextOverflowMessage } from '../types.js';
 import { claudeUuidFromSeed } from './claude.js';
-import { normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
+import { fitToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { randomUUID, createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonPart, CommonToolDef, StreamCtx } from '../types.js';
 import { responsesUsage } from '../usage-events.js';
@@ -163,8 +163,16 @@ export function messagesToInput(messages: CommonMessage[], replayReasoning: bool
         if (p.type === 'image') pendingImages.push({ type: 'input_image', image_url: `data:${p.mime};base64,${p.data}` });
       }
       let callId = m.toolCallId || '';
-      if (!callId) callId = pending.shift() || callIdFor(undefined);
-      else { const i = pending.indexOf(callId); if (i >= 0) pending.splice(i, 1); }
+      if (!callId) {
+        const paired = pending.shift();
+        if (!paired) {
+          // No call to answer: a dangling function_call_output 400s upstream,
+          // so keep the content as plain context instead.
+          out.push({ type: 'message', id: `msg_${msgSeq++}`, role: 'user', content: [{ type: 'input_text', text: `Tool result: ${m.content ?? ''}` }] });
+          continue;
+        }
+        callId = paired;
+      } else { const i = pending.indexOf(callId); if (i >= 0) pending.splice(i, 1); }
       // function_call_output's item id is optional; ChatGPT now rejects any id
       // not shaped like its own (`fc…`), e.g. Gemini's UUID call ids. The
       // call_id alone links the output to its function_call.
@@ -176,6 +184,7 @@ export function messagesToInput(messages: CommonMessage[], replayReasoning: bool
       continue;
     }
     if (m.role === 'assistant') {
+      pending.length = 0; // results only answer the immediately preceding assistant turn
       out.push(...reasoningItems(m.parts, replayReasoning));
       if (hasVisibleContent(m)) {
         out.push({ type: 'message', id: `msg_${msgSeq++}`, role: 'assistant', content: responsesContent(m.parts, m.content, true) });
@@ -229,7 +238,7 @@ export const codexBackend: BackendAdapter = {
       stream: true,           // codex backend only streams; server accumulates if agent wanted non-stream
       store: false,
       tools,
-      tool_choice: responsesToolChoice(req.toolChoice, new Set((req.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name))) || 'auto',
+      tool_choice: responsesToolChoice(fitToolChoice(req.toolChoice, tools.map((t: any) => t.name).filter(Boolean)), new Set((req.tools || []).filter((t) => t.native?.kind === 'codex_custom').map((t) => t.name))) || 'auto',
       parallel_tool_calls: req.parallelToolCalls ?? false,
       reasoning: { effort: req.reasoningEffort || choice.effort || 'low' },
       // Ask for signed reasoning blobs so the next turn's input can replay them,
@@ -526,7 +535,8 @@ export const codexAgent: AgentAdapter = {
       if (ctx.textOpen) return '';
       ctx.textOpen = true;
       ctx.textIndex = ctx.nextIndex!++;
-      ctx.itemId = 'msg_' + ctx.id;
+      // Text can be split by tool calls / web searches: each item needs its own id.
+      ctx.itemId = ctx.textIndex === 0 ? 'msg_' + ctx.id : `msg_${ctx.id}_${ctx.textIndex}`;
       ctx.acc = '';
       return resp('response.output_item.added', { type: 'response.output_item.added', output_index: ctx.textIndex, item: { id: ctx.itemId, type: 'message', role: 'assistant', content: [] } })
         + resp('response.content_part.added', { type: 'response.content_part.added', item_id: ctx.itemId, output_index: ctx.textIndex, content_index: 0, part: { type: 'output_text', text: '' } });

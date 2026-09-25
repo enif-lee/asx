@@ -30,6 +30,16 @@ export function normalizeToolChoice(tc: any): CommonToolChoice | undefined {
   }
 }
 
+/**
+ * A forced choice naming a tool the backend didn't receive as a function
+ * (a hosted tool such as web_search, or one dropped cross-wire) becomes
+ * "some tool" — naming it would 400 upstream.
+ */
+export function fitToolChoice(tc: CommonToolChoice | undefined, names: Iterable<string>): CommonToolChoice | undefined {
+  if (!tc || typeof tc === 'string') return tc;
+  return new Set(names).has(tc.name) ? tc : 'required';
+}
+
 /** OpenAI Chat Completions (grok, zai, cursor chat). */
 export function chatToolChoice(tc: CommonToolChoice | undefined): any {
   if (!tc) return undefined;
