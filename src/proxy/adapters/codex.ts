@@ -138,6 +138,21 @@ function hasVisibleContent(m: CommonMessage): boolean {
 
 // COMMON messages -> Responses `input` items, preserving reasoning items, tool
 // calls and results so a multi-turn tool session survives the round trip.
+/**
+ * prompt_cache_key / session_id for a request. Normal turns key on the
+ * conversation (system + first user message) so one session keeps one warm
+ * cache. Tool-less side calls — Claude Code's auto-mode security monitor,
+ * titles, summaries — carry a large fixed system prompt and a different user
+ * message every time; keyed per conversation they never hit the cache (a
+ * ~28k-token verdict prompt went fully uncached on every tool call). They key
+ * on the full system prompt alone, so every call shares the cached prefix.
+ */
+export function codexCacheKey(system: string, req: Pick<CommonRequest, 'tools' | 'messages'>): string {
+  if (!req.tools?.length) return claudeUuidFromSeed(`asx:codex:side:${createHash('sha256').update(system).digest('hex')}`);
+  const firstUser = req.messages.find((m) => m.role === 'user');
+  return claudeUuidFromSeed(`asx:codex:session:${system.slice(0, 2000)}\u0000${firstUser?.content ?? ''}`);
+}
+
 export function messagesToInput(messages: CommonMessage[], replayReasoning: boolean): any[] {
   const out: any[] = [];
   let msgSeq = 0;
@@ -229,8 +244,7 @@ export const codexBackend: BackendAdapter = {
     // The agent sends the picked choice id (e.g. "gpt-5.6-sol-high") as the model.
     const choice = resolveChoice('codex', req.model);
     const tools = toResponsesTools(req.tools);
-    const firstUser = req.messages.find((m) => m.role === 'user');
-    const conversationKey = claudeUuidFromSeed(`asx:codex:session:${sys.slice(0, 2000)}\u0000${firstUser?.content ?? ''}`);
+    const conversationKey = codexCacheKey(sys, req);
     const body = {
       model: choice.model,
       instructions: sys || 'You are a helpful assistant.',

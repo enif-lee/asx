@@ -207,3 +207,20 @@ describe('codex sqlite state', () => {
     expect(fsm.existsSync(pm.join(env.CODEX_HOME!, 'state_5.sqlite'))).toBe(false);
   });
 });
+
+describe('codex prompt cache key', () => {
+  it('shares one key across tool-less side calls with the same system prompt', async () => {
+    const { codexCacheKey } = await import('./adapters/codex.js');
+    const monitor = 'You are a security monitor for autonomous AI coding agents. '.repeat(50);
+    const a = codexCacheKey(monitor, { messages: [{ role: 'user', content: 'transcript A' }] } as any);
+    const b = codexCacheKey(monitor, { messages: [{ role: 'user', content: 'transcript B' }] } as any);
+    expect(a).toBe(b);
+    expect(codexCacheKey(monitor + 'x', { messages: [{ role: 'user', content: 'transcript A' }] } as any)).not.toBe(a);
+    // Normal turns (with tools) stay keyed per conversation.
+    const tools = [{ name: 'Bash' }];
+    const s1 = codexCacheKey('sys', { tools, messages: [{ role: 'user', content: 'task 1' }] } as any);
+    const s2 = codexCacheKey('sys', { tools, messages: [{ role: 'user', content: 'task 2' }] } as any);
+    expect(s1).not.toBe(s2);
+    expect(codexCacheKey('sys', { tools, messages: [{ role: 'user', content: 'task 1' }, { role: 'assistant', content: 'x' }] } as any)).toBe(s1);
+  });
+});
