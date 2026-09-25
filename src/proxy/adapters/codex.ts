@@ -356,10 +356,14 @@ function responsesInputToMessages(input: any): CommonMessage[] {
     if (it.type === 'function_call_output') {
       const callId = it.call_id || it.id || '';
       const toolName = it.name || callIdToName.get(callId) || '';
+      // Content-item outputs (view_image returns [{type:'input_image', image_url}])
+      // keep their images as parts instead of a JSON dump of base64.
+      const items = Array.isArray(it.output) ? chatContentParts(it.output) : undefined;
       out.push({
         role: 'tool',
         toolName: toolName || undefined,
-        content: typeof it.output === 'string' ? it.output : JSON.stringify(it.output ?? ''),
+        content: items ? items.text : typeof it.output === 'string' ? it.output : JSON.stringify(it.output ?? ''),
+        ...(items?.parts ? { parts: items.parts } : {}),
         toolCallId: callId,
       });
       continue;

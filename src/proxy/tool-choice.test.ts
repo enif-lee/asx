@@ -149,3 +149,28 @@ describe('tool-result images across wires', () => {
     expect(r.messages).toEqual([{ role: 'user', content: 'go' }]);
   });
 });
+
+describe('Claude Code slot roles', () => {
+  it('fills OPUS/SONNET/HAIKU/FABLE by role from the backend account', async () => {
+    const { pickClaudeSlotModels } = await import('./inject.js');
+    expect(pickClaudeSlotModels(['edr.claude Claude Fable 5', 'edr.claude Claude Fable 5.1', 'edr.claude Claude Opus 5.5', 'edr.claude Claude Sonnet 5', 'ef.codex GPT 5.5']))
+      .toEqual(['edr.claude Claude Opus 5.5', 'edr.claude Claude Sonnet 5', 'edr.claude Claude Sonnet 5', 'edr.claude Claude Fable 5']);
+    expect(pickClaudeSlotModels(['ef.codex GPT 5.5', 'ef.codex GPT 5.6 Luna', 'ef.codex GPT 5.6 Sol', 'ef.codex GPT 5.6 Terra']))
+      .toEqual(['ef.codex GPT 5.6 Sol', 'ef.codex GPT 5.5', 'ef.codex GPT 5.6 Luna', 'ef.codex GPT 5.6 Sol']);
+    expect(pickClaudeSlotModels(['pg Grok 4.5', 'pg Grok 4.6', 'pg Grok 4.7', 'pg Grok 4.7 Fast']))
+      .toEqual(['pg Grok 4.7', 'pg Grok 4.5', 'pg Grok 4.7 Fast', 'pg Grok 4.7']);
+  });
+});
+
+describe('codex view_image output', () => {
+  it('parses content-item function_call_output into image parts', async () => {
+    const { codexAgent } = await import('./adapters/codex.js');
+    const r = codexAgent.parseRequest('/v1/responses', { model: 'm', input: [
+      { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'data:image/png;base64,QUJD' }] },
+    ] });
+    const tool = r.messages.find((m) => m.role === 'tool')!;
+    expect(tool.parts).toEqual([{ type: 'image', mime: 'image/png', data: 'QUJD' }]);
+    expect(tool.content).toBe('');
+  });
+});

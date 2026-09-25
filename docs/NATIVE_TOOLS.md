@@ -81,7 +81,7 @@ exit code를 알 수 없으면 `isError ? 1 : 0`.
 | `anthropic_builtin` `bash_*` | claude: raw | 공개 입력 스키마 `{command, restart}` function |
 | `anthropic_builtin` `text_editor_*` | claude: raw | 공개 입력 스키마 `{command, path, file_text, old_str, new_str, insert_line, view_range}` |
 | `anthropic_builtin` 기타 (`computer_*` 등) | claude: raw | drop |
-| `web_search` | claude/codex/agy 각자 와이어의 search | drop (grok/zai/devin/cursor는 실행 불가) |
+| `web_search` | claude/codex/agy 각자 와이어의 search | grok은 xAI Responses(`/v1/responses`, 서버 측 검색)로 전환해 실행. 결과는 COMMON `web_search` 이벤트로 돌아와 에이전트 와이어의 검색 블록(Anthropic `server_tool_use`+`web_search_tool_result`, Responses `web_search_call`)으로 렌더링. zai/devin/cursor는 실행할 수 없어 drop |
 | `codex_builtin` (`tool_search` 등) / `gemini_builtin` | 각자 raw | drop |
 
 이전에는 chat/agy/claude 백엔드가 `native`가 붙은 툴을 모두 버려서 **Codex → Claude/Grok/Z.AI/Gemini 백엔드에서 `apply_patch`가 사라졌다**. Devin/Cursor는 반대로 `web_search`를 가짜 function으로 보냈다. 둘 다 이 규칙으로 고쳤다.
@@ -103,3 +103,16 @@ exit code를 알 수 없으면 `isError ? 1 : 0`.
 - **새 builtin kind**: 같은 family에서는 raw replay. 공개 입력 스키마가 있으면 `crossWireFunctionTool`에 추가하고, 없으면 drop한다.
 
 캡처 방법: 하네스를 요청 본문을 덤프하는 로컬 서버로 향하게 한다 (Claude `ANTHROPIC_BASE_URL`, Codex `model_providers.*.base_url`, Grok/Devin은 `injectProxyEndpoint`). Devin은 `handleDevinRpc`로 handshake RPC에 응답해야 `GetChatMessage`까지 간다.
+
+## 8. 교차 와이어 세부 규칙 (장기 세션)
+
+| 항목 | 규칙 |
+|---|---|
+| `tool_choice` | 에이전트가 COMMON(`auto`/`none`/`required`/`{type:'tool',name}`)으로 정규화하고, 백엔드가 자기 와이어로 렌더링(`src/proxy/tool-choice.ts`). 강제 tool use를 거부하는 Claude 모델은 한 번 `auto`로 재시도하고 기억 |
+| 도구 스키마 | Claude `input_schema` 최상위 `oneOf/anyOf/allOf`는 하나의 object로 병합(`claudeInputSchema`) |
+| 도구 결과 이미지 | chat·Responses 와이어는 도구 결과에 이미지를 못 담으므로, 연속된 도구 결과 뒤에 이미지 user 메시지를 붙임 |
+| 이름 없는 도구 호출 | 디스패치 전에 히스토리에서 제거(결과도 함께) |
+| call id | 없으면 `call_asx_<n>`을 만들고 결과를 순서대로 짝지음(Codex 백엔드) |
+| 컨텍스트 초과 | 업스트림의 초과 오류를 하네스가 compact하는 문구로 바꿈(Claude `prompt is too long`, Codex `context_length_exceeded`) |
+| 업스트림 오류 | 클라이언트 와이어의 오류 상태와 본문(429/5xx는 재시도 가능)으로 응답. 스트림 중간 오류는 Anthropic `error` / Responses `response.failed` 프레임 |
+| 전송 | 업스트림은 HTTP/1.1 keep-alive(undici HTTP/2는 큰 요청 본문에서 멈춤, `ASX_PROXY_ENABLE_H2=1`로 선택) |
