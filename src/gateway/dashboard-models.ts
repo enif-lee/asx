@@ -10,7 +10,7 @@ import {
   type RouteFamily,
   type RoutePriorityPolicy,
 } from './route-priority.js';
-import { isModelEnabled } from './model-catalog.js';
+import { isModelEnabled, latestPerFamily } from './model-catalog.js';
 
 export interface DashboardModelEntry {
   id: string;
@@ -85,6 +85,7 @@ export function groupModelsByRealId(
   policy?: RoutePriorityPolicy,
 ): DashboardModelGroup[] {
   const groups = new Map<string, DashboardModelGroup>();
+  const latest = latestPerFamily(models.map((m) => m.real_model || m.realModel || m.id));
   for (const m of models) {
     const accountName = m.owned_by || m.accountName || '';
     const rawId = m.real_model || m.realModel || m.id;
@@ -95,7 +96,7 @@ export function groupModelsByRealId(
         modelId,
         label: humanModelName(modelId) || prettyLabel(m, accountName, rawId),
         family: detectFamily(modelId),
-        enabled: isModelEnabled(policy, modelId),
+        enabled: isModelEnabled(policy, modelId, undefined, latest),
         accounts: [],
       };
       groups.set(modelId, g);

@@ -3,7 +3,7 @@ import { readVaultCredential } from '../docker/credentials.js';
 import { backendChoices, refreshBackendChoices, canonicalModelProvider, canonicalizeModelId, splitEffortSuffix, slugPresentedModelId, type BackendChoice } from '../proxy/models.js';
 import { dlog } from '../utils/log.js';
 import type { VirtualModelInfo } from './types.js';
-import { isModelEnabled } from './model-catalog.js';
+import { isModelEnabled, latestPerFamily } from './model-catalog.js';
 import { loadRoutePriority, prefForModel, backendRank, isBackendEnabled, type RoutePriorityPolicy } from './route-priority.js';
 import { getGatewayConfig, type GatewayConfig } from './gateway-config.js';
 import { anyGlobMatch } from './glob.js';
@@ -79,7 +79,8 @@ export function visibleVirtualModels(
   models: VirtualModelInfo[],
   policy: RoutePriorityPolicy = loadRoutePriority(),
 ): VirtualModelInfo[] {
-  return models.filter((m) => isModelEnabled(policy, m.realModel));
+  const latest = latestPerFamily(models.map((m) => m.realModel));
+  return models.filter((m) => isModelEnabled(policy, m.realModel, undefined, latest));
 }
 
 /** Virtual model ids to inject into a harness picker. Union of every stored account; named account first. */
