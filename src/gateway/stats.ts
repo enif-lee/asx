@@ -119,6 +119,22 @@ export class GatewayStatsManager {
   getSummary(days?: number, f?: StatsFilter) {
     return this.log.getSummary(days, f);
   }
+
+  getByKey(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getByKey(sinceMs, f);
+  }
+
+  getByEndpoint(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getByEndpoint(sinceMs, f);
+  }
+
+  getBySource(sinceMs?: number, f?: StatsFilter): GroupedTotals[] {
+    return this.log.getBySource(sinceMs, f);
+  }
+
+  getDailyByKey(sinceMs: number, f?: StatsFilter) {
+    return this.log.getDailyByKey(sinceMs, f);
+  }
 }
 
 export const defaultStatsManager = new GatewayStatsManager();

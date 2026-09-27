@@ -25,7 +25,9 @@ import { finishVaultRegistration, removeAccountByName, renameAccountByName, reso
 import { ensureVaultUser } from '../docker/users.js';
 import { registerLoginSocket } from './login-socket.js';
 import { buildLaunchPlan } from './launch-plan.js';
-import { exposureError, gatewaySettings, getGatewayConfig, isExposed, saveGatewaySettings } from './gateway-config.js';
+import { contextHeaders, ENDPOINT_HEADER, KEY_ID_HEADER, normalizeEndpoint, requestContext, type RequestContext } from './request-context.js';
+import { handleAdminApi } from './admin-api.js';
+import { exposureError, gatewaySettings, getGatewayConfig, isExposed, isLoopbackHost, saveGatewaySettings } from './gateway-config.js';
 import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isCrossOrigin, isInternalRequest, requiresAdmin } from './inbound-auth.js';
 
 const FAIL_FAST_HEADER = 'x-asx-fail-fast';
@@ -428,7 +430,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     };
   };
 
-  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext) => {
     const reqId = randomUUID().slice(0, 8);
     const rawUrl = req.url || '';
     // `/asx-model/<id>/` and `/asx-profile/<name>/` base-URL prefixes (agy) + Codex aliases.
@@ -438,9 +440,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // CORS: any origin on loopback (browser tools, the dev dashboard); an
     // exposed gateway answers same-origin only, so other sites can't drive it.
     const gcfgHead = getGatewayConfig();
-    if (!isExposed(gcfgHead)) {
+    const adminPath = urlPath === '/api/login' || urlPath.startsWith('/api/admin/');
+    if (!isExposed(gcfgHead) && !adminPath) {
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', '*');
     }
 
@@ -451,8 +454,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     // Admin writes never come from another site's page, key or no key.
-    if (requiresAdmin(req.method, urlPath) && isCrossOrigin(req)) {
+    const keyed = gcfgHead.apiKeys.length > 0;
+    if (requiresAdmin(req.method, urlPath) && isCrossOrigin(req, keyed)) {
       sendJson(res, 403, { error: 'cross-origin admin request refused' });
+      return;
+    }
+    // Keyless trust is for this machine only: a rebound DNS name must not reach admin paths.
+    if (!keyed && requiresAdmin(req.method, urlPath) && !isLoopbackHost(String(req.headers.host || '').replace(/:\d+$/, ''))) {
+      sendJson(res, 403, { error: 'admin paths without apiKeys answer only a loopback Host' });
       return;
     }
 
@@ -479,7 +488,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         sendJson(res, 403, { error: 'admin API key required' });
         return;
       }
+      ctx.keyId = auth.keyId || '';
     }
+    ctx.endpoint = normalizeEndpoint(req.method, urlPath);
+    // The gateway's own loopback replays carry the key and endpoint that caused them.
+    if (isInternalRequest(req)) {
+      const kid = req.headers[KEY_ID_HEADER];
+      const ep = req.headers[ENDPOINT_HEADER];
+      if (typeof kid === 'string') ctx.keyId = kid;
+      if (typeof ep === 'string' && ep) ctx.endpoint = ep;
+    }
+
+    if (await handleAdminApi(req, res, urlPath, stats)) return;
 
     // 1. Healthcheck
     if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
@@ -829,6 +849,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
             sendJson(res, 401, authErrorBody(urlPath, viaBody.ok ? viaHeader.message : viaBody.message));
             return;
           }
+          ctx.keyId = (viaHeader.ok ? viaHeader.keyId : viaBody.ok ? viaBody.keyId : '') || '';
         }
         if (devinRpcMethod(urlPath) === 'GetChatMessage') requestActivity = trackInference(res);
         await handleDevinRpc({
@@ -1462,7 +1483,9 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   // Any throw in a handler (a malformed %-escape, an ambiguous account name)
   // answers 500 instead of becoming an unhandled rejection that exits Node.
   const server = http.createServer((req, res) => {
-    handleRequest(req, res).catch((err: any) => {
+    // Key and endpoint for the request log (filled in once auth runs).
+    const ctx: RequestContext = { keyId: '', endpoint: '' };
+    requestContext.run(ctx, () => handleRequest(req, res, ctx)).catch((err: any) => {
       dlog(`[asx-gateway] request failed: ${err?.message || err}`);
       try {
         if (!res.headersSent) sendJson(res, 500, { error: err?.message || 'internal error' });
@@ -1537,6 +1560,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         headers: {
           'content-type': 'application/json',
           [INTERNAL_HEADER]: INTERNAL_TOKEN,
+          ...contextHeaders(),
           'x-asx-profile': account,
           ...(failFast ? { [FAIL_FAST_HEADER]: '1' } : {}),
           ...(typeof headers['user-agent'] === 'string' ? { 'user-agent': headers['user-agent'] } : {}),
@@ -1578,7 +1602,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       }
       const r = await fetch(`http://127.0.0.1:${selfPort}/v1/responses`, {
         method: 'POST',
-        headers: { ...fwd, 'content-type': 'application/json', accept: 'text/event-stream', [INTERNAL_HEADER]: INTERNAL_TOKEN, 'x-asx-profile': account, ...(failFast ? { [FAIL_FAST_HEADER]: '1' } : {}) },
+        headers: { ...fwd, 'content-type': 'application/json', accept: 'text/event-stream', [INTERNAL_HEADER]: INTERNAL_TOKEN, ...contextHeaders(), 'x-asx-profile': account, ...(failFast ? { [FAIL_FAST_HEADER]: '1' } : {}) },
         body: JSON.stringify(turn),
       });
       const text = await r.text();

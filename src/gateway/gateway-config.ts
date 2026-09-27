@@ -4,10 +4,12 @@
 // Every field defaults to the pre-existing behavior; a missing file changes nothing.
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { getAsxConfigDir, ensureDirFor } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
 import { gatewayTarget, readClientConfig } from '../client/target.js';
+import { derivedKeyId } from './inbound-auth.js';
 
 const payloadModel = z.object({
   name: z.string(),
@@ -31,7 +33,14 @@ const routingStrategy = z.enum(['priority', 'fill-first', 'round-robin', 'weight
 // the model APIs and read usage/stats but not change settings or accounts.
 const apiKeyEntry = z.union([
   z.string().min(1),
-  z.object({ key: z.string().min(1), scope: z.enum(['inference', 'admin']).default('admin') }),
+  z.object({
+    key: z.string().min(1),
+    scope: z.enum(['inference', 'admin']).default('admin'),
+    // Set by the admin page; bare strings and older objects get a derived id.
+    id: z.string().optional(),
+    name: z.string().optional(),
+    createdAt: z.string().optional(),
+  }).passthrough(),
 ]);
 
 export const gatewayConfigSchema = z.object({
@@ -136,10 +145,12 @@ export function setGatewayConfigOverride(cfg: Partial<GatewayConfig> | null): vo
 }
 
 export type KeyScope = 'inference' | 'admin';
-export interface InboundKey { key: string; scope: KeyScope }
+export interface InboundKey { key: string; scope: KeyScope; id?: string; name?: string; createdAt?: string }
 
 export function inboundKeys(cfg: GatewayConfig = getGatewayConfig()): InboundKey[] {
-  return cfg.apiKeys.map((k) => (typeof k === 'string' ? { key: k, scope: 'admin' as const } : k));
+  return cfg.apiKeys.map((k) => (typeof k === 'string'
+    ? { key: k, scope: 'admin' as const }
+    : { key: k.key, scope: k.scope, id: k.id, name: k.name, createdAt: k.createdAt }));
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -233,14 +244,7 @@ export function saveGatewaySettings(patch: unknown, file = gatewayConfigPath()):
   const parsed = settingsPatchSchema.safeParse(patch ?? {});
   if (!parsed.success) throw new Error(z.prettifyError(parsed.error));
   const p = parsed.data;
-  let raw: Record<string, any> = {};
-  let mode = 0o600;
-  if (fs.existsSync(file)) {
-    mode = fs.statSync(file).mode & 0o777;
-    const text = fs.readFileSync(file, 'utf8');
-    raw = text.trim() ? JSON.parse(text) : {};
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a JSON object`);
-  }
+  const { raw, mode } = readRawConfig(file);
   const section = (k: string) => (raw[k] && typeof raw[k] === 'object' ? raw[k] : {});
   const { sessionAffinity, ...routing } = p.routing ?? {};
   if (p.routing) {
@@ -255,12 +259,124 @@ export function saveGatewaySettings(patch: unknown, file = gatewayConfigPath()):
     raw.menubar = p.menubar.accounts == null ? rest : { ...rest, accounts: p.menubar.accounts };
   }
   const cfg = parseGatewayConfig(raw);
+  writeRawConfig(file, raw, mode);
+  return gatewaySettings(cfg);
+}
+
+function readRawConfig(file: string): { raw: Record<string, any>; mode: number } {
+  if (!fs.existsSync(file)) return { raw: {}, mode: 0o600 };
+  const mode = fs.statSync(file).mode & 0o777;
+  const text = fs.readFileSync(file, 'utf8');
+  const raw = text.trim() ? JSON.parse(text) : {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a JSON object`);
+  return { raw, mode };
+}
+
+function writeRawConfig(file: string, raw: Record<string, any>, mode: number): void {
   ensureDirFor(file);
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode });
   fs.renameSync(tmp, file);
   resetGatewayConfigCache();
-  return gatewaySettings(cfg);
+}
+
+// --- API key management (admin page) ---------------------------------------
+
+/** What the admin page may see of a key: never the key itself. */
+export interface KeyView {
+  id: string;
+  name: string;
+  scope: KeyScope;
+  /** Last 4 characters (asx_ keys keep their prefix), to tell keys apart. */
+  prefix: string;
+  createdAt?: string;
+  /** Written as a bare string (pre-scope format). */
+  legacy: boolean;
+}
+
+/** Enough to tell keys apart without revealing a short hand-written key. */
+function keyHint(key: string): string {
+  if (key.length < 16) return '…';
+  return `${key.startsWith('asx_') ? 'asx_' : ''}…${key.slice(-4)}`;
+}
+
+function keyEntryId(e: InboundKey): string {
+  return e.id || derivedKeyId(e.key);
+}
+
+export function listKeyViews(cfg: GatewayConfig = getGatewayConfig()): KeyView[] {
+  const entries = inboundKeys(cfg);
+  return cfg.apiKeys.map((k, i) => {
+    const e = entries[i];
+    return {
+      id: keyEntryId(e),
+      name: e.name || (typeof k === 'string' ? 'legacy key' : `key ${i + 1}`),
+      scope: e.scope,
+      prefix: keyHint(e.key),
+      createdAt: e.createdAt,
+      legacy: typeof k === 'string',
+    };
+  });
+}
+
+/** Refuse a key set that would lock admins out or leave an exposed gateway keyless. */
+function assertKeySetUsable(raw: Record<string, any>): void {
+  const cfg = parseGatewayConfig(raw);
+  const keys = inboundKeys(cfg);
+  if (keys.length && !keys.some((k) => k.scope === 'admin')) {
+    throw new Error('at least one admin key must remain');
+  }
+  if (!keys.length && isExposed(cfg)) {
+    throw new Error('the gateway is exposed (server.publishHost): at least one key must remain');
+  }
+}
+
+function mutateKeys(fn: (keys: any[]) => any[], file: string): void {
+  const { raw, mode } = readRawConfig(file);
+  if (raw.apiKeys !== undefined && !Array.isArray(raw.apiKeys)) throw new Error('gateway.json apiKeys is not an array; fix the file first');
+  const next = { ...raw, apiKeys: fn([...(raw.apiKeys || [])]) };
+  parseGatewayConfig(next);
+  assertKeySetUsable(next);
+  writeRawConfig(file, next, mode);
+}
+
+function findKeyIndex(keys: any[], id: string): number {
+  return keys.findIndex((k) => {
+    const key = typeof k === 'string' ? k : k?.key;
+    return typeof key === 'string' && ((typeof k === 'object' && k.id === id) || derivedKeyId(key) === id);
+  });
+}
+
+/** Create a key; the plaintext is returned only here. */
+export function createApiKey(name: string, scope: KeyScope, file = gatewayConfigPath()): KeyView & { key: string } {
+  const clean = name.trim().slice(0, 64) || 'unnamed';
+  const key = `asx_${randomBytes(24).toString('base64url')}`;
+  const id = `k_${randomBytes(5).toString('hex')}`;
+  const createdAt = new Date().toISOString();
+  mutateKeys((keys) => [...keys, { key, scope, id, name: clean, createdAt }], file);
+  return { id, name: clean, scope, prefix: keyHint(key), createdAt, legacy: false, key };
+}
+
+export function updateApiKey(id: string, patch: { name?: string; scope?: KeyScope }, file = gatewayConfigPath()): void {
+  mutateKeys((keys) => {
+    const i = findKeyIndex(keys, id);
+    if (i < 0) throw new Error(`key ${id} not found`);
+    const k = keys[i];
+    const entry = typeof k === 'string' ? { key: k, scope: 'admin', id } : { ...k, id: k.id || id };
+    if (patch.name !== undefined) entry.name = patch.name.trim().slice(0, 64);
+    if (patch.scope) entry.scope = patch.scope;
+    keys[i] = entry;
+    return keys;
+  }, file);
+}
+
+export function deleteApiKey(id: string, file = gatewayConfigPath()): void {
+  mutateKeys((keys) => {
+    const i = findKeyIndex(keys, id);
+    if (i < 0) throw new Error(`key ${id} not found`);
+    keys.splice(i, 1);
+    return keys;
+  }, file);
 }
 
 export function resetGatewayConfigCache(): void {

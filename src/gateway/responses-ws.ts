@@ -9,6 +9,7 @@ import type { Duplex } from 'node:stream';
 import { dlog } from '../utils/log.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { INTERNAL_HEADER, INTERNAL_TOKEN, type AuthResult } from './inbound-auth.js';
+import { ENDPOINT_HEADER, KEY_ID_HEADER } from './request-context.js';
 import { getGatewayConfig } from './gateway-config.js';
 import { splitRoutePrefix } from './paths.js';
 
@@ -61,6 +62,8 @@ const FORWARD = [
   'x-asx-profile', 'x-profile', 'user-agent', 'originator', 'version', 'session_id', 'conversation_id',
   'x-codex-turn-state', 'x-codex-turn-metadata', 'x-codex-beta-features', 'x-client-request-id',
   'chatgpt-account-id', 'openai-beta',
+  // Set below from the upgrade's auth, so replays are attributed to its key.
+  KEY_ID_HEADER, ENDPOINT_HEADER,
 ];
 
 export function attachWebsocketHandlers(server: http.Server, deps: WebsocketDeps): void {
@@ -73,6 +76,8 @@ export function attachWebsocketHandlers(server: http.Server, deps: WebsocketDeps
       rejectUpgrade(socket, 401, 'Unauthorized', JSON.stringify({ error: auth.message }));
       return;
     }
+    req.headers[KEY_ID_HEADER] = auth.keyId || '';
+    req.headers[ENDPOINT_HEADER] = `WS ${urlPath}`;
     try {
       if (/^\/(v1\/)?responses\/?$/.test(urlPath)) {
         await handleResponsesSocket(req, socket, head, deps);

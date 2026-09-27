@@ -48,7 +48,8 @@ export function contentTypeFor(file: string): string {
 /** Serve the React dashboard SPA and its hashed assets. Returns true if handled. */
 export function tryServeDashboard(req: IncomingMessage, res: ServerResponse, urlPath: string): boolean {
   const dir = resolveDashboardDir();
-  const isShell = urlPath === '/' || urlPath === '/dashboard' || urlPath === '/dashboard/';
+  const isShell = urlPath === '/' || urlPath === '/dashboard' || urlPath === '/dashboard/'
+    || urlPath === '/dashboard/admin' || urlPath.startsWith('/dashboard/admin/');
   const isAsset = urlPath.startsWith('/dashboard/') || urlPath.startsWith('/assets/');
   if (!isShell && !isAsset) return false;
 
