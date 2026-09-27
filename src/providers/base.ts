@@ -29,5 +29,6 @@ export interface ProviderAdapter {
 
   // Login flow for providers that only have an API key, not a native CLI session.
   // The key is written straight into the vault container (never the host store).
-  login?(accountName: string, label?: string, vaultUser?: string): Promise<void>;
+  // `secret` = an API key handed over by the gateway's account API (no prompt).
+  login?(accountName: string, label?: string, vaultUser?: string, secret?: string): Promise<void>;
 }

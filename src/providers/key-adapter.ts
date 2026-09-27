@@ -402,10 +402,10 @@ async function fetchZaiQuotas(accountName: string): Promise<Array<{
 export function createKeyAdapter(provider: string): ProviderAdapter {
   return {
     name: provider,
-    async login(accountName: string, label?: string, vaultUser?: string) {
+    async login(accountName: string, label?: string, vaultUser?: string, secret?: string) {
       if (provider !== 'zai') throw new Error(`Login flow is not supported for provider '${provider}'.`);
       if (!vaultUser) throw new Error('Z.AI login requires a vault user.');
-      const envKey = process.env.ASX_ZAI_API_KEY;
+      const envKey = secret || process.env.ASX_ZAI_API_KEY;
       const key = (envKey || await (async () => {
         const { password } = await import('@inquirer/prompts');
         return password({ message: 'Paste Z.AI API key:' });

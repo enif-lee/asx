@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 
 import { getAdapter, listKnownProviders } from './providers/index.js';
 import * as provIndex from './providers/index.js';
-import { listAccounts, getActive, getAccountByName, setProfileType } from './storage/account-store.js';
+import { listAccounts, getActive, getAccountByName } from './storage/account-store.js';
 import { HARNESS_ALIASES, HARNESS_IDS, resolveHarnessId, isHarnessId } from './cli-surface.js';
 import {
   isDockerAvailable,
@@ -20,14 +20,10 @@ import {
   stopVault,
   execInVault,
   ensureVaultUser,
-  vaultUsernameForAccount,
   listVaultUsers,
   deleteVaultUser,
   readVaultCredential,
-  writeVaultCredential,
 } from './docker/index.js';
-import { performVaultLogin, resolveVaultLoginPlan } from './docker/vault-login.js';
-import { reportHarnessEnsure } from './utils/progress.js';
 import { launchHarness } from './gateway/launch.js';
 import { isGatewayRunning } from './gateway/server.js';
 import { presentList } from './cli-list.js';
@@ -35,6 +31,23 @@ import { isMinorWindow, PACE_PROVIDERS, recolorUsageLine, renderCompactUsage } f
 import { parseQuotaFromUsageText, USAGE_CACHE_TTL_MS } from './gateway/quota-cache.js';
 import { defaultUsageStore } from './usage-store.js';
 import { dlog } from './utils/log.js';
+import { ensureGatewayRunning } from './gateway/daemon.js';
+import { gatewayLogin } from './client/remote-login.js';
+import { fetchRemoteAccounts, fetchRemoteUsage, gatewayApi, usageTextFromRow } from './client/remote-api.js';
+import { clearClientConfig, gatewayTarget, isRemoteGateway, readClientConfig, writeClientConfig } from './client/target.js';
+
+/** Commands that manage this machine's Docker vault. */
+function requireLocalGateway(command: string): void {
+  if (!isRemoteGateway()) return;
+  console.error(chalk.red(`asx ${command} manages the local Docker vault; this client uses the remote gateway ${gatewayTarget().url}. Run it on the gateway host (or asx remote clear).`));
+  process.exit(1);
+}
+
+/** Gateway for account commands; locally also reloads a vault still running old gateway code. */
+async function ensureRegistryGateway(): Promise<void> {
+  if (!isRemoteGateway()) await ensureVaultRunning();
+  await ensureGatewayRunning();
+}
 
 function getProviderShortName(provider: string): string {
   const p = provider.toLowerCase();
@@ -52,6 +65,17 @@ function getProviderShortName(provider: string): string {
 // Refresh the stored credential if the adapter reports it expired. Best-effort; used
 // automatically before `asx usage`. Returns true if the credential is usable after.
 async function ensureFresh(provider: string, name: string, verbose = false): Promise<boolean> {
+  // Only the gateway refreshes tokens (refresh tokens rotate; two refreshers
+  // race). Ask it when it runs; refresh here only while it is down.
+  if (isRemoteGateway() || await isGatewayRunning()) {
+    try {
+      const r = await gatewayApi(`/api/refresh/${encodeURIComponent(name)}?ifExpired=1`, { method: 'POST' });
+      return !!r.ok;
+    } catch (e: any) {
+      if (verbose) console.error(chalk.red(`[asx] refresh ${name}: ${e?.message || e}`));
+      return false;
+    }
+  }
   let adapter: any;
   try { adapter = getAdapter(provider); } catch { return true; }
   if (!adapter.isExpired || !adapter.refresh) return true;
@@ -134,6 +158,7 @@ async function fetchAccountUsage(provider: string, accountName: string): Promise
  * read recorded snapshots: every account whose cached text is missing or
  * stale gets refetched (which also records a fresh history row). */
 async function refreshStaleUsage(provider?: string, account?: string): Promise<void> {
+  if (isRemoteGateway()) return; // the remote gateway records its own snapshots
   const targets: Array<{ p: string; name: string }> = [];
   for (const p of provider ? [provider] : listKnownProviders()) {
     for (const a of listAccounts(p)) {
@@ -216,7 +241,10 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
         provs = [provider];
       } catch {
         // Maybe user passed a global account name
-        try {
+        if (isRemoteGateway()) {
+          provs = listKnownProviders();
+          singleName = provider;
+        } else try {
           const acct = getAccountByName(provider);
           if (acct) {
             provs = [acct.provider];
@@ -261,6 +289,26 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
     let cachedNewest = 0; // newest cache ts served, for the footer hint
 
     try {
+    if (isRemoteGateway()) {
+      // Remote: the gateway's registry and its usage rows (it refreshes tokens itself).
+      const [accts, usageRows] = await Promise.all([
+        fetchRemoteAccounts(),
+        opts.usage ? fetchRemoteUsage(!!opts.force) : Promise.resolve([]),
+      ]);
+      const usageBy = new Map(usageRows.map((r) => [r.accountName, r]));
+      for (const a of accts) {
+        if (singleName ? a.accountName !== singleName : !provs.includes(a.provider)) continue;
+        const row = usageBy.get(a.accountName);
+        rows.push({
+          p: a.provider,
+          name: a.accountName,
+          vaultUser: a.vaultUser,
+          vaultLabel: a.label,
+          active: false,
+          usage: opts.usage && row ? usageTextFromRow(row) : '',
+        });
+      }
+    } else
     for (const p of provs) {
       const accts = singleName
         ? listAccounts(p).filter(a => a.name === singleName)
@@ -417,112 +465,17 @@ async function runVaultLoginFlow(
   name?: string,
   opts: { vaultUser?: string; longLived?: boolean } = {}
 ): Promise<string | null> {
-  const dockerOk = await isDockerAvailable();
-  if (!dockerOk) {
-    console.error(chalk.red('Docker daemon is not reachable. Start Docker first (asx start), then retry login.'));
+  // The gateway owns registration (local or remote): it creates the vault user,
+  // runs the login CLI in a PTY streamed to this terminal, and writes accounts.json.
+  try {
+    await ensureRegistryGateway();
+    const account = await gatewayLogin({ provider, name, vaultUser: opts.vaultUser, longLived: opts.longLived });
+    if (account) console.log(chalk.green(`Registered vault profile: ${provider}/${account}`));
+    return account;
+  } catch (e: any) {
+    console.error(chalk.red(e?.message || e));
     return null;
   }
-
-  await ensureVaultRunning();
-
-  const targetName = name || `personal.${getProviderShortName(provider)}`;
-  const vaultUser = opts.vaultUser && opts.vaultUser.length > 0
-    ? vaultUsernameForAccount(opts.vaultUser)
-    : vaultUsernameForAccount(targetName);
-
-  console.log(chalk.cyan(`[asx vault] Setting up isolated Linux user: ${vaultUser}`));
-  await ensureVaultUser(vaultUser);
-
-  // Claude long-lived tokens are pasted (or passed via env) and stored in the
-  // vault — no `claude setup-token` process is launched on the host.
-  const p = provider.toLowerCase();
-  if (opts.longLived && (p === 'claude' || p === 'claude-code')) {
-    try {
-      const token = process.env.ASX_CLAUDE_CODE_OAUTH_TOKEN || await (async () => {
-        const { password } = await import('@inquirer/prompts');
-        return password({ message: 'Paste Claude long-lived token:' });
-      })();
-      if (!token.trim()) {
-        console.error(chalk.red('No token provided.'));
-        return null;
-      }
-      const { makeLongLivedTokenCredential } = await import('./providers/claude-code.js');
-      await writeVaultCredential(vaultUser, provider, makeLongLivedTokenCredential(token));
-    } catch (e: any) {
-      console.error(chalk.red(e.message || e));
-      return null;
-    }
-  } else {
-    const plan = resolveVaultLoginPlan(provider);
-    if (plan.kind === 'unsupported') {
-      // Providers without an in-vault login binary (e.g. pi, which only supports
-      // interactive /login in its TUI): set up the vault user and let the user
-      // finish login via `asx vault shell`, then pick up the credential below.
-      console.log(chalk.yellow(plan.message));
-      console.log(chalk.gray(`Complete login manually via: asx vault shell ${vaultUser}`));
-    } else if (plan.kind === 'api-token') {
-      console.log(chalk.cyan(`[asx vault] ${plan.provider} uses an API key (no in-container login binary).`));
-      try {
-        const adapter = getAdapter(plan.provider);
-        if (typeof adapter.login !== 'function') {
-          console.error(chalk.red(`No API-key login for provider '${plan.provider}'.`));
-          return null;
-        }
-        await adapter.login(targetName, undefined, vaultUser);
-      } catch (e: any) {
-        console.error(chalk.red(e.message || e));
-        return null;
-      }
-    } else {
-      console.log(chalk.cyan(`[asx vault] Launching login for ${vaultUser} in container...`));
-      console.log(chalk.gray(`Command: docker exec -it -u ${vaultUser} -e PATH=... asx-vault ${plan.argv.join(' ')}`));
-
-      const res = await performVaultLogin(provider, {
-        name: targetName,
-        vaultUser,
-        onEnsure: reportHarnessEnsure,
-      });
-      if (!res.ok) {
-        // Failed login (non-zero exit, timeout, signal) must not fall through
-        // to account registration.
-        console.error(chalk.red(res.error || `Login process exited with code ${res.code}.`));
-        return null;
-      }
-    }
-  }
-
-  // Inspect the generated credential in the vault (also finds API-key /
-  // long-lived tokens written above).
-  const cred = await readVaultCredential(vaultUser, provider);
-  if (!cred) {
-    console.log(chalk.yellow(`[asx vault] No credential file detected yet for ${provider} under ${vaultUser}. You can complete login later via: asx vault shell ${vaultUser}`));
-    return null;
-  }
-
-  console.log(chalk.green(`[asx vault] Successfully captured ${provider} credential for ${vaultUser}!`));
-
-  if (provider.toLowerCase() === 'devin') {
-    try {
-      const { snapshotDevinModelCache } = await import('./providers/devin.js');
-      await snapshotDevinModelCache(vaultUser);
-    } catch (e: any) {
-      console.log(chalk.yellow(`[asx vault] Devin model cache capture skipped: ${e?.message || e}`));
-    }
-  }
-
-  const { addAccount } = await import('./storage/account-store.js');
-  addAccount({
-    provider,
-    name: targetName,
-    label: `vault:${vaultUser}`,
-    profileType: 'vault',
-    vaultUser,
-    addedAt: new Date().toISOString(),
-  });
-  setProfileType(provider, targetName, 'vault', vaultUser);
-
-  console.log(chalk.green(`Registered vault profile: ${provider}/${targetName} (Linux user: ${vaultUser})`));
-  return targetName;
 }
 
 program
@@ -531,7 +484,12 @@ program
   .option('--long-lived', 'For Claude only: paste a long-lived token and store it in the vault instead of native OAuth tokens')
   .option('--vault-user <username>', 'Custom Linux username inside the vault (default: derived from the profile name)')
   .action(async (a?: string, b?: string, opts: { longLived?: boolean; vaultUser?: string } = {}) => {
-    const { provider, name } = resolveProviderName(a, b);
+    let { provider, name } = resolveProviderName(a, b);
+    // Remote: `asx login <existing account>` resolves against the gateway's registry.
+    if (isRemoteGateway() && a && !b && !isKnownProviderSync(a)) {
+      const acct = (await fetchRemoteAccounts().catch(() => [])).find((x) => x.accountName === a);
+      if (acct) { provider = acct.provider; name = a; }
+    }
     if (!provider) { console.error(chalk.red('Specify a provider or a profile name. e.g. asx login claude | asx login jn.claude')); process.exit(1); }
     let adapter: any;
     try {
@@ -542,7 +500,8 @@ program
     }
     const storedProvider = adapter.name || provider;
 
-    await runVaultLoginFlow(storedProvider, name, { vaultUser: opts.vaultUser, longLived: opts.longLived });
+    const account = await runVaultLoginFlow(storedProvider, name, { vaultUser: opts.vaultUser, longLived: opts.longLived });
+    if (!account) process.exitCode = 1;
   });
 
 program
@@ -550,20 +509,9 @@ program
   .description('Rename an existing account from one name to another')
   .action(async (fromName: string, toName: string) => {
     try {
-      const acct = getAccountByName(fromName);
-      if (!acct) {
-        console.error(chalk.red(`Account "${fromName}" not found`));
-        return;
-      }
-      const prov = acct.provider;
-
-      // Rename in the metadata store (also updates active markers).
-      // Credentials live in the vault container under the vault user, which is
-      // unchanged by a rename, so there is nothing else to move.
-      const { renameAccount } = await import('./storage/account-store.js');
-      renameAccount(fromName, toName);
-
-      console.log(chalk.green(`Renamed ${fromName} → ${toName} (${prov})`));
+      await ensureRegistryGateway();
+      await gatewayApi('/api/accounts/rename', { method: 'POST', body: JSON.stringify({ from: fromName, to: toName }) });
+      console.log(chalk.green(`Renamed ${fromName} → ${toName}`));
     } catch (e: any) {
       console.error(chalk.red(e.message || e));
     }
@@ -574,31 +522,18 @@ program
   .alias('rm')
   .description('Remove a stored account. Provider can be omitted when name is globally unique.')
   .action(async (args: string[]) => {
-    const { removeAccount, removeAccountByName, getAccountByName } = await import('./storage/account-store.js');
     try {
-      let prov: string | undefined;
-      let nm: string;
-      if (args.length === 1) {
-        nm = args[0];
-      } else if (args.length === 2) {
-        prov = args[0];
-        nm = args[1];
-      } else {
+      if (args.length < 1 || args.length > 2) {
         console.error(chalk.red('Usage: asx remove [provider] <name>'));
         return;
       }
-      if (!prov) {
-        const acct = getAccountByName(nm);
-        if (!acct) {
-          console.log('Not found');
-          return;
-        }
-        prov = acct.provider;
-      }
-      const ok = removeAccount(prov, nm);
-      if (ok) {
-        console.log(chalk.green(`Removed ${prov}/${nm}`));
-      } else console.log('Not found');
+      const nm = args[args.length - 1];
+      await ensureRegistryGateway();
+      const res = await gatewayApi(`/api/accounts/${encodeURIComponent(nm)}`, { method: 'DELETE' }).catch((e: any) => {
+        if (/HTTP 404/.test(e?.message || '')) return { ok: false };
+        throw e;
+      });
+      console.log(res.ok ? chalk.green(`Removed ${nm}`) : 'Not found');
     } catch (e: any) {
       console.error(chalk.red(e.message || e));
     }
@@ -607,7 +542,14 @@ program
 async function startStack(port: number) {
   const { startGatewayDaemon } = await import('./gateway/daemon.js');
   console.log(chalk.cyan(`Starting ASX gateway on port ${port}...`));
-  const ok = await startGatewayDaemon(port);
+  let ok = false;
+  try {
+    ok = await startGatewayDaemon(port);
+  } catch (e: any) {
+    console.error(chalk.red(e?.message || e));
+    process.exitCode = 1;
+    return;
+  }
   if (!ok) {
     console.error(chalk.red('Failed to start gateway. Is Docker running?'));
     process.exitCode = 1;
@@ -642,17 +584,18 @@ async function stopStack(port: number) {
 program
   .command('start')
   .description('Start the full ASX stack: Docker vault + gateway + menubar app (macOS)')
-  .action(() => startStack(Number(process.env.ASX_GATEWAY_PORT) || 8080));
+  .action(() => { requireLocalGateway('start'); return startStack(Number(process.env.ASX_GATEWAY_PORT) || 8080); });
 
 program
   .command('stop')
   .description('Stop the full ASX stack: menubar app + Docker vault + gateway')
-  .action(() => stopStack(Number(process.env.ASX_GATEWAY_PORT) || 8080));
+  .action(() => { requireLocalGateway('stop'); return stopStack(Number(process.env.ASX_GATEWAY_PORT) || 8080); });
 
 program
   .command('restart')
   .description('Restart the full ASX stack (stop + start)')
   .action(async () => {
+    requireLocalGateway('restart');
     const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
     await stopStack(port);
     await startStack(port);
@@ -662,6 +605,12 @@ program
   .command('status')
   .description('Show whether the Docker vault gateway is running')
   .action(async () => {
+    if (isRemoteGateway()) {
+      const t = gatewayTarget();
+      const ok = await fetch(`${t.url}/healthz`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
+      console.log(ok ? chalk.green(`Remote ASX gateway RUNNING at ${t.url}`) : chalk.red(`Remote ASX gateway ${t.url} is not answering`));
+      return;
+    }
     const port = Number(process.env.ASX_GATEWAY_PORT) || 8080;
     const dockerOk = await isDockerAvailable();
     const vault = await getVaultStatus();
@@ -712,7 +661,9 @@ usageCmd
       return;
     }
     const { parseTimeArg } = await import('./cli-usage.js');
-    const acct = provider ? getAccountByName(provider) : undefined;
+    const acct = provider
+      ? (isRemoteGateway() ? (await fetchRemoteAccounts().catch(() => [])).find((a) => a.accountName === provider) : getAccountByName(provider))
+      : undefined;
     const renderChart = opts.chart === false ? undefined : (cols: number, height: number) => {
       const now = Date.now();
       return renderUsageChart({
@@ -806,6 +757,44 @@ usageCmd
       : chalk.gray('No usage history in this range. Snapshots are recorded on every usage refresh (dashboard /api/usage or `asx usage`).'));
   });
 
+const remoteCmd = program
+  .command('remote')
+  .description('Point this client at a remote ASX gateway (set / status / clear)');
+
+remoteCmd
+  .command('set <url>')
+  .description('Use the gateway at <url> (e.g. https://asx.tailnet.ts.net) with an API key')
+  .option('-k, --key <key>', 'Gateway API key (admin scope for login and account changes)')
+  .option('--harness-key <key>', 'Inference-scope key injected into harnesses (default: --key)')
+  .action(async (url: string, o: { key?: string; harnessKey?: string }) => {
+    const clean = url.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//.test(clean)) {
+      console.error(chalk.red('URL must start with http:// or https://'));
+      process.exit(1);
+    }
+    writeClientConfig({ url: clean, ...(o.key ? { key: o.key } : {}), ...(o.harnessKey ? { harnessKey: o.harnessKey } : {}) });
+    const ok = await fetch(`${clean}/healthz`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
+    console.log(chalk.green(`Remote gateway set: ${clean}`) + (ok ? '' : chalk.yellow(' (not answering /healthz yet)')));
+  });
+
+remoteCmd
+  .command('status')
+  .description('Show the gateway this client uses')
+  .action(async () => {
+    const t = gatewayTarget();
+    const cfg = readClientConfig();
+    const ok = await fetch(`${t.url}/healthz`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
+    console.log(`${t.remote ? 'remote' : 'local'} ${t.url} · ${ok ? chalk.green('healthy') : chalk.red('unreachable')} · key ${t.key || cfg.key ? 'set' : 'none'}`);
+  });
+
+remoteCmd
+  .command('clear')
+  .description('Go back to the local Docker gateway')
+  .action(() => {
+    clearClientConfig();
+    console.log(chalk.green('Using the local gateway again.'));
+  });
+
 const vaultCmd = program
   .command('vault')
   .description('Manage Linux users inside the Docker credential vault');
@@ -814,6 +803,7 @@ vaultCmd
   .command('shell [username]')
   .description('Open an interactive bash shell in the vault container under a specific user')
   .action(async (username?: string) => {
+    requireLocalGateway('vault shell');
     try {
       await ensureVaultRunning();
       const user = username || 'root';
@@ -832,6 +822,7 @@ vaultUserCmd
   .command('list')
   .description('List all vault Linux users')
   .action(async () => {
+    requireLocalGateway('vault user list');
     await ensureVaultRunning();
     const users = await listVaultUsers();
     for (const u of users) {
@@ -843,6 +834,7 @@ vaultUserCmd
   .command('add <username>')
   .description('Create a new isolated Linux user in the vault container')
   .action(async (username: string) => {
+    requireLocalGateway('vault user add');
     await ensureVaultRunning();
     const user = await ensureVaultUser(username);
     console.log(chalk.green(`Created vault user: ${user.username} (UID ${user.uid})`));
@@ -852,6 +844,7 @@ vaultUserCmd
   .command('rm <username>')
   .description('Delete a Linux user and their home directory from the vault')
   .action(async (username: string) => {
+    requireLocalGateway('vault user rm');
     await ensureVaultRunning();
     const ok = await deleteVaultUser(username, true);
     if (ok) console.log(chalk.green(`Removed vault user: ${username}`));

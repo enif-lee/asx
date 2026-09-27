@@ -7,6 +7,7 @@
 // gateway API and opens the file itself only when no gateway is listening.
 import type { QuotaWindow } from './gateway/types.js';
 import { gatewayClientKey } from './gateway/gateway-config.js';
+import { gatewayTarget } from './client/target.js';
 import type { RequestLog, UsageHistoryFilter, UsageHistoryRow } from './gateway/request-log.js';
 
 export interface CachedUsageText { ts: number; text: string }
@@ -39,7 +40,7 @@ export function createUsageStore(opts: {
   baseUrl?: string;
   openLocal?: () => Promise<RequestLog>;
 } = {}): UsageStore {
-  const base = opts.baseUrl ?? `http://127.0.0.1:${Number(process.env.ASX_GATEWAY_PORT) || 8080}`;
+  const base = opts.baseUrl ?? gatewayTarget().url;
   const openLocal = opts.openLocal ?? (async () => new (await import('./gateway/request-log.js')).RequestLog());
 
   /** Gateway response, or NO_GATEWAY when nothing (or not asx) listens on the port. */
@@ -50,7 +51,8 @@ export function createUsageStore(opts: {
       const headers = key ? { ...(init?.headers as Record<string, string> | undefined), authorization: `Bearer ${key}` } : init?.headers;
       res = await fetch(`${base}${path}`, { ...init, headers, signal: AbortSignal.timeout(10_000) });
     } catch (e) {
-      if (isConnRefused(e)) return NO_GATEWAY;
+      // The local request log only describes a local gateway, never a remote one.
+      if (isConnRefused(e) && !gatewayTarget().remote) return NO_GATEWAY;
       throw new GatewayStoreError(`gateway ${path}: ${(e as Error)?.message || e}`);
     }
     if (res.status === 404 && !(await isAsxGateway(base))) return NO_GATEWAY;
