@@ -349,7 +349,12 @@ exposed). The client resolves one target in `src/client/target.ts`: the local
 vault by default, or the URL from `asx remote set` / `ASX_GATEWAY_URL`. In
 remote mode it never starts Docker; launches read `GET /api/launch-plan`
 (`src/gateway/launch-plan.ts`), and `list` / `usage` read `/api/accounts` and
-`/api/usage`.
+`/api/usage`. The menubar app exposes the same target to its web
+view as `window.webkit.messageHandlers.asxClient` (`ClientBridge` in
+`desktop/main.swift`): the dashboard's Settings → Gateway section and the
+offline page read it, test a URL + key (`/healthz`, `/api/accounts`) and write
+`client.json`, then the app reloads onto the new gateway. Only the current
+gateway's origin or the local offline page may call it.
 
 The gateway is the only writer of `accounts.json` and vault credentials, in
 both modes (`src/gateway/account-admin.ts`). `asx login` opens

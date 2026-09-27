@@ -8,6 +8,7 @@ import { AccountCard } from '@/components/AccountCard';
 import { FamiliesPanel } from '@/components/FamiliesPanel';
 import { ModelCard } from '@/components/ModelCard';
 import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/SettingsPanel';
+import { GatewayConnection } from '@/components/GatewayConnection';
 import { Sparkline } from '@/components/Sparkline';
 import {
   fetchHealth,
@@ -333,7 +334,8 @@ export function App() {
               ))
             )}
           </TabsContent>
-          <TabsContent value="settings" className="mt-0">
+          <TabsContent value="settings" className="mt-0 flex flex-col gap-3 py-1">
+            <GatewayConnection />
             {settingsError ? <p className="py-1 text-[11px] text-red-400">{settingsError}</p> : null}
             {settings ? (
               <SettingsPanel settings={settings} rows={rows} onChange={onSettingsChange} />

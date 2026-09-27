@@ -69,6 +69,14 @@ describe('React dashboard surface', () => {
     expect(read('components/FamiliesPanel.tsx')).not.toContain('↑');
   });
 
+  it('lets the menubar app switch this Mac\'s gateway from Settings', () => {
+    expect(read('App.tsx')).toContain('<GatewayConnection />');
+    expect(read('lib/client-bridge.ts')).toContain('messageHandlers?.asxClient');
+    const panel = read('components/GatewayConnection.tsx');
+    expect(panel).toContain('Save and connect');
+    expect(panel).toContain('asx remote set');
+  });
+
   it('uses Tailwind and compact rows instead of padded KPI cards', () => {
     const css = read('index.css');
     const app = read('App.tsx');

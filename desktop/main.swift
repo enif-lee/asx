@@ -67,6 +67,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var usageLoaded = false
     var everOnline = false
     var pollInFlight = false
+    /// Bumped on a gateway switch: responses from the previous base are dropped.
+    var gatewayGen = 0
     var usageInFlight = false
     var statusTimer: Timer?
     var usageTimer: Timer?
@@ -96,12 +98,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         // The dashboard reads its gateway key from localStorage; seed it here
         // instead of a ?key= URL that would reach proxy logs on a remote gateway.
         let config = WKWebViewConfiguration()
-        if let key = gatewayKey(), let json = try? JSONSerialization.data(withJSONObject: [key]),
-           let arr = String(data: json, encoding: .utf8) {
-            config.userContentController.addUserScript(WKUserScript(
-                source: "try{localStorage.setItem('asx-gateway-key',\(arr)[0])}catch(e){}",
-                injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        }
+        installKeyScript(config.userContentController)
+        // Settings tab / offline page ⇄ client.json (which gateway this Mac uses).
+        let bridge = ClientBridge()
+        bridge.app = self
+        config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: "asxClient")
         webView = WKWebView(frame: container.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
@@ -161,12 +162,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func pollGatewayStatus() {
         guard !pollInFlight, let url = URL(string: "\(gatewayBase())/healthz") else { return }
         pollInFlight = true
+        let gen = gatewayGen
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let health = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
                 ? data.flatMap { try? JSONDecoder().decode(GatewayHealth.self, from: $0) } : nil
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, gen == self.gatewayGen else { return }
                 self.pollInFlight = false
                 self.health = health
                 // Remote: the list lives on the gateway (fetched with the usage poll).
@@ -203,13 +205,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func pollUsage() {
         guard !usageInFlight, let url = URL(string: "\(gatewayBase())/api/usage?cached=1") else { return }
         usageInFlight = true
+        let gen = gatewayGen
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         if let key = gatewayKey() { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let rows = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
                 ? data.flatMap { try? JSONDecoder().decode([UsageRow].self, from: $0) } : nil
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, gen == self.gatewayGen else { return }
                 self.usageInFlight = false
                 if let rows {
                     self.usageRows = rows
@@ -224,6 +227,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     /// Remote gateway: menubar.accounts from GET /api/settings.
     func pollRemoteIconAccounts() {
         guard let url = URL(string: "\(gatewayBase())/api/settings") else { return }
+        let gen = gatewayGen
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         if let key = gatewayKey() { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
@@ -232,8 +236,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                   let menubar = (obj["settings"] as? [String: Any])?["menubar"] as? [String: Any] else { return }
             let accounts = (menubar["accounts"] as? [String]).map(Set.init)
             DispatchQueue.main.async {
-                self?.iconAccounts = accounts
-                self?.updateStatusIcon()
+                guard let self, gen == self.gatewayGen else { return }
+                self.iconAccounts = accounts
+                self.updateStatusIcon()
             }
         }.resume()
     }
@@ -599,6 +604,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     func gatewayKey() -> String? {
         if let k = ProcessInfo.processInfo.environment["ASX_GATEWAY_KEY"], !k.isEmpty { return k }
         if let k = jsonFile(env: "ASX_CLIENT_CONFIG", "client.json")?["key"] as? String, !k.isEmpty { return k }
+        // Never hand this Mac's gateway.json keys to a remote gateway.
+        if isRemote() { return nil }
+        return localAdminKey()
+    }
+
+    /// First admin key in this Mac's gateway.json.
+    func localAdminKey() -> String? {
         guard let keys = gatewayConfig()?["apiKeys"] as? [Any] else { return nil }
         let entries: [(key: String, admin: Bool)] = keys.compactMap { k in
             if let s = k as? String, !s.isEmpty { return (s, true) }
@@ -608,18 +620,89 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         return (entries.first { $0.admin } ?? entries.first)?.key
     }
 
+    /// The dashboard reads its gateway key from localStorage; seed it here
+    /// instead of a ?key= URL that would reach proxy logs on a remote gateway.
+    func installKeyScript(_ uc: WKUserContentController) {
+        guard let key = gatewayKey(), let json = try? JSONSerialization.data(withJSONObject: [key]),
+              let arr = String(data: json, encoding: .utf8) else { return }
+        uc.addUserScript(WKUserScript(
+            source: "try{localStorage.setItem('asx-gateway-key',\(arr)[0])}catch(e){}",
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+
+    func clientConfigPath() -> String {
+        ProcessInfo.processInfo.environment["ASX_CLIENT_CONFIG"]
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/asx/client.json")
+    }
+
+    /// Same file `asx remote set` writes; nil removes it (back to the local vault).
+    func writeClientConfig(_ obj: [String: Any]?) throws {
+        let path = clientConfigPath()
+        guard let obj else {
+            try? FileManager.default.removeItem(atPath: path)
+            return
+        }
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600])
+    }
+
+    /// The target changed: new key script, fresh state, reload from the new base.
+    func applyGatewayChange() {
+        let uc = webView.configuration.userContentController
+        uc.removeAllUserScripts()
+        installKeyScript(uc)
+        gatewayGen += 1
+        pollInFlight = false
+        usageInFlight = false
+        health = nil
+        usageRows = []
+        usageLoaded = false
+        iconAccounts = nil
+        everOnline = false
+        updateStatusIcon()
+        loadDashboard()
+        pollGatewayStatus()
+        pollUsage()
+    }
+
     func loadDashboard() {
         guard let url = URL(string: "\(gatewayBase())/dashboard") else { return }
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4))
     }
 
     func loadOfflinePage() {
+        // client.json / env text goes into HTML: escape it.
         let base = gatewayBase()
+            .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+        let hint = isRemote()
+            ? "Check the remote gateway, or change it below."
+            : "Start Docker Desktop, then run <code style=\"color:#e6e6e6;\">asx start</code>."
+        let field = "width:100%;box-sizing:border-box;margin:4px 0 8px;padding:6px 8px;background:#1a1a1a;color:#f0f0f0;border:1px solid #2a2a2a;border-radius:5px;font:12px -apple-system,sans-serif;"
+        let button = "padding:5px 10px;margin-right:6px;background:#1a1a1a;color:#f0f0f0;border:1px solid #3a3a3a;border-radius:5px;font:12px -apple-system,sans-serif;"
         let html = """
         <html><body style="margin:0;background:#111;color:#c8c8c8;font:13px -apple-system,sans-serif;padding:24px;">
         <h1 style="font-size:15px;color:#f0f0f0;">ASX Gateway offline</h1>
         <p>Nothing is answering <code style="color:#e6e6e6;">\(base)/dashboard</code>.</p>
-        <p>Start Docker Desktop, then run <code style="color:#e6e6e6;">asx start</code>.</p>
+        <p>\(hint)</p>
+        <h2 style="font-size:13px;color:#f0f0f0;margin-top:20px;">Gateway</h2>
+        <label>Remote URL (empty = this Mac's Docker vault)<input id="url" style="\(field)" placeholder="https://asx.example.ts.net"></label>
+        <label>API key<input id="key" type="password" style="\(field)" placeholder="keep the saved key"></label>
+        <button style="\(button)" onclick="save()">Save and connect</button>
+        <button style="\(button)" onclick="useLocal()">Use local gateway</button>
+        <p id="msg" style="color:#f87171;"></p>
+        <script>
+        const b = window.webkit.messageHandlers.asxClient;
+        b.postMessage({action:'get'}).then(t => { document.getElementById('url').value = t.remote ? t.url : ''; });
+        function say(m){ document.getElementById('msg').textContent = m; }
+        function save(){
+          const url = document.getElementById('url').value.trim(), key = document.getElementById('key').value;
+          if (!url) return useLocal();
+          b.postMessage({action:'set', url, ...(key ? {key} : {})}).catch(e => say(String(e)));
+        }
+        function useLocal(){ b.postMessage({action:'clear'}).catch(e => say(String(e))); }
+        </script>
         </body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -635,6 +718,110 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         loadOfflinePage()
+    }
+}
+
+/// window.webkit.messageHandlers.asxClient — the Settings tab and the offline
+/// page read and change this Mac's gateway target (client.json). Only the
+/// dashboard of the current gateway or the local offline page may call it.
+final class ClientBridge: NSObject, WKScriptMessageHandlerWithReply {
+    weak var app: AppDelegate?
+
+    func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let app, message.frameInfo.isMainFrame, allowed(message, app) else {
+            replyHandler(nil, "not allowed from this page")
+            return
+        }
+        guard let body = message.body as? [String: Any], let action = body["action"] as? String else {
+            replyHandler(nil, "bad request")
+            return
+        }
+        let saved = app.jsonFile(env: "ASX_CLIENT_CONFIG", "client.json") ?? [:]
+        switch action {
+        case "get":
+            replyHandler([
+                "url": app.gatewayBase(),
+                "remote": app.isRemote(),
+                "local": "http://127.0.0.1:\(app.gatewayPort())",
+                "hasKey": !((saved["key"] as? String) ?? "").isEmpty,
+                "hasHarnessKey": !((saved["harnessKey"] as? String) ?? "").isEmpty,
+                "envOverride": !(ProcessInfo.processInfo.environment["ASX_GATEWAY_URL"] ?? "").isEmpty,
+            ], nil)
+        case "test":
+            let local = "http://127.0.0.1:\(app.gatewayPort())"
+            let url = normalized(body["url"] as? String) ?? local
+            // A saved key belongs to the saved URL only; the local vault uses gateway.json.
+            let fallback = url == local ? app.localAdminKey() : (url == (saved["url"] as? String) ? saved["key"] as? String : nil)
+            let key = (body["key"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+            test(url: url, key: key) { result in replyHandler(result, nil) }
+        case "set":
+            guard let url = normalized(body["url"] as? String) else {
+                replyHandler(nil, "URL must start with http:// or https://")
+                return
+            }
+            var next: [String: Any] = ["url": url]
+            // An omitted key keeps the saved one for the same URL (like re-running
+            // `asx remote set`, a new URL starts without keys); "" removes it.
+            let sameURL = url == (saved["url"] as? String)
+            for field in ["key", "harnessKey"] {
+                let value = (body[field] as? String) ?? (sameURL ? saved[field] as? String : nil) ?? ""
+                if !value.isEmpty { next[field] = value }
+            }
+            do { try app.writeClientConfig(next) } catch {
+                replyHandler(nil, error.localizedDescription)
+                return
+            }
+            replyHandler(["ok": true], nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { app.applyGatewayChange() }
+        case "clear":
+            try? app.writeClientConfig(nil)
+            replyHandler(["ok": true], nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { app.applyGatewayChange() }
+        default:
+            replyHandler(nil, "unknown action \(action)")
+        }
+    }
+
+    private func allowed(_ message: WKScriptMessage, _ app: AppDelegate) -> Bool {
+        let origin = message.frameInfo.securityOrigin
+        // The offline page is loaded from a string: no host.
+        if origin.host.isEmpty { return app.webView.url == nil || app.webView.url?.absoluteString == "about:blank" }
+        guard let base = URL(string: app.gatewayBase()), let host = base.host else { return false }
+        let port = base.port ?? (base.scheme == "https" ? 443 : 80)
+        let originPort = origin.port == 0 ? (origin.protocol == "https" ? 443 : 80) : origin.port
+        return origin.host.lowercased() == host.lowercased() && originPort == port
+            && origin.protocol.lowercased() == (base.scheme ?? "").lowercased()
+    }
+
+    private func normalized(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.hasPrefix("http://") || raw.hasPrefix("https://"),
+              let parsed = URL(string: raw), parsed.host != nil else { return nil }
+        // Store what URL parsed (percent-encoded), never the raw text.
+        var u = parsed.absoluteString
+        while u.hasSuffix("/") { u.removeLast() }
+        return u
+    }
+
+    /// /healthz must answer as an asx gateway; with a key, /api/accounts must accept it.
+    private func test(url: String, key: String?, done: @escaping ([String: Any]) -> Void) {
+        let finish = { (r: [String: Any]) in DispatchQueue.main.async { done(r) } }
+        guard let health = URL(string: "\(url)/healthz") else { return finish(["ok": false, "error": "invalid URL"]) }
+        URLSession.shared.dataTask(with: URLRequest(url: health, timeoutInterval: 6)) { data, response, error in
+            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200, obj?["service"] as? String == "asx-gateway" else {
+                return finish(["ok": false, "error": error?.localizedDescription ?? "not an asx gateway"])
+            }
+            guard let accounts = URL(string: "\(url)/api/accounts") else { return finish(["ok": true]) }
+            var req = URLRequest(url: accounts, timeoutInterval: 6)
+            if let key { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            URLSession.shared.dataTask(with: req) { _, response, error in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 200 { return finish(["ok": true, "auth": key == nil ? "none" : "accepted"]) }
+                finish(["ok": false, "error": status == 401 ? "API key rejected (401)" : (error?.localizedDescription ?? "HTTP \(status)")])
+            }.resume()
+        }.resume()
     }
 }
 
