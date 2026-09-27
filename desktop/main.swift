@@ -110,6 +110,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         popover.contentSize = NSSize(width: 308, height: 810)
         popover.contentViewController = viewController
         popover.behavior = .transient
+        // Private NSPopover key (verified on macOS 27): drops the arrow so the
+        // translucent anchor doesn't sit against the dashboard's #111111.
+        // Guarded so a macOS without it only brings the arrow back.
+        if popover.responds(to: Selector(("setShouldHideAnchor:"))) {
+            popover.setValue(true, forKey: "shouldHideAnchor")
+        }
         popover.appearance = NSAppearance(named: .darkAqua)
 
         loadDashboard()
