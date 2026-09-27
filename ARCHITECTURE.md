@@ -411,6 +411,9 @@ models in its own picker:
   so instead the backend models are remapped onto the built-in slots via
   `ANTHROPIC_DEFAULT_<SLOT>_MODEL{,_NAME,_DESCRIPTION}` — the picker then shows only
   backend models with real names. At most four backend models are shown.
+  `_MODEL` carries a slot marker (`asx-slot:haiku:<launch pick>`) while `_NAME`
+  stays the plain id: main-session calls use the launch pick, and a subagent's
+  `model: haiku` moves to the same slot on the account the session is on.
 - **Grok**: a scratch `GROK_HOME/config.toml` with one `[model."<id>"]` entry per backend
   model (grok appends `/chat/completions` to `base_url`), a dummy `api_key` so headless
   `grok -p` skips login, and `permission_mode = "always-approve"`.
@@ -424,6 +427,20 @@ models in its own picker:
 - **Pi**: `PI_CODING_AGENT_DIR` with a Chat Completions custom provider (reuses
   the grok agent adapter).
 - **agy**: isolated `HOME` + `GOOGLE_GEMINI_BASE_URL` + Gemini `generateContent`.
+
+**Subagents follow the session's account** (`src/gateway/session-account.ts`).
+Claude Code and Codex subagents send the parent's session key
+(`x-claude-code-session-id` / `session-id`) plus `x-claude-code-agent-id` /
+`x-openai-subagent`. A main-session request that names its account binds
+session → account (12h, in memory). A subagent's bare model id prefers the
+bound account over `X-ASX-Profile` (the launch-time default); if the account
+does not serve it, normal routing keeps the requested model. A subagent slot
+alias takes the same slot on the bound account; slot decorations such as `[1m]`
+are dropped there. Main-session slot picks from `/model` do not rebind (they
+look like Claude Code's background haiku calls), so after such a switch
+subagents still follow the last named account. Codex rejects model ids outside
+its injected catalog itself, so bare ids only reach the gateway from Claude
+Code and Chat Completions harnesses.
 
 ### Proxy Adapter Composition
 

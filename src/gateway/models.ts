@@ -8,6 +8,7 @@ import { loadRoutePriority, prefForModel, backendRank, isBackendEnabled, type Ro
 import { getGatewayConfig, type GatewayConfig } from './gateway-config.js';
 import { anyGlobMatch } from './glob.js';
 import { splitThinkingSuffix, type ThinkingOverride } from './model-suffix.js';
+import { CLAUDE_MODEL_SLOTS, parseSlotMarker, pickRoleSlots } from '../proxy/claude-slots.js';
 
 const ACRONYMS = new Set(['gpt', 'glm', 'o1', 'o3', 'o4', 'swe', 'tpu', 'api']);
 
@@ -287,12 +288,33 @@ function knownAccountNames(catalog: VirtualModelInfo[]): Set<string> {
   return names;
 }
 
+/** The harness session a request belongs to (see session-account.ts). */
+export interface RouteSession {
+  /** Account the main conversation is on; a subagent's bare models and slots prefer it. */
+  account?: string;
+  subagent?: boolean;
+}
+
+/** A Claude slot on the session's account (`pickRoleSlots` over its enabled models). */
+function sessionSlotModel(slot: string, account: string, catalog: VirtualModelInfo[], cfg: GatewayConfig): string | undefined {
+  const ids = visibleVirtualModels(withoutExcluded(catalog.filter((m) => m.accountName === account), cfg)).map((m) => m.id);
+  return ids.length ? pickRoleSlots(ids)[CLAUDE_MODEL_SLOTS.indexOf(slot)] : undefined;
+}
+
 export function parseModelRoute(
   requestedModel: string,
   headerProfile?: string,
   catalog: VirtualModelInfo[] = buildVirtualModels(),
   cfg: GatewayConfig = getGatewayConfig(),
+  session?: RouteSession,
 ): ParsedModelRoute {
+  // Slot marker: a subagent's alias follows the session's account; everything
+  // else (main-session slot picks, background calls) keeps the launch-time pick.
+  const slot = parseSlotMarker(requestedModel);
+  if (slot) {
+    requestedModel = (session?.subagent && session.account && sessionSlotModel(slot.slot, session.account, catalog, cfg))
+      || slot.fallback;
+  }
   if (!requestedModel) {
     return { accountName: headerProfile, realModel: 'default', resolved: true, pinned: !!headerProfile };
   }
@@ -319,7 +341,7 @@ export function parseModelRoute(
       thinking = split.thinking;
     }
   }
-  const route = parseModelRouteInner(requestedModel, headerProfile, catalog, cfg);
+  const route = parseModelRouteInner(requestedModel, headerProfile, catalog, cfg, session?.subagent ? session.account : undefined);
   return thinking ? { ...route, thinking } : route;
 }
 
@@ -328,6 +350,7 @@ function parseModelRouteInner(
   headerProfile: string | undefined,
   catalog: VirtualModelInfo[],
   cfg: GatewayConfig,
+  sessionAccount: string | undefined,
 ): ParsedModelRoute {
   const deco = splitModelDecoration(requestedModel);
   const presented = catalog.find((m) => m.id === requestedModel || m.displayName === requestedModel)
@@ -353,12 +376,14 @@ function parseModelRouteInner(
   // priority (native provider first, disabled backends last) instead of raw
   // account order — the catalog order previously sent e.g. `glm-5.3` to the
   // first listed account even when it was a devin alias.
+  // The session's current account wins over the launch-time profile header.
+  const own = (pool: VirtualModelInfo[]) => (sessionAccount && pool.find((m) => m.accountName === sessionAccount))
+    || (headerProfile ? pool.find((m) => m.accountName === headerProfile) : undefined);
   const byReal = catalogByReal(catalog, requestedModel, deco.base);
   if (byReal.length) {
-    if (headerProfile) {
-      const mine = byReal.find((m) => m.accountName === headerProfile);
-      if (mine) return { accountName: mine.accountName, realModel: withDecoration(mine.realModel, deco.decoration), resolved: true, pinned: true };
-    } else {
+    const mine = own(byReal);
+    if (mine) return { accountName: mine.accountName, realModel: withDecoration(mine.realModel, deco.decoration), resolved: true, pinned: true };
+    if (!headerProfile) {
       const ranked = rankByPriority(requestedModel, byReal);
       const hit = ranked[0];
       return {
@@ -380,7 +405,7 @@ function parseModelRouteInner(
         if (!pool.includes(m)) pool.push(m);
       }
     }
-    const mine = headerProfile ? pool.find((m) => m.accountName === headerProfile) : undefined;
+    const mine = own(pool);
     const hit = mine ?? pool[0];
     if (hit) {
       return {

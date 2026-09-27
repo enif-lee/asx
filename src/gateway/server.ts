@@ -19,6 +19,8 @@ import { defaultTokenManager } from './token-manager.js';
 import { claudeAccountCooledUntil } from './claude-ratelimit.js';
 import { noteUpstreamResult } from './cooldown.js';
 import { bindAffinity, orderCandidates, sessionAffinityKey } from './account-selector.js';
+import { isSubagentRequest, noteSessionAccount, sessionAccount } from './session-account.js';
+import { parseSlotMarker } from '../proxy/claude-slots.js';
 import { gatewaySettings, getGatewayConfig, saveGatewaySettings } from './gateway-config.js';
 import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isInternalRequest } from './inbound-auth.js';
 
@@ -45,7 +47,7 @@ import { attachWebsocketHandlers, websocketStats } from './responses-ws.js';
 import { splitRoutePrefix } from './paths.js';
 export { normalizeInferencePath } from './paths.js';
 import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
-import { buildVirtualModels, parseModelRoute, type ParsedModelRoute, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
+import { buildVirtualModels, parseModelRoute, type ParsedModelRoute, type RouteSession, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
@@ -128,8 +130,9 @@ export async function resolveTarget(
   opts: GatewayServerOptions,
   requestedModel: string,
   headerProfile?: string,
+  session?: RouteSession,
 ): Promise<{ route: ReturnType<typeof parseModelRoute>; targetAccount: string; cred: GatewayCredential | null; unknown: boolean }> {
-  const route = parseModelRoute(requestedModel, headerProfile);
+  const route = parseModelRoute(requestedModel, headerProfile, undefined, undefined, session);
   const stored = listAccounts();
   let targetAccount = route.accountName
     || opts.defaultProfile
@@ -156,6 +159,12 @@ export async function resolveTarget(
     }
   }
   return { route, targetAccount, cred, unknown: route.resolved === false };
+}
+
+/** Session key + the account its main conversation is on (subagents follow it). */
+function routeSession(req: http.IncomingMessage, body: any): { key?: string; session: RouteSession } {
+  const key = sessionAffinityKey(req.headers, body);
+  return { key, session: { account: key ? sessionAccount(key) : undefined, subagent: isSubagentRequest(req.headers) } };
 }
 
 /**
@@ -823,7 +832,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         return;
       }
       if (pathRoute.model) bodyObj.model = pathRoute.model;
-      const target = await resolveTarget(opts, bodyObj.model || '', headerProfile);
+      const target = await resolveTarget(opts, bodyObj.model || '', headerProfile, routeSession(req, bodyObj).session);
       if (isUnknownTarget(target, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, bodyObj.model);
         return;
@@ -854,7 +863,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       try { bodyObj = rawBody ? JSON.parse(rawBody) : {}; } catch {}
       const pathModel = decodeURIComponent(urlPath.match(/\/models\/([^/:]+)/)?.[1] || '');
       const requested = pathRoute.model || (gemini ? pathModel : bodyObj.model || '');
-      const counted = await resolveTarget(opts, requested, headerProfile);
+      const counted = await resolveTarget(opts, requested, headerProfile, routeSession(req, bodyObj).session);
       const { route, targetAccount, cred } = counted;
       if (isUnknownTarget(counted, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, requested);
@@ -935,13 +944,19 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         requestActivity.fail(503);
         return;
       }
-      const first = await resolveTarget(opts, requestedModel, headerProfile);
+      const sess = routeSession(req, body);
+      const first = await resolveTarget(opts, requestedModel, headerProfile, sess.session);
       if (isUnknownTarget(first, headerProfile, opts)) {
         sendUnknownModel(res, urlPath, requestedModel);
         requestActivity.fail(gcfg.routing.unknownModelStatus);
         return;
       }
       const { route } = first;
+      // A main-session request that named its account (virtual id, profile) is
+      // what the session is on; slot markers are Claude Code's background picks.
+      if (sess.key && !sess.session.subagent && route.pinned && !parseSlotMarker(requestedModel)) {
+        noteSessionAccount(sess.key, first.targetAccount);
+      }
 
       // Gemini streamGenerateContent without ?alt=sse (or $alt) expects a JSON array stream.
       const geminiJsonArray = /:streamGenerateContent/i.test(urlPath) && (() => {

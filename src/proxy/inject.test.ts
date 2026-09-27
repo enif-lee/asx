@@ -40,10 +40,12 @@ describe('injectProxyEndpoint', () => {
     const env: NodeJS.ProcessEnv = {};
     await injectProxyEndpoint('claude', env, 'http://127.0.0.1:9999', undefined, 'codex');
     expect(env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe('1');
-    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('gpt-5.6-sol');
-    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('gpt-5.6-terra');
-    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('gpt-5.6-luna');
-    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('gpt-5.5');
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe('asx-slot:opus:gpt-5.6-sol');
+    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('asx-slot:sonnet:gpt-5.6-terra');
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('asx-slot:haiku:gpt-5.6-luna');
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('asx-slot:fable:gpt-5.5');
+    // The picker still shows the launch-time pick.
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME).toBe('gpt-5.6-luna');
     expect(env.ANTHROPIC_MODEL).toBe('gpt-5.6-sol');
     expect(env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:9999');
   });

@@ -89,7 +89,7 @@ The gateway serves the same client-facing inference surface as CLIProxyAPI, plus
 
 - **Chat**: `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses` (+ `compact`, and a websocket on `GET /v1/responses`), Gemini `:generateContent` / `:streamGenerateContent` / `:countTokens`, and the Codex `chatgpt_base_url` aliases `/backend-api/codex/*`.
 - **Models**: `GET /v1/models` answers in OpenAI, Anthropic (`anthropic-version` header or `claude-cli` UA), Codex catalog (`?client_version=`) or Grok Shell shape. Gemini clients use `GET /v1beta/models[/{m}]`.
-- **Model names**: `$profile $name` virtual ids, bare model ids, `account/model`, and CLIProxyAPI thinking suffixes such as `gpt-5.5(high)` or `claude-sonnet-5(8192)`. An id nothing resolves returns `model_not_found`; it is not silently sent to a default account.
+- **Model names**: `$profile $name` virtual ids, bare model ids, `account/model`, and CLIProxyAPI thinking suffixes such as `gpt-5.5(high)` or `claude-sonnet-5(8192)`. An id nothing resolves returns `model_not_found`; it is not silently sent to a default account. Inside an `asx <harness>` session, subagents that ask for a bare id or a Claude slot alias (`haiku`/`sonnet`/`opus`) prefer the account the session is on (a bare id only when that account serves it; see ARCHITECTURE.md).
 - **Media**: `/v1/images/generations|edits` (gpt-image on Codex, grok-imagine on xAI), `/v1/videos*` (xAI), `/v1beta/interactions` (Gemini API-key accounts), and `/v1/realtime*` / `/v1/live*` (Codex realtime, with `ek_` client secrets).
 - **Compaction**: Codex compacts natively. Every other backend summarizes locally into a `compaction` item that later turns expand back. Summaries compacted by CLIProxyAPI are read too.
 

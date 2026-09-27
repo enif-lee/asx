@@ -6,6 +6,7 @@ import { backendChoices, refreshBackendChoices, type BackendChoice } from './mod
 import { slugPresentedModelId, contextWindowForModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
 import { gatewayClientKey } from '../gateway/gateway-config.js';
+import { CLAUDE_MODEL_SLOTS, pickRoleSlots, slotMarker } from './claude-slots.js';
 import { getAsxConfigDir } from '../utils/platform.js';
 
 // The configured gateway key (gateway.json apiKeys[0]) replaces the dummy
@@ -243,9 +244,6 @@ async function injectCodexProxy(tmpDir: string | undefined, proxyBaseUrl: string
   }
 }
 
-// Claude Code's built-in Opus/Sonnet/Haiku/Fable model slots (there are exactly these four).
-const CLAUDE_MODEL_SLOTS = ['OPUS', 'SONNET', 'HAIKU', 'FABLE'];
-
 function slotRank(id: string): number {
   const rest = id.includes('--') ? id.split('--').slice(1).join('--') : id;
   if (rest === 'asx-proxy' || rest === 'default') return 9;
@@ -268,29 +266,6 @@ export function claudeContextCap(ids: string[], windows?: Map<string, number>): 
 /** Session default: skip Fable so older Claude Code CLIs can start. */
 export function pickClaudeDefaultModel(ids: string[]): string | undefined {
   return ids.find((id) => !/fable/i.test(id)) || ids[0];
-}
-
-const FAST_RE = /haiku|flash|fast|mini|luna|lite|lightning|nano|small/i;
-const STRONG_RE = /opus|\bsol\b|\bpro\b|max|ultra|terra|grok 4\.7(?! fast)|glm5\.3(?! flash)/i;
-
-/**
- * Slots for `$profile $name` ids (launch order puts the chosen backend's own
- * models first): Claude Code sends background work (titles, hooks, Explore
- * subagents) to HAIKU and heavy subagents to OPUS, so fill them by role from
- * the backend account instead of by list position.
- * Order: OPUS, SONNET, HAIKU, FABLE.
- */
-function pickRoleSlots(ids: string[]): string[] {
-  const acct = ids[0].split(' ')[0];
-  const own = ids.filter((id) => id.split(' ')[0] === acct);
-  const pool = own.length ? own : ids;
-  const nonFable = pool.filter((id) => !/fable/i.test(id));
-  const base = nonFable.length ? nonFable : pool;
-  const sonnet = base.find((id) => /sonnet/i.test(id)) || base.find((id) => !FAST_RE.test(id)) || base[0];
-  const opus = base.find((id) => /opus/i.test(id)) || base.find((id) => STRONG_RE.test(id) && !FAST_RE.test(id)) || sonnet;
-  const haiku = base.find((id) => /haiku/i.test(id)) || base.find((id) => FAST_RE.test(id)) || sonnet;
-  const fable = pool.find((id) => /fable/i.test(id)) || opus;
-  return [opus, sonnet, haiku, fable];
 }
 
 /** Prefer one model per account so grok/glm get a slot, then fill from the rest. */
@@ -378,7 +353,8 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   const slots = pickClaudeSlotModels(models);
   slots.forEach((m, i) => {
     const slot = CLAUDE_MODEL_SLOTS[i];
-    env[`ANTHROPIC_DEFAULT_${slot}_MODEL`] = m;
+    // The marker lets the gateway move subagent slot calls onto the session's account.
+    env[`ANTHROPIC_DEFAULT_${slot}_MODEL`] = slotMarker(slot, m);
     env[`ANTHROPIC_DEFAULT_${slot}_MODEL_NAME`] = m;
     env[`ANTHROPIC_DEFAULT_${slot}_MODEL_DESCRIPTION`] = 'via asx proxy';
   });
