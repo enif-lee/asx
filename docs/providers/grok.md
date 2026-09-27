@@ -23,7 +23,7 @@ Frontend + backend. 한 제공자에 **OIDC 구독**과 **API key** 두 업스�
 | OIDC 형태 | `{ "<issuer>::<uuid>": { key, refresh_token, oidc_issuer, oidc_client_id, expires_at, email? } }` |
 | 로그인 | `grok login` |
 | Refresh | issuer token endpoint + grok-cli 헤더. 회전된 credential은 vault에만 기록 |
-| Usage (OIDC) | `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` — 주간 풀, 제품별 7d, 월간 $, prepaid |
+| Usage (OIDC) | `GET https://cli-chat-proxy.grok.com/v1/billing` + `?format=credits` — 주간 풀, 제품별 7d, 월간 $, prepaid. `creditUsagePercent`는 정수 %이고 proto3 JSON이 0을 생략하므로, `currentPeriod`만 있고 필드가 없으면 0% |
 | Usage (key) | `GET https://api.x.ai/v1/api-key` + models rate-limit 헤더 |
 
 구현: `src/providers/key-adapter.ts` (`createKeyAdapter('grok')`).

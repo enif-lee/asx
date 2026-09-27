@@ -224,6 +224,19 @@ describe('grok billing', () => {
     expect(snap.monthlyUsedCents).toBe(2931);
   });
 
+  it('treats a weekly period without creditUsagePercent as 0% (proto3 omits zero)', () => {
+    const snap = parseGrokBilling(
+      { config: { monthlyLimit: { val: 0 }, used: { val: 0 }, billingPeriodStart: '2026-09-01T00:00:00+00:00', billingPeriodEnd: '2026-10-01T00:00:00+00:00' } },
+      { config: {
+        currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-09-25T06:55:53.324756+00:00', end: '2026-10-02T06:55:53.324756+00:00' },
+        onDemandCap: { val: 0 }, onDemandUsed: { val: 0 }, isUnifiedBillingUser: true, prepaidBalance: { val: 0 },
+      } },
+    );
+    expect(snap.weeklyPct).toBe(0);
+    expect(formatGrokBilling(snap, Date.parse('2026-09-27T09:00:00Z'))).toContain('used 0.0%');
+    expect(parseGrokBilling({ config: {} }, { config: {} }).weeklyPct).toBeNull();
+  });
+
   it('formats weekly first with bars and reset line', () => {
     const out = formatGrokBilling({
       weeklyPct: 74, weeklyEnd: '2026-07-14T10:46:52+00:00',

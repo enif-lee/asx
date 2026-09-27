@@ -219,8 +219,11 @@ export function parseGrokBilling(defaultBody: any, creditsBody?: any): GrokBilli
     return undefined;
   };
 
-  const weeklyPct = grokNumVal(get(cred, 'creditUsagePercent', 'credit_usage_percent'));
-  const period = get(cred, 'currentPeriod', 'current_period') || {};
+  const currentPeriod = get(cred, 'currentPeriod', 'current_period');
+  const period = currentPeriod || {};
+  // proto3 JSON omits zero scalars: a weekly period with no percent means 0% used.
+  const weeklyRaw = get(cred, 'creditUsagePercent', 'credit_usage_percent');
+  const weeklyPct = weeklyRaw === undefined && currentPeriod ? 0 : grokNumVal(weeklyRaw);
   const weeklyEnd = period?.end || get(cred, 'billingPeriodEnd', 'billing_period_end') || undefined;
   const weeklyStart = period?.start || get(cred, 'billingPeriodStart', 'billing_period_start') || undefined;
 
