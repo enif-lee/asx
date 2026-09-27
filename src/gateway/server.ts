@@ -19,7 +19,7 @@ import { defaultTokenManager } from './token-manager.js';
 import { claudeAccountCooledUntil } from './claude-ratelimit.js';
 import { noteUpstreamResult } from './cooldown.js';
 import { bindAffinity, orderCandidates, sessionAffinityKey } from './account-selector.js';
-import { getGatewayConfig } from './gateway-config.js';
+import { gatewaySettings, getGatewayConfig, saveGatewaySettings } from './gateway-config.js';
 import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isInternalRequest } from './inbound-auth.js';
 
 const FAIL_FAST_HEADER = 'x-asx-fail-fast';
@@ -665,6 +665,21 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       } catch (err: any) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err?.message || 'invalid policy' }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/settings') {
+      sendJson(res, 200, { settings: gatewaySettings() });
+      return;
+    }
+
+    if (req.method === 'PUT' && urlPath === '/api/settings') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        sendJson(res, 200, { settings: saveGatewaySettings(body.settings ?? body) });
+      } catch (err: any) {
+        sendJson(res, 400, { error: err?.message || 'invalid settings' });
       }
       return;
     }

@@ -7,15 +7,19 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AccountCard } from '@/components/AccountCard';
 import { FamiliesPanel } from '@/components/FamiliesPanel';
 import { ModelCard } from '@/components/ModelCard';
+import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/SettingsPanel';
 import { Sparkline } from '@/components/Sparkline';
 import {
   fetchHealth,
   fetchModelGroups,
+  fetchSettings,
   fetchStatsSummary,
   fetchUsage,
   preferBackend,
   saveRoutePriority,
+  saveSettings,
   type DashboardModelGroup,
+  type GatewaySettings,
   type RoutePriorityPolicy,
   type StatsSummary,
   type UsageRow,
@@ -43,6 +47,8 @@ export function App() {
   const [booting, setBooting] = useState(!cached);
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
+  const [settings, setSettings] = useState<GatewaySettings | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const snapRef = useRef<DashboardSnapshot>({
     rows: cached?.rows ?? [],
     groups: cached?.groups ?? [],
@@ -100,6 +106,26 @@ export function App() {
   }, [remember]);
 
   const usagePoll = useUsagePoll(pollUsage);
+
+  const loadSettings = useCallback(async () => {
+    const s = await fetchSettings();
+    if (s) setSettings(s);
+    setSettingsError(s ? null : 'Could not load gateway settings.');
+  }, []);
+
+  // gateway.json can change on disk, so re-read whenever the tab opens.
+  useEffect(() => {
+    if (tab === 'settings') void loadSettings();
+  }, [tab, loadSettings]);
+
+  // Saves run one at a time; the UI updates first so quick toggles build on each other.
+  const settingsQueue = useRef<Promise<unknown>>(Promise.resolve());
+  function onSettingsChange(patch: SettingsPatch) {
+    setSettings((prev) => (prev ? mergeSettings(prev, patch) : prev));
+    settingsQueue.current = settingsQueue.current.then(() => saveSettings(patch)
+      .then((s) => { setSettings(s); setSettingsError(null); })
+      .catch((e) => { setSettingsError(String(e?.message || e)); void loadSettings(); }));
+  }
 
   useEffect(() => {
     void refreshModels();
@@ -196,9 +222,11 @@ export function App() {
         <div className="shrink-0 border-b border-border bg-background px-3 pb-1 pt-2">
           <TabsList data-testid="tab-bar" className="flex w-full justify-center">
             <TabsTrigger value="accounts">Accounts</TabsTrigger>
-            <TabsTrigger value="models">Virtual Models</TabsTrigger>
+            <TabsTrigger value="models">Models</TabsTrigger>
+            <TabsTrigger value="settings">Settings</TabsTrigger>
           </TabsList>
         </div>
+        {tab === 'settings' ? null : (
         <div data-testid="stats-grid" className="grid shrink-0 grid-cols-2 gap-1.5 border-b border-border bg-[#161616] px-3 py-2">
           {tab === 'models' ? (
             <>
@@ -234,6 +262,7 @@ export function App() {
             </>
           )}
         </div>
+        )}
         {tab === 'models' ? (
           <div className="flex h-7 shrink-0 items-center gap-2 border-b border-border px-3 text-[11px]">
             <label className="flex shrink-0 items-center gap-1.5 text-foreground">
@@ -255,7 +284,7 @@ export function App() {
                 placeholder="Search models, accounts, providers"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                aria-label="Search virtual models"
+                aria-label="Search models"
                 autoComplete="off"
                 spellCheck={false}
               />
@@ -302,6 +331,18 @@ export function App() {
               matched.map((g) => (
                 <ModelCard key={g.modelId} group={g} onToggle={onToggle} onPrefer={onPrefer} onEnabledChange={onEnabledChange} />
               ))
+            )}
+          </TabsContent>
+          <TabsContent value="settings" className="mt-0">
+            {settingsError ? <p className="py-1 text-[11px] text-red-400">{settingsError}</p> : null}
+            {settings ? (
+              <SettingsPanel settings={settings} rows={rows} onChange={onSettingsChange} />
+            ) : (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyTitle>{online ? 'Loading settings' : 'Gateway unreachable'}</EmptyTitle>
+                </EmptyHeader>
+              </Empty>
             )}
           </TabsContent>
         </div>

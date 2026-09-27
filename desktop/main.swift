@@ -62,6 +62,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     var webView: WKWebView!
     var health: GatewayHealth?
     var usageRows: [UsageRow] = []
+    /// gateway.json menubar.accounts: nil = every account, else only these names.
+    var iconAccounts: Set<String>?
     var usageLoaded = false
     var everOnline = false
     var pollInFlight = false
@@ -152,6 +154,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 guard let self else { return }
                 self.pollInFlight = false
                 self.health = health
+                self.iconAccounts = (self.gatewayConfig()?["menubar"] as? [String: Any])?["accounts"]
+                    .flatMap { $0 as? [String] }.map(Set.init)
                 if health?.online == true { self.everOnline = true }
                 self.updateStatusIcon()
             }
@@ -233,6 +237,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                                  active: true, errorFlash: isFreshError(name, now: now), exhausted: false))
         }
         if !usageLoaded && bars.isEmpty { return nil }
+        if let shown = iconAccounts { bars = bars.filter { shown.contains($0.name) } }
         return Self.orderedBars(bars)
     }
 
@@ -268,7 +273,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let link = linkState()
         let now = Date().timeIntervalSince1970
         let bars = link == .online ? currentBars(now: now) : (usageLoaded ? currentBars(now: now) : nil)
-        let label = Self.toolTip(link: link, bars: bars, activeRequests: health?.activity?.activeRequests ?? 0)
+        let label = Self.toolTip(link: link, bars: bars, activeRequests: health?.activity?.activeRequests ?? 0,
+                                 allHidden: iconAccounts != nil && !usageRows.isEmpty)
         statusItem?.button?.toolTip = label
         statusItem?.button?.setAccessibilityLabel(label)
         if Self.needsAnimation(bars) && link == .online && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -294,13 +300,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
-    static func toolTip(link: LinkState, bars: [BarState]?, activeRequests: Int) -> String {
+    static func toolTip(link: LinkState, bars: [BarState]?, activeRequests: Int, allHidden: Bool = false) -> String {
         switch link {
         case .connecting: return "ASX — Connecting to gateway"
         case .offline: return "ASX — Gateway offline"
         case .online: break
         }
         guard let bars, !bars.isEmpty else {
+            if allHidden { return "ASX — All accounts hidden in Settings" }
             return "ASX — No accounts configured. Run asx login to add one."
         }
         var lines = [activeRequests > 0 ? "ASX — \(activeRequests) request(s) in progress" : "ASX — Ready"]
@@ -529,14 +536,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         ProcessInfo.processInfo.environment["ASX_GATEWAY_PORT"] ?? "8080"
     }
 
+    func gatewayConfig() -> [String: Any]? {
+        let path = ProcessInfo.processInfo.environment["ASX_GATEWAY_CONFIG"]
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/asx/gateway.json")
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
     /// First inbound key from gateway.json (nil = gateway auth off).
     func gatewayKey() -> String? {
         if let k = ProcessInfo.processInfo.environment["ASX_GATEWAY_KEY"], !k.isEmpty { return k }
-        let path = ProcessInfo.processInfo.environment["ASX_GATEWAY_CONFIG"]
-            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/asx/gateway.json")
-        guard let data = FileManager.default.contents(atPath: path),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let keys = obj["apiKeys"] as? [String], let first = keys.first, !first.isEmpty else { return nil }
+        guard let keys = gatewayConfig()?["apiKeys"] as? [String], let first = keys.first, !first.isEmpty else { return nil }
         return first
     }
 

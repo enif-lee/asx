@@ -311,7 +311,8 @@ changes the schema.
 
 `asx start` brings up the Docker vault container, which hosts the ASX gateway
 (`src/gateway/server.ts`) on 127.0.0.1:8080. The gateway serves the dashboard,
-per-account quota (`/api/usage`), request stats (`/api/stats*`), virtual models
+per-account quota (`/api/usage`), request stats (`/api/stats*`), dashboard
+settings (`/api/settings`, the editable subset of `gateway.json`), virtual models
 (`/v1/models`), Devin Connect-RPC (`POST /exa.*`), and proxied inference.
 The vault image is `node:24-bookworm-slim` + a Vite/Rolldown bundle
 (`dist/asx-gateway.mjs`); OAuth CLIs are installed lazily on `asx login` into

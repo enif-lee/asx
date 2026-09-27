@@ -1,8 +1,10 @@
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { startGatewayServer, type GatewayHandle } from './server.js';
+import { resetGatewayConfigCache } from './gateway-config.js';
 
 describe('Central Gateway Server', () => {
   let gateway: GatewayHandle;
@@ -25,6 +27,28 @@ describe('Central Gateway Server', () => {
     const json = await res.json();
     expect(json.status).toBe('ok');
     expect(json.service).toBe('asx-gateway');
+  });
+
+  it('reads and saves dashboard settings in gateway.json', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-settings-'));
+    process.env.ASX_GATEWAY_CONFIG = path.join(dir, 'gateway.json');
+    try {
+      const get = await (await fetch(`${gateway.url}/api/settings`)).json();
+      expect(get.settings.menubar.accounts).toBeNull();
+      const put = await fetch(`${gateway.url}/api/settings`, {
+        method: 'PUT',
+        body: JSON.stringify({ settings: { menubar: { accounts: ['a'] }, retry: { requestRetry: 1 } } }),
+      });
+      expect(put.status).toBe(200);
+      expect((await put.json()).settings.menubar.accounts).toEqual(['a']);
+      const bad = await fetch(`${gateway.url}/api/settings`, { method: 'PUT', body: JSON.stringify({ settings: { apiKeys: ['x'] } }) });
+      expect(bad.status).toBe(400);
+      expect(JSON.parse(fs.readFileSync(process.env.ASX_GATEWAY_CONFIG, 'utf8')).apiKeys).toBeUndefined();
+    } finally {
+      delete process.env.ASX_GATEWAY_CONFIG;
+      resetGatewayConfigCache();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('serves models API with composite virtual models format', async () => {
@@ -73,7 +97,7 @@ describe('Central Gateway Server', () => {
     expect(jsRes.status).toBe(200);
     const js = await jsRes.text();
     expect(js).toContain('Accounts');
-    expect(js).toContain('Virtual Models');
+    expect(js).toContain('Settings');
     expect(js).toContain('usage-bar-track');
     expect(js).toContain('usage-bar-fill');
     expect(js).toContain('/api/usage');

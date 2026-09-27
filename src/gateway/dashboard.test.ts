@@ -46,11 +46,12 @@ describe('React dashboard surface', () => {
     expect(bar).not.toContain('verdict-');
   });
 
-  it('keeps Virtual Models search, chips, and route-priority APIs', () => {
+  it('keeps Models search, chips, and route-priority APIs', () => {
     const app = read('App.tsx');
     const api = read('lib/api.ts');
     const card = read('components/ModelCard.tsx');
-    expect(app).toContain('Virtual Models');
+    expect(app).toContain('>Models<');
+    expect(app).not.toContain('Virtual Models');
     expect(app).toContain('Search models, accounts, providers');
     expect(api).toContain('/api/model-groups');
     expect(api).toContain('/api/route-priority');

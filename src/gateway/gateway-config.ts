@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { getAsxConfigDir } from '../utils/platform.js';
+import { getAsxConfigDir, ensureDirFor } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
 
 const payloadModel = z.object({
@@ -24,10 +24,12 @@ const payloadFilterRule = z.object({
   params: z.array(z.string()).default([]),
 });
 
+const routingStrategy = z.enum(['priority', 'fill-first', 'round-robin', 'weighted']);
+
 export const gatewayConfigSchema = z.object({
   apiKeys: z.array(z.string().min(1)).default([]),
   routing: z.object({
-    strategy: z.enum(['priority', 'fill-first', 'round-robin', 'weighted']).default('priority'),
+    strategy: routingStrategy.default('priority'),
     unknownModelStatus: z.union([z.literal(404), z.literal(400)]).default(404),
     sessionAffinity: z.object({
       enabled: z.boolean().default(false),
@@ -56,6 +58,10 @@ export const gatewayConfigSchema = z.object({
     override: z.array(payloadSetRule).default([]),
     filter: z.array(payloadFilterRule).default([]),
   }).passthrough().default({ default: [], override: [], filter: [] }),
+  // Menubar icon bars. `accounts` unset = every account; set = only these names.
+  menubar: z.object({
+    accounts: z.array(z.string()).optional(),
+  }).passthrough().default({}),
 }).passthrough();
 
 export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
@@ -120,6 +126,86 @@ export function setGatewayConfigOverride(cfg: Partial<GatewayConfig> | null): vo
 export function gatewayClientKey(): string | undefined {
   if (process.env.ASX_GATEWAY_KEY) return process.env.ASX_GATEWAY_KEY;
   return getGatewayConfig().apiKeys[0];
+}
+
+// Dashboard-editable subset: scalar settings only. apiKeys, aliases,
+// excludedModels, payload and routing.weights stay file-only.
+const settingsPatchSchema = z.object({
+  routing: z.object({
+    strategy: routingStrategy,
+    unknownModelStatus: z.union([z.literal(404), z.literal(400)]),
+    sessionAffinity: z.object({ enabled: z.boolean(), ttlSeconds: z.number().positive() }).partial().strict(),
+  }).partial().strict(),
+  retry: z.object({
+    requestRetry: z.number().int().nonnegative(),
+    maxRetryAccounts: z.number().int().nonnegative(),
+    maxRetryIntervalSeconds: z.number().nonnegative(),
+  }).partial().strict(),
+  cooldown: z.object({ disabled: z.boolean(), transientSeconds: z.number().nonnegative() }).partial().strict(),
+  streaming: z.object({
+    keepaliveSeconds: z.number().nonnegative(),
+    nonStreamKeepaliveSeconds: z.number().nonnegative(),
+    bootstrapRetries: z.number().int().nonnegative(),
+  }).partial().strict(),
+  menubar: z.object({ accounts: z.array(z.string()).nullable() }).partial().strict(),
+}).partial().strict();
+
+export interface GatewaySettings {
+  routing: Omit<GatewayConfig['routing'], 'weights'>;
+  retry: GatewayConfig['retry'];
+  cooldown: GatewayConfig['cooldown'];
+  streaming: GatewayConfig['streaming'];
+  menubar: { accounts: string[] | null };
+}
+
+export function gatewaySettings(cfg: GatewayConfig = getGatewayConfig()): GatewaySettings {
+  const { weights: _weights, ...routing } = cfg.routing;
+  return {
+    routing,
+    retry: cfg.retry,
+    cooldown: cfg.cooldown,
+    streaming: cfg.streaming,
+    menubar: { accounts: cfg.menubar.accounts ?? null },
+  };
+}
+
+/**
+ * Merge a dashboard settings patch into gateway.json. Keys outside the patch
+ * (apiKeys, aliases, unknown fields) are kept as written. `menubar.accounts:
+ * null` removes the list (every account shows). An unreadable file is left alone.
+ */
+export function saveGatewaySettings(patch: unknown, file = gatewayConfigPath()): GatewaySettings {
+  const parsed = settingsPatchSchema.safeParse(patch ?? {});
+  if (!parsed.success) throw new Error(z.prettifyError(parsed.error));
+  const p = parsed.data;
+  let raw: Record<string, any> = {};
+  let mode = 0o600;
+  if (fs.existsSync(file)) {
+    mode = fs.statSync(file).mode & 0o777;
+    const text = fs.readFileSync(file, 'utf8');
+    raw = text.trim() ? JSON.parse(text) : {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${file} is not a JSON object`);
+  }
+  const section = (k: string) => (raw[k] && typeof raw[k] === 'object' ? raw[k] : {});
+  const { sessionAffinity, ...routing } = p.routing ?? {};
+  if (p.routing) {
+    raw.routing = { ...section('routing'), ...routing };
+    if (sessionAffinity) raw.routing.sessionAffinity = { ...(raw.routing.sessionAffinity || {}), ...sessionAffinity };
+  }
+  for (const k of ['retry', 'cooldown', 'streaming'] as const) {
+    if (p[k]) raw[k] = { ...section(k), ...p[k] };
+  }
+  if (p.menubar && 'accounts' in p.menubar) {
+    const { accounts: _old, ...rest } = section('menubar');
+    raw.menubar = p.menubar.accounts == null ? rest : { ...rest, accounts: p.menubar.accounts };
+  }
+  const cfg = parseGatewayConfig(raw);
+  ensureDirFor(file);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode });
+  fs.renameSync(tmp, file);
+  resetGatewayConfigCache();
+  return gatewaySettings(cfg);
 }
 
 export function resetGatewayConfigCache(): void {

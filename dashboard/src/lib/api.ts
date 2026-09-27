@@ -1,8 +1,9 @@
 import type { UsageRow } from '../../../src/gateway/usage.js';
 import type { DashboardModelGroup } from '../../../src/gateway/dashboard-models.js';
 import type { RoutePriorityPolicy, RouteFamily } from '../../../src/gateway/route-priority.js';
+import type { GatewaySettings } from '../../../src/gateway/gateway-config.js';
 
-export type { UsageRow, DashboardModelGroup, RoutePriorityPolicy, RouteFamily };
+export type { UsageRow, DashboardModelGroup, RoutePriorityPolicy, RouteFamily, GatewaySettings };
 
 export interface ModelGroupsResponse {
   groups: DashboardModelGroup[];
@@ -149,4 +150,25 @@ export async function preferBackend(modelId: string, provider: string): Promise<
   });
   const j = await r.json();
   return j.policy;
+}
+
+export async function fetchSettings(): Promise<GatewaySettings | null> {
+  try {
+    const j = await (await apiFetch('/api/settings')).json();
+    return j.settings || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Partial update of the dashboard-editable gateway.json keys; throws the gateway's error. */
+export async function saveSettings(patch: unknown): Promise<GatewaySettings> {
+  const r = await apiFetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settings: patch }),
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  return j.settings;
 }

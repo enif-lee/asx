@@ -72,6 +72,7 @@ assert(controller.currentBars()!.isEmpty) // online + zero accounts → asterisk
 // --- tooltips / animation gating ---
 assert(AppDelegate.toolTip(link: .offline, bars: nil, activeRequests: 0) == "ASX — Gateway offline")
 assert(AppDelegate.toolTip(link: .online, bars: [], activeRequests: 0).contains("No accounts"))
+assert(AppDelegate.toolTip(link: .online, bars: [], activeRequests: 0, allHidden: true).contains("hidden in Settings"))
 let one = [BarState(name: "a.codex", provider: "codex", remaining: 0.35, active: false, errorFlash: false, exhausted: false)]
 assert(AppDelegate.toolTip(link: .online, bars: one, activeRequests: 0).contains("35% left"))
 assert(AppDelegate.needsAnimation(nil))

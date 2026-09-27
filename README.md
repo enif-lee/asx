@@ -75,11 +75,12 @@ asx status
 
 ASX includes a native macOS menubar app (`desktop/asx-menubar`) and an embedded web dashboard at `http://127.0.0.1:8080/dashboard`. Both start and stop with `asx start` / `asx stop` — no extra commands. Right-click the menubar icon to quit.
 
-The icon shows one horizontal bar per registered account (up to six), each filled to its remaining quota in the provider's color — Claude terracotta, Codex/OpenAI emerald, Grok sky blue, Cursor lavender, Devin blue, Z.AI gold, Pi pink, Antigravity indigo — on a translucent gray track. An in-flight request loops its account's remaining block across the line and back around; a failed account flashes red for eight seconds, and an exhausted account stays solid red. With no accounts configured the icon becomes a circled asterisk; offline dims the bars with a minus badge. Hover for per-account quota and status. Animations respect macOS Reduce Motion.
+The icon shows one horizontal bar per registered account (up to six; Settings can limit it to picked accounts), each filled to its remaining quota in the provider's color — Claude terracotta, Codex/OpenAI emerald, Grok sky blue, Cursor lavender, Devin blue, Z.AI gold, Pi pink, Antigravity indigo — on a translucent gray track. An in-flight request loops its account's remaining block across the line and back around; a failed account flashes red for eight seconds, and an exhausted account stays solid red. With no accounts configured (or every account hidden in Settings) the icon becomes a circled asterisk; offline dims the bars with a minus badge. Hover for per-account quota and status. Animations respect macOS Reduce Motion.
 
 - **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
 - **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
-- **Virtual models (`GET /v1/models`)**: Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
+- **Models** (virtual models, `GET /v1/models`): Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
+- **Settings**: Pick the accounts the menubar icon shows, and edit the scalar `gateway.json` options (routing strategy, unknown-model status, session affinity, retry, cooldown, streaming) through `GET`/`PUT /api/settings`. `apiKeys`, `aliases`, `excludedModels`, `payload` and `routing.weights` stay file-only.
 - **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`. While the gateway runs it is the only process that opens this file (the vault bind mount shares no file locks with the host); `asx usage` reads and writes its cache and history through `/api/usage/cache`, `/api/usage/snapshot` and `/api/usage/history`.
 
 ## 🔌 Gateway API
@@ -102,7 +103,8 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
   "streaming": { "keepaliveSeconds": 15 },
   "aliases": { "fast": ["gpt-5.5", "claude-sonnet-5"] },
   "excludedModels": { "*": ["*-preview"] },
-  "payload": { "override": [{ "models": [{ "name": "claude-*" }], "params": { "max_tokens": 32000 } }] }
+  "payload": { "override": [{ "models": [{ "name": "claude-*" }], "params": { "max_tokens": 32000 } }] },
+  "menubar": { "accounts": ["ed.claude", "pg"] } // icon bars; unset = every account
 }
 ```
 
