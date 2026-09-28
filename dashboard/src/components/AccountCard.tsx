@@ -50,7 +50,9 @@ export function AccountCard({
       data-expanded={expanded || undefined}
       style={active
         ? { borderColor: providerColor(row.provider), animation: `active-breath 2s ease-in-out infinite`, ['--active-color' as string]: providerColor(row.provider) }
-        : undefined}
+        : limited
+          ? { borderColor: '#d84040' }
+          : undefined}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
