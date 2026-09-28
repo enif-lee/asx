@@ -103,6 +103,13 @@ export function geminiContentsFromCommon(messages: CommonMessage[], opts: { pres
     if (m.role === "tool") {
       let responseObj: any = { output: m.content };
       try { responseObj = JSON.parse(m.content); } catch {}
+      // functionResponse.response must be a protobuf Struct (object). Tool
+      // output can parse to a scalar/array ("5", "0", "[...]") — wrap those,
+      // else Gemini rejects the request with "Invalid value at
+      // ... function_response.response ... google.protobuf.Struct".
+      if (responseObj === null || typeof responseObj !== 'object' || Array.isArray(responseObj)) {
+        responseObj = { output: responseObj };
+      }
       appendUserParts([{
         functionResponse: {
           name: m.toolName || m.toolCallId || "tool",

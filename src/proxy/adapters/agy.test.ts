@@ -89,6 +89,28 @@ describe('Gemini content converters', () => {
     expect(gemini[2].parts[0].functionResponse.response).toEqual({ matches: [] });
   });
 
+  it('wraps non-object tool results — functionResponse.response must be a Struct', () => {
+    const scalar = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'count', content: '5' },
+    ]);
+    expect(scalar[0].parts[0].functionResponse.response).toEqual({ output: 5 });
+
+    const arr = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'ls', content: '[1,2]' },
+    ]);
+    expect(arr[0].parts[0].functionResponse.response).toEqual({ output: [1, 2] });
+
+    const nullish = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'noop', content: 'null' },
+    ]);
+    expect(nullish[0].parts[0].functionResponse.response).toEqual({ output: null });
+
+    const nonJson = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'sh', content: 'line1\nline2' },
+    ]);
+    expect(nonJson[0].parts[0].functionResponse.response).toEqual({ output: 'line1\nline2' });
+  });
+
   it('round-trips thoughtSignature on parts and functionCalls when preserving', () => {
     const contents = [
       {
