@@ -19,6 +19,7 @@ import { formatHarnessEnsureEvent } from '../utils/progress.js';
 import { finishVaultRegistration, resolveLoginTarget } from './account-admin.js';
 import { dlog } from '../utils/log.js';
 import { isCrossOrigin } from './inbound-auth.js';
+import { getGatewayConfig } from './gateway-config.js';
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -148,7 +149,7 @@ export function registerLoginSocket(): void {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     if (url.pathname !== '/api/login') return false;
     const auth = deps.authorize(req);
-    if (!auth.ok || auth.scope !== 'admin' || isCrossOrigin(req)) {
+    if (!auth.ok || auth.scope !== 'admin' || isCrossOrigin(req, getGatewayConfig().apiKeys.length > 0)) {
       rejectUpgrade(socket, 403, 'Forbidden', JSON.stringify({ error: 'admin API key required' }));
       return true;
     }

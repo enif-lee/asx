@@ -25,9 +25,9 @@ describe('RequestLog', () => {
     log.recordRequest({ account: 'a', provider: 'claude', model: 'm1', input: 50, output: 10 });
     log.recordRequest({ account: 'b', provider: 'grok', model: 'g1', input: 30, output: 5, reasoning: 3, status: 'ok' });
     expect(log.getTotals()).toEqual({ requests: 3, input: 180, output: 35, cached: 60, reasoning: 3 });
-    expect(log.getByAccount()).toEqual([
-      { key: 'a', requests: 2, input: 150, output: 30, cached: 60, reasoning: 0 },
-      { key: 'b', requests: 1, input: 30, output: 5, cached: 0, reasoning: 3 },
+    expect(log.getByAccount()).toMatchObject([
+      { key: 'a', requests: 2, input: 150, output: 30, cached: 60, reasoning: 0, errors: 0 },
+      { key: 'b', requests: 1, input: 30, output: 5, cached: 0, reasoning: 3, errors: 0 },
     ]);
     expect(log.getByModel().map((g) => g.key).sort()).toEqual(['g1', 'm1']);
   });

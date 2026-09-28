@@ -23,9 +23,9 @@ describe('key scopes', () => {
   const keys = ['legacy', { key: 'inf', scope: 'inference' as const }, { key: 'adm', scope: 'admin' as const }];
 
   it('treats a bare string key and no keys as admin', () => {
-    expect(checkInboundAuth({ headers: { authorization: 'Bearer legacy' }, url: '/' }, keys)).toEqual({ ok: true, scope: 'admin' });
+    expect(checkInboundAuth({ headers: { authorization: 'Bearer legacy' }, url: '/' }, keys)).toMatchObject({ ok: true, scope: 'admin' });
     expect(checkInboundAuth({ headers: {}, url: '/' }, [])).toEqual({ ok: true, scope: 'admin' });
-    expect(checkInboundAuth({ headers: { 'x-api-key': 'inf' }, url: '/' }, keys)).toEqual({ ok: true, scope: 'inference' });
+    expect(checkInboundAuth({ headers: { 'x-api-key': 'inf' }, url: '/' }, keys)).toMatchObject({ ok: true, scope: 'inference', keyId: expect.stringMatching(/^k_[0-9a-f]{10}$/) });
     expect(checkInboundAuth({ headers: { 'x-api-key': 'nope' }, url: '/' }, keys).ok).toBe(false);
   });
 
@@ -200,7 +200,9 @@ describe('hardening', () => {
     expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080' } })).toBe(false);
     expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'http://127.0.0.1:8080' } })).toBe(false);
     expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'https://evil.example' } })).toBe(true);
-    expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'https://asx.ts.net', 'x-forwarded-host': 'asx.ts.net' } })).toBe(false);
+    // A forwarded host counts only when keys guard the gateway (any page can set the header).
+    expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'https://asx.ts.net', 'x-forwarded-host': 'asx.ts.net' } }, true)).toBe(false);
+    expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'https://asx.ts.net', 'x-forwarded-host': 'asx.ts.net' } })).toBe(true);
     expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'null' } })).toBe(true);
   });
 

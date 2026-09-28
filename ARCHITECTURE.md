@@ -370,6 +370,19 @@ of `docker exec`. Token refresh runs only in the gateway: the CLI's pre-usage
 check calls `POST /api/refresh/<name>?ifExpired=1`. The PTY is sized once from
 the client's window; `script` offers no resize after start.
 
+### Admin page
+
+`/dashboard/admin` is the same SPA bundle routed by path (`dashboard/src/admin`),
+backed by `/api/admin/*` (`src/gateway/admin-api.ts`, admin scope). Each request
+runs in an `AsyncLocalStorage` context (`src/gateway/request-context.ts`) holding
+the inbound key id (`id` in gateway.json, else `k_` + a hash prefix of the key)
+and the normalized endpoint; `recordRequest` stores both (`key_id`, `endpoint`
+columns, added by an in-place migration). Loopback replays (compaction,
+websocket turns) carry them in `x-asx-key-id` / `x-asx-endpoint`, trusted only
+with the internal token. Key management rewrites `apiKeys` in gateway.json
+(tmp + rename, other keys untouched) and refuses a set with no admin key, or no
+key on an exposed gateway.
+
 Provider home env vars (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
 `XDG_DATA_HOME`, ...) select where a native CLI reads its config. ASX points the
 vault login shell and local credential readers at the right homes.

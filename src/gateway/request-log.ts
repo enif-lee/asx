@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getAsxConfigDir } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
+import { currentRequestContext } from './request-context.js';
 import type { AccountUsageStats, QuotaWindow } from './types.js';
 
 export type RequestStatus = 'ok' | 'upstream_error' | 'client_cancelled' | 'error';
@@ -34,6 +35,10 @@ export interface RequestRecord {
   reasoning?: number;
   durationMs?: number;
   error?: string;
+  /** Inbound key id; defaults to the request context (request-context.ts). */
+  keyId?: string;
+  /** Normalized endpoint (`POST /v1/messages`); defaults to the request context. */
+  endpoint?: string;
 }
 
 export interface TokenTotals {
@@ -46,6 +51,11 @@ export interface TokenTotals {
 
 export interface GroupedTotals extends TokenTotals {
   key: string;
+  /** Requests whose status is not `ok`. */
+  errors?: number;
+  /** Mean duration of requests that recorded one (ms). */
+  avgMs?: number | null;
+  lastTs?: number;
 }
 
 export interface DailyTotals extends TokenTotals {
@@ -64,6 +74,8 @@ export interface RequestRow extends TokenTotals {
   httpStatus: number | null;
   durationMs: number | null;
   error: string | null;
+  keyId?: string;
+  endpoint?: string;
 }
 
 export interface StatsFilter {
@@ -71,6 +83,8 @@ export interface StatsFilter {
   provider?: string;
   model?: string;
   status?: string;
+  keyId?: string;
+  endpoint?: string;
 }
 
 /** One quota-window observation, recorded each time provider usage is refreshed. */
@@ -285,6 +299,11 @@ export class RequestLog {
     try { db.exec('PRAGMA busy_timeout = 5000'); } catch {}
     try { db.exec('PRAGMA synchronous = NORMAL'); } catch {}
     db.exec(SCHEMA);
+    // Added with the admin page: which inbound key and endpoint made each request.
+    const cols = new Set((db.prepare('PRAGMA table_info(requests)').all() as any[]).map((c) => String(c.name)));
+    if (!cols.has('key_id')) db.exec("ALTER TABLE requests ADD COLUMN key_id TEXT NOT NULL DEFAULT ''");
+    if (!cols.has('endpoint')) db.exec("ALTER TABLE requests ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''");
+    db.exec('CREATE INDEX IF NOT EXISTS idx_requests_key_ts ON requests(key_id, ts)');
     return db;
   }
 
@@ -348,6 +367,9 @@ export class RequestLog {
     const provider = String(r.provider || '');
     const model = String(r.model || '');
     const source = String(r.source || '');
+    const ctx = currentRequestContext();
+    const keyId = String(r.keyId ?? ctx?.keyId ?? '');
+    const endpoint = String(r.endpoint ?? ctx?.endpoint ?? '');
     try {
       // node:sqlite has no transaction() helper — BEGIN/COMMIT explicitly so
       // the request row and its counter rollup stay atomic.
@@ -356,10 +378,10 @@ export class RequestLog {
         this.db.prepare(
           `INSERT INTO requests
            (ts, account, provider, model, source, stream, status, http_status,
-            input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(ts, r.account, provider, model, source, r.stream ? 1 : 0, status, httpStatus,
-          input, output, cached, reasoning, durationMs, error);
+          input, output, cached, reasoning, durationMs, error, keyId, endpoint);
         this.db.prepare(
           `INSERT INTO counters (account, provider, requests, input_tokens, output_tokens, cached_tokens, reasoning_tokens, last_used_at)
            VALUES (?, ?, 1, ?, ?, ?, ?, ?)
@@ -390,6 +412,8 @@ export class RequestLog {
     if (f.provider) { conds.push(`${pre}provider = ?`); params.push(f.provider); }
     if (f.model) { conds.push(`${pre}model = ?`); params.push(f.model); }
     if (f.status) { conds.push(`${pre}status = ?`); params.push(f.status); }
+    if (f.keyId != null) { conds.push(`${pre}key_id = ?`); params.push(f.keyId); }
+    if (f.endpoint) { conds.push(`${pre}endpoint = ?`); params.push(f.endpoint); }
     return { where: conds.length ? `WHERE ${conds.join(' AND ')}` : '', params };
   }
 
@@ -415,7 +439,7 @@ export class RequestLog {
     }
   }
 
-  private grouped(col: 'account' | 'provider' | 'model', sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+  private grouped(col: 'account' | 'provider' | 'model' | 'source' | 'key_id' | 'endpoint', sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
     if (!this.db) return [];
     const { where, params } = this.filterClause(f);
     const extra = sinceMs != null ? `${where ? ' AND' : 'WHERE'} ts >= ?` : '';
@@ -423,13 +447,16 @@ export class RequestLog {
       const rows = this.db.prepare(
         `SELECT ${col} AS key, COUNT(*) AS requests,
                 COALESCE(SUM(input_tokens),0) AS input, COALESCE(SUM(output_tokens),0) AS output,
-                COALESCE(SUM(cached_tokens),0) AS cached, COALESCE(SUM(reasoning_tokens),0) AS reasoning
+                COALESCE(SUM(cached_tokens),0) AS cached, COALESCE(SUM(reasoning_tokens),0) AS reasoning,
+                SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors,
+                AVG(duration_ms) AS avg_ms, MAX(ts) AS last_ts
          FROM requests ${where}${extra}
          GROUP BY ${col} ORDER BY requests DESC`,
       ).all(...params, ...(sinceMs != null ? [sinceMs] : [])) as any[];
       return rows.map((r) => ({
         key: String(r.key ?? ''), requests: int(r.requests), input: int(r.input),
         output: int(r.output), cached: int(r.cached), reasoning: int(r.reasoning),
+        errors: int(r.errors), avgMs: r.avg_ms == null ? null : Math.round(Number(r.avg_ms)), lastTs: int(r.last_ts),
       }));
     } catch {
       return [];
@@ -446,6 +473,37 @@ export class RequestLog {
 
   getByProvider(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
     return this.grouped('provider', sinceMs, f);
+  }
+
+  getByKey(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('key_id', sinceMs, f);
+  }
+
+  getByEndpoint(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('endpoint', sinceMs, f);
+  }
+
+  getBySource(sinceMs?: number, f: StatsFilter = {}): GroupedTotals[] {
+    return this.grouped('source', sinceMs, f);
+  }
+
+  /** Per-day, per-key request and token counts since `sinceMs` (UTC days). */
+  getDailyByKey(sinceMs: number, f: StatsFilter = {}): Array<{ day: string; keyId: string; requests: number; tokens: number; errors: number }> {
+    if (!this.db) return [];
+    const { where, params } = this.filterClause(f);
+    const extra = `${where ? ' AND' : 'WHERE'} ts >= ?`;
+    try {
+      const rows = this.db.prepare(
+        `SELECT date(ts / 1000, 'unixepoch') AS day, key_id, COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens + output_tokens),0) AS tokens,
+                SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errors
+         FROM requests ${where}${extra}
+         GROUP BY day, key_id ORDER BY day ASC`,
+      ).all(...params, sinceMs) as any[];
+      return rows.map((r) => ({ day: String(r.day), keyId: String(r.key_id ?? ''), requests: int(r.requests), tokens: int(r.tokens), errors: int(r.errors) }));
+    } catch {
+      return [];
+    }
   }
 
   /** Per-day series (UTC) for the last `days` days, oldest first. */
@@ -477,7 +535,7 @@ export class RequestLog {
     try {
       const rows = this.db.prepare(
         `SELECT id, ts, account, provider, model, source, stream, status, http_status,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error
+                input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint
          FROM requests ${where} ORDER BY id DESC LIMIT ?`,
       ).all(...params, Math.max(1, Math.min(500, limit))) as any[];
       return rows.map((r) => ({
@@ -487,6 +545,7 @@ export class RequestLog {
         requests: 1, input: int(r.input_tokens), output: int(r.output_tokens),
         cached: int(r.cached_tokens), reasoning: int(r.reasoning_tokens),
         durationMs: r.duration_ms ?? null, error: r.error ?? null,
+        keyId: String(r.key_id ?? ''), endpoint: String(r.endpoint ?? ''),
       }));
     } catch {
       return [];
