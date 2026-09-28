@@ -66,6 +66,16 @@ export async function fetchHealth(): Promise<boolean> {
   }
 }
 
+/** Accounts with a request in flight right now (the menubar icon's source). */
+export async function fetchActiveAccounts(): Promise<Set<string>> {
+  try {
+    const j = await (await fetch('/healthz')).json();
+    return new Set((j?.activity?.activeAccounts || []).map((a: { account: string }) => a.account));
+  } catch {
+    return new Set();
+  }
+}
+
 export interface UsageResponse {
   rows: UsageRow[];
   /** Ms until the gateway's quota cache next refreshes (null when unknown). */

@@ -11,6 +11,7 @@ import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/S
 import { GatewayConnection } from '@/components/GatewayConnection';
 import { Sparkline } from '@/components/Sparkline';
 import {
+  fetchActiveAccounts,
   fetchHealth,
   fetchModelGroups,
   fetchSettings,
@@ -31,6 +32,7 @@ import { filterModelGroups } from '@/lib/search';
 import { useUsagePoll } from '@/lib/useUsagePoll';
 import { formatCompactCount } from '@/lib/utils';
 
+const ACTIVE_ACCOUNTS_POLL_MS = 2_000;
 const emptyPolicy: RoutePriorityPolicy = { enabled: true, families: {}, models: {}, catalog: {} };
 
 export function App() {
@@ -48,6 +50,7 @@ export function App() {
   const [booting, setBooting] = useState(!cached);
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
+  const [activeAccounts, setActiveAccounts] = useState<Set<string>>(() => new Set());
   const [settings, setSettings] = useState<GatewaySettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const snapRef = useRef<DashboardSnapshot>({
@@ -82,6 +85,20 @@ export function App() {
       setBooting(false);
     }
   }, [remember]);
+
+  // In-flight requests last seconds, so this polls far faster than usage.
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      if (document.hidden) return;
+      const next = await fetchActiveAccounts();
+      if (!alive) return;
+      setActiveAccounts((prev) => (prev.size === next.size && [...next].every((a) => prev.has(a)) ? prev : next));
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), ACTIVE_ACCOUNTS_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
 
   const refreshModels = useCallback(async () => {
     const ok = await fetchHealth();
@@ -315,7 +332,7 @@ export function App() {
                 </EmptyHeader>
               </Empty>
             ) : (
-              rows.map((row) => <AccountCard key={row.accountName} row={row} />)
+              rows.map((row) => <AccountCard key={row.accountName} row={row} active={activeAccounts.has(row.accountName)} />)
             )}
           </TabsContent>
           <TabsContent value="models" className="mt-0 flex flex-col gap-1.5">
