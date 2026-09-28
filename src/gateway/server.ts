@@ -449,6 +449,8 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     return !!s && s.endedAt == null;
   };
   const activeReqs = new Map<http.ServerResponse, { account: string; provider: string }>();
+  // Set in stop(): new requests get 503 while in-flight streams drain.
+  let draining = false;
   // Latest terminal result per account — drives the menubar's per-bar error flash.
   const accountResults = new Map<string, { at: number; status: 'ok' | 'error' | 'cancelled'; httpStatus: number; provider: string | null }>();
   const activity = {
@@ -568,10 +570,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // 1. Healthcheck
     if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.writeHead(draining ? 503 : 200, { 'Content-Type': 'application/json' });
       const activeList = [...activeReqs.values()];
       res.end(JSON.stringify({
-        status: 'ok', service: 'asx-gateway', port,
+        status: draining ? 'shutting_down' : 'ok', service: 'asx-gateway', port,
         activity: {
           ...activity,
           providers: [...new Set(activeList.map((v) => v.provider))].sort(),
@@ -1855,7 +1857,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         url,
         server,
         stop: async () => {
-          return new Promise<void>((res) => server.close(() => res()));
+          // Graceful: stop accepting, let in-flight streams drain (bounded).
+          draining = true;
+          const DRAIN_MS = Number(process.env.ASX_DRAIN_TIMEOUT_MS) || 20_000;
+          await new Promise<void>((res) => server.close(() => res()));
+          const drainStart = Date.now();
+          while (activity.activeRequests > 0 && Date.now() - drainStart < DRAIN_MS) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
         },
       });
     });
