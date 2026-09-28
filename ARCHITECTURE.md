@@ -341,6 +341,35 @@ flowchart LR
   Cmd --> Ensure --> Inject --> Agent --> Gateway --> Upstream
 ```
 
+### Remote gateway and account registration
+
+The gateway can serve other machines (`gateway.json` `server.publishHost`, key
+scopes `inference` / `admin`, fail-closed without keys, no CORS `*` when
+exposed). The client resolves one target in `src/client/target.ts`: the local
+vault by default, or the URL from `asx remote set` / `ASX_GATEWAY_URL`. In
+remote mode it never starts Docker; launches read `GET /api/launch-plan`
+(`src/gateway/launch-plan.ts`), and `list` / `usage` read `/api/accounts` and
+`/api/usage`. The menubar app exposes the same target to its web
+view as `window.webkit.messageHandlers.asxClient` (`ClientBridge` in
+`desktop/main.swift`): the dashboard's Settings → Gateway section and the
+offline page read it, test a URL + key (`/healthz`, `/api/accounts`) and write
+`client.json`, then the app reloads onto the new gateway. Only the current
+gateway's origin or the local offline page may call it.
+
+The gateway is the only writer of `accounts.json` and vault credentials, in
+both modes (`src/gateway/account-admin.ts`). `asx login` opens
+`WS /api/login` (`src/gateway/login-socket.ts`): the gateway creates the vault
+user, installs the harness, and runs its login CLI as that user in a PTY
+(util-linux `script` under `runuser`, in its own process group so a disconnect
+kills the chain). Binary frames carry terminal bytes both ways, text frames
+carry `status` / `exit` events, and on exit 0 the gateway checks the credential
+and registers the account. API keys and Claude long-lived tokens use
+`PUT /api/accounts/<name>/credential`; rename and delete use the account API.
+Inside the container `execInVault` runs commands directly (`runuser`) instead
+of `docker exec`. Token refresh runs only in the gateway: the CLI's pre-usage
+check calls `POST /api/refresh/<name>?ifExpired=1`. The PTY is sized once from
+the client's window; `script` offers no resize after start.
+
 Provider home env vars (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`,
 `XDG_DATA_HOME`, ...) select where a native CLI reads its config. ASX points the
 vault login shell and local credential readers at the right homes.

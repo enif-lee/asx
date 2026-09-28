@@ -80,7 +80,7 @@ The icon shows one horizontal bar per registered account (up to six; Settings ca
 - **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
 - **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
 - **Models** (virtual models, `GET /v1/models`): Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
-- **Settings**: Pick the accounts the menubar icon shows, and edit the scalar `gateway.json` options (routing strategy, unknown-model status, session affinity, retry, cooldown, streaming) through `GET`/`PUT /api/settings`. `apiKeys`, `aliases`, `excludedModels`, `payload` and `routing.weights` stay file-only.
+- **Settings**: Gateway target for this Mac (menubar app only: local Docker vault or a remote URL + keys, with a connection test). Pick the accounts the menubar icon shows, and edit the scalar `gateway.json` options (routing strategy, unknown-model status, session affinity, retry, cooldown, streaming) through `GET`/`PUT /api/settings`. `apiKeys`, `aliases`, `excludedModels`, `payload` and `routing.weights` stay file-only.
 - **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`. While the gateway runs it is the only process that opens this file (the vault bind mount shares no file locks with the host); `asx usage` reads and writes its cache and history through `/api/usage/cache`, `/api/usage/snapshot` and `/api/usage/history`.
 
 ## 🔌 Gateway API
@@ -97,7 +97,8 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
 
 ```jsonc
 {
-  "apiKeys": ["my-secret"],            // inbound auth: Bearer / x-api-key / x-goog-api-key / ?key=
+  "apiKeys": ["my-secret", { "key": "laptop-key", "scope": "inference" }], // Bearer / x-api-key / x-goog-api-key / ?key=; a bare string = admin
+  "server": { "publishHost": "127.0.0.1" }, // where `asx start` publishes the vault port; off loopback needs apiKeys
   "routing": { "strategy": "round-robin", "sessionAffinity": { "enabled": true } },
   "retry": { "requestRetry": 1 },      // extra rounds over the accounts serving a bare model
   "streaming": { "keepaliveSeconds": 15 },
@@ -108,7 +109,15 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
 }
 ```
 
-With `apiKeys` set, `asx <harness>`, `asx usage`, the menubar and the dashboard all send the first key automatically. `/healthz` stays open. See [docs/INFERENCE_SUPERSET_PLAN.md](docs/INFERENCE_SUPERSET_PLAN.md) for the full design.
+With `apiKeys` set, `asx <harness>`, `asx usage`, the menubar and the dashboard all send a key automatically (the first admin key, or the one from `asx remote set`). `/healthz` stays open. An `inference` key can call the model APIs and read usage and stats; changing settings, routing or accounts and `asx login` need an `admin` key. See [docs/INFERENCE_SUPERSET_PLAN.md](docs/INFERENCE_SUPERSET_PLAN.md) for the full design.
+
+### Remote gateway
+
+Run the stack on one machine and use it from others:
+
+1. **Server:** add `apiKeys` and set `server.publishHost` (e.g. your Tailscale IP, or `0.0.0.0` behind a firewall), then `asx start`. With a non-loopback host and no key, `asx start` refuses and the gateway answers 503. An exposed gateway sends no CORS `*`. Exposure is detected only from `publishHost`: when a reverse proxy on the same machine forwards to the loopback port, set `apiKeys` yourself. Admin writes and `/api/login` refuse browser requests from another origin in every mode. Put TLS in front (`tailscale serve`, Caddy): keep SSE unbuffered, allow the WebSocket upgrade on `/v1/responses`, `/v1/realtime` and `/api/login`, and keep long timeouts.
+2. **Client:** `asx remote set https://asx.example.ts.net --key <key>` (or `ASX_GATEWAY_URL` / `ASX_GATEWAY_KEY`), or in the menubar app **Settings → Gateway**: enter the URL and key, **Test**, then **Save and connect** (**Use local** switches back). The menubar writes the same `client.json`; when the gateway it points at is down, its offline page offers the same fields and a way back to the local vault. The client then never starts Docker: `asx <harness>` takes its models from `GET /api/launch-plan`, `asx list` / `asx usage` read the gateway's registry and usage, and the menubar follows the same target. `asx start`, `stop`, `vault …` stay on the server.
+3. **Accounts:** the gateway is the only writer of `accounts.json` and vault credentials, in local and remote mode alike. `asx login` runs the provider's login CLI on the server in a PTY streamed to your terminal over `WS /api/login` (keystrokes, arrows and Ctrl-C pass through); API keys and `--long-lived` tokens go to `PUT /api/accounts/<name>/credential`. `rename` / `remove` call the account API, and token refresh happens only in the gateway.
 
 ## 📋 Commands
 
@@ -123,6 +132,7 @@ With `apiKeys` set, `asx <harness>`, `asx usage`, the menubar and the dashboard 
 | `asx usage history [--account] [--window] [--from] [--to] [--limit]` | Recorded quota snapshots (newest first). `--from/--to` take `14d`/`24h`/`2w`, an ISO date, or an epoch. |
 | `asx usage chart [--account] [--window] [--from] [--to] [--width] [--height]` | Terminal line chart: x = time, y = usage %, one line per account (default: last 2 days, weekly-ish window per account). |
 | `asx login [provider] [name] [--long-lived] [--vault-user <username>]` | Login and store a profile in the Docker vault (default). `--long-lived` stores a pasted Claude token; `--vault-user` sets a custom Linux username. |
+| `asx remote set <url> [--key <k>]` / `asx remote status` / `asx remote clear` | Point this client at a remote gateway, show the current target, or go back to the local Docker vault. |
 | `asx rename <from> <to>` | Rename an account. |
 | `asx remove [provider] <name>` (alias: `rm`) | Remove a stored account. |
 

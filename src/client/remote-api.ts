@@ -1,0 +1,48 @@
+// Gateway API calls for commands that, in remote mode, can no longer read the
+// local registry or docker exec into a vault.
+import { gatewayTarget } from './target.js';
+import { gatewayClientKey } from '../gateway/gateway-config.js';
+import { renderUsageBar } from '../utils/bar.js';
+import type { UsageRow } from '../gateway/usage.js';
+
+export interface RemoteAccount {
+  accountName: string;
+  provider: string;
+  vaultUser: string;
+  hasToken: boolean;
+  label?: string;
+}
+
+export async function gatewayApi(pathname: string, init: RequestInit = {}): Promise<any> {
+  const t = gatewayTarget();
+  const key = gatewayClientKey();
+  const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  if (init.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${t.url}${pathname}`, { ...init, headers });
+  const text = await res.text();
+  let body: any = text;
+  try { body = text ? JSON.parse(text) : {}; } catch {}
+  if (!res.ok) {
+    const msg = typeof body === 'object' && body ? body.error?.message || body.error || JSON.stringify(body) : text;
+    throw new Error(`gateway ${init.method || 'GET'} ${pathname}: HTTP ${res.status} ${msg}`);
+  }
+  return body;
+}
+
+export function fetchRemoteAccounts(): Promise<RemoteAccount[]> {
+  return gatewayApi('/api/accounts');
+}
+
+export async function fetchRemoteUsage(force = false): Promise<UsageRow[]> {
+  const j = await gatewayApi(force ? '/api/usage?refresh=1' : '/api/usage');
+  return Array.isArray(j) ? j : j.rows || [];
+}
+
+/** One `label: bar used X% - reset` line per quota window, the adapters' text shape. */
+export function usageTextFromRow(row: UsageRow): string {
+  return row.windows.map((w) => {
+    const bar = renderUsageBar(w.usedPct, w.elapsedPct == null ? null : w.elapsedPct / 100);
+    return `${w.label || 'quota'}: ${bar} used ${w.usedPct.toFixed(1)}%${w.resetLabel ? ` - ${w.resetLabel}` : ''}`;
+  }).join('\n');
+}

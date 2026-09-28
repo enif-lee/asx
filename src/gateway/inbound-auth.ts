@@ -43,13 +43,49 @@ export function isInternalRequest(req: Pick<http.IncomingMessage, 'headers'>): b
   return typeof v === 'string' && safeEqual(v, INTERNAL_TOKEN);
 }
 
-export type AuthResult = { ok: true } | { ok: false; message: 'Missing API key' | 'Invalid API key' };
+export type KeyScope = 'inference' | 'admin';
+type KeyEntry = string | { key: string; scope: KeyScope };
 
-export function checkInboundAuth(req: Pick<http.IncomingMessage, 'headers' | 'url'>, keys: readonly string[]): AuthResult {
-  if (!keys.length || isInternalRequest(req)) return { ok: true };
+export type AuthResult = { ok: true; scope: KeyScope } | { ok: false; message: 'Missing API key' | 'Invalid API key' };
+
+/** No keys configured (localhost trust) and internal calls act as admin. */
+export function checkInboundAuth(req: Pick<http.IncomingMessage, 'headers' | 'url'>, keys: readonly KeyEntry[]): AuthResult {
+  if (!keys.length || isInternalRequest(req)) return { ok: true, scope: 'admin' };
   const key = presentedKey(req);
   if (!key) return { ok: false, message: 'Missing API key' };
-  return keys.some((k) => safeEqual(k, key)) ? { ok: true } : { ok: false, message: 'Invalid API key' };
+  for (const k of keys) {
+    const entry = typeof k === 'string' ? { key: k, scope: 'admin' as const } : k;
+    if (safeEqual(entry.key, key)) return { ok: true, scope: entry.scope };
+  }
+  return { ok: false, message: 'Invalid API key' };
+}
+
+/**
+ * A browser request from another site. Browsers always send Origin on
+ * cross-site POST/PUT/DELETE and WebSocket upgrades; the CLI, harnesses and
+ * the gateway's own dashboard don't send a foreign one. Keyless loopback trust
+ * must not extend to whatever page the user has open.
+ */
+export function isCrossOrigin(req: Pick<http.IncomingMessage, 'headers'>): boolean {
+  const origin = req.headers.origin;
+  if (!origin || origin === 'null') return !!origin;
+  try {
+    const host = new URL(origin).host;
+    // A reverse proxy may rewrite Host; it forwards the public one.
+    const fwd = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    return host !== String(req.headers.host || '') && host !== fwd;
+  } catch {
+    return true;
+  }
+}
+
+/** Changes to settings, routing and accounts, and remote login, need an admin key. */
+export function requiresAdmin(method: string | undefined, urlPath: string): boolean {
+  if (urlPath === '/api/login') return true;
+  if (method === 'GET' || method === 'HEAD') return false;
+  return urlPath === '/api/settings'
+    || urlPath.startsWith('/api/route-priority')
+    || urlPath.startsWith('/api/accounts');
 }
 
 /** Paths that stay open with keys configured: health probes and the SPA shell. */

@@ -7,6 +7,8 @@ import {
 } from '../docker/container.js';
 import { killHostGatewayListeners } from '../docker/port-lock.js';
 import { isGatewayRunning } from './server.js';
+import { gatewayTarget } from '../client/target.js';
+import { exposureError } from './gateway-config.js';
 
 export {
   isContainerPortFrontend,
@@ -29,6 +31,8 @@ async function containerGatewayReady(port: number): Promise<boolean> {
  * host `node dist/asx-gateway.mjs` answering /healthz is not enough.
  */
 export async function startGatewayDaemon(port = 8080): Promise<boolean> {
+  const exposure = exposureError();
+  if (exposure) throw new Error(exposure);
   await killHostGatewayListeners(port);
 
   const dockerOk = await isDockerAvailable();
@@ -55,6 +59,14 @@ export async function stopGatewayDaemon(port = 8080): Promise<boolean> {
 }
 
 export async function ensureGatewayRunning(port = Number(process.env.ASX_GATEWAY_PORT) || 8080): Promise<string> {
+  // Remote target: never start Docker here; the gateway must already answer.
+  const target = gatewayTarget();
+  if (target.remote) {
+    const ok = await fetch(`${target.url}/healthz`, { signal: AbortSignal.timeout(5000) })
+      .then((r) => r.ok).catch(() => false);
+    if (!ok) throw new Error(`Remote ASX gateway ${target.url} is not answering /healthz`);
+    return target.url;
+  }
   const url = `http://127.0.0.1:${port}`;
   if (await containerGatewayReady(port)) return url;
   const ok = await startGatewayDaemon(port);

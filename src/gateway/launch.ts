@@ -6,8 +6,9 @@ import chalk from 'chalk';
 import { ensureGatewayRunning } from './daemon.js';
 import { dlog } from '../utils/log.js';
 import { injectProxyEndpoint } from '../proxy/inject.js';
-import { defaultHarnessProfile, virtualModelIdsForLaunch, visibleVirtualModels, buildVirtualModels } from './models.js';
-import { getAccountByName } from '../storage/account-store.js';
+import { defaultHarnessProfile } from './models.js';
+import { gatewayTarget } from '../client/target.js';
+import { buildLaunchPlan, type LaunchPlan } from './launch-plan.js';
 
 export interface LaunchGatewayOptions {
   bypass?: boolean;
@@ -15,11 +16,20 @@ export interface LaunchGatewayOptions {
   cwd?: string;
 }
 
+/** Remote mode: the plan comes from the gateway (its accounts and catalog, not this machine's). */
+async function fetchLaunchPlan(frontend: string, backendProfile: string): Promise<LaunchPlan> {
+  const t = gatewayTarget();
+  const q = new URLSearchParams({ frontend, profile: backendProfile });
+  const res = await fetch(`${t.url}/api/launch-plan?${q}`, { headers: t.key ? { Authorization: `Bearer ${t.key}` } : {} });
+  if (!res.ok) throw new Error(`gateway launch plan failed: HTTP ${res.status} ${await res.text().catch(() => '')}`);
+  return res.json() as Promise<LaunchPlan>;
+}
+
 export async function setupAgentProxyEnv(
   frontend: string,
   backendProfile: string,
   gatewayUrl = 'http://127.0.0.1:8080'
-): Promise<{ env: NodeJS.ProcessEnv; tempDir: string; cleanup: () => void }> {
+): Promise<{ env: NodeJS.ProcessEnv; tempDir: string; cleanup: () => void; plan: LaunchPlan }> {
   const normFront = frontend.toLowerCase();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-gw-${normFront}-`));
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -30,43 +40,28 @@ export async function setupAgentProxyEnv(
     delete env[key];
   }
 
+  const plan = gatewayTarget().remote
+    ? await fetchLaunchPlan(frontend, backendProfile)
+    : buildLaunchPlan(backendProfile);
+  backendProfile = backendProfile || plan.profile;
+  const modelAliases = new Map(plan.modelAliases);
+
   if (backendProfile) {
     env.ASX_ACTIVE_PROFILE = backendProfile;
     env.ANTHROPIC_CUSTOM_HEADERS = `X-ASX-Profile: ${backendProfile}`;
     env.X_ASX_PROFILE = backendProfile;
   }
 
-  const acct = backendProfile ? getAccountByName(backendProfile) : undefined;
-  const backendProvider = acct?.provider || (backendProfile.includes('codex') ? 'codex' : undefined);
-  const virtuals = visibleVirtualModels(buildVirtualModels());
-  const ordered = backendProfile
-    ? [...virtuals.filter((m) => m.accountName === backendProfile), ...virtuals.filter((m) => m.accountName !== backendProfile)]
-    : virtuals;
-  // Keep effort/context-window metadata so injected harness configs (codex
-  // models.json, grok config.toml, pi models.json) get per-model values
-  // instead of flat fallbacks.
-  const launchModels = ordered.map((m) => ({
-    id: m.id,
-    model: m.realModel,
-    ...(m.effort ? { effort: m.effort } : {}),
-    ...(m.efforts ? { efforts: m.efforts } : {}),
-    ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-  }));
-  const modelAliases = new Map(virtuals.map((m) => [m.id, m.realModel]));
-  // Grok's web_search sub-requests need a backend that executes search
-  // server-side; only grok accounts do, so pin the aux slot to one if present.
-  const webSearchModel = virtuals.find((m) => m.provider === 'grok')?.id;
-
   await injectProxyEndpoint(
     frontend,
     env,
     gatewayUrl,
     tempDir,
-    backendProvider,
+    plan.backendProvider,
     undefined,
-    launchModels,
+    plan.launchModels,
     modelAliases,
-    { webSearch: webSearchModel },
+    { webSearch: plan.webSearchModel },
   );
 
   const cleanup = () => {
@@ -77,7 +72,7 @@ export async function setupAgentProxyEnv(
     }
   };
 
-  return { env, tempDir, cleanup };
+  return { env, tempDir, cleanup, plan };
 }
 
 export const CURSOR_AGENT_LOCAL_HINT =
@@ -225,7 +220,8 @@ export async function planHostAgentLaunch(
     installCursorAgentLocal?: InstallCursorAgentLocal;
   }
 ): Promise<HostAgentLaunchPlan> {
-  const { env, cleanup } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
+  const { env, cleanup, plan } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
+  const firstModel = plan.launchModels[0]?.id;
   if (isCursorFrontend(frontend) && !resolveCursorAgentLocal(env)) {
     try {
       if (opts.installCursorAgentLocal !== false) {
@@ -246,7 +242,7 @@ export async function planHostAgentLaunch(
   const command = (env.ASX_AGY_WRAPPER as string | undefined) || getAgentBinary(frontend, env);
   const spawnArgs = [...args];
   if (isCursorFrontend(frontend) && !hasFlag(spawnArgs, ['--model', '-m'])) {
-    const model = virtualModelIdsForLaunch(backend)[0];
+    const model = firstModel;
     if (model) spawnArgs.unshift('--model', model);
   }
   // agy 1.2.x ignores settings.json customModels, so it can't pick a gateway
@@ -260,7 +256,7 @@ export async function planHostAgentLaunch(
       model = a.startsWith('--model=') ? a.slice('--model='.length) : spawnArgs[i + 1];
       spawnArgs.splice(i, a.startsWith('--model=') ? 1 : 2);
     }
-    model ||= virtualModelIdsForLaunch(backend)[0];
+    model ||= firstModel;
     if (model && env.GOOGLE_GEMINI_BASE_URL) {
       env.GOOGLE_GEMINI_BASE_URL = `${String(env.GOOGLE_GEMINI_BASE_URL).replace(/\/+$/, '')}/asx-model/${encodeURIComponent(model)}`;
     }
@@ -291,7 +287,8 @@ export async function launchHarness(
   args: string[],
   opts: LaunchGatewayOptions = {},
 ): Promise<number> {
-  const backend = defaultHarnessProfile();
+  // Remote: the gateway picks its own default account (launch-plan `profile`).
+  const backend = gatewayTarget().remote ? '' : defaultHarnessProfile();
   return launchWithGateway(backend, frontend, args, opts);
 }
 

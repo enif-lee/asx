@@ -43,6 +43,7 @@ function harnessArgs(harness, model, prompt, cwd, extra = []) {
     case 'agy': return ['--print', prompt, '--model', model, '--dangerously-skip-permissions', '--add-dir', cwd, ...extra];
     case 'cursor': return ['-p', prompt, '--model', model, '-f', '--trust', '--output-format', 'text', ...extra];
     case 'devin': return ['-p', prompt, '--model', model, '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false', ...extra];
+    case 'pi': return ['--print', prompt, '--provider', 'asx-proxy', '--model', model, ...extra];
     default: throw new Error(`unknown harness ${harness}`);
   }
 }
@@ -54,7 +55,8 @@ const SCENARIOS = [
   { id: 'grok×grok', harness: 'grok', profile: 'pg', model: 'pg Grok 4.7 Fast' },
   { id: 'agy×agy', harness: 'agy', profile: 'pae', model: 'pae Gemini 3.6 Flash (High)' },
   { id: 'cursor×cursor', harness: 'cursor', profile: 'pc', model: 'pc Composer 2.5' },
-  { id: 'devin×devin', harness: 'devin', profile: 'pd', model: 'pd SWE 1.6 Fast' },
+  { id: 'devin×devin', harness: 'devin', profile: 'pd', model: 'pd SWE 2' },
+  { id: 'pi×zai', harness: 'pi', profile: 'pz', model: 'pz GLM5.3' },
   // cross-wire backend per harness
   { id: 'claude×codex', harness: 'claude', profile: 'ef.codex', model: 'ef.codex GPT 5.5' },
   { id: 'codex×claude', harness: 'codex', profile: 'edr.claude', model: 'edr.claude Claude Sonnet 5' },
@@ -93,7 +95,7 @@ function run(command, argv, env, cwd) {
 }
 
 let restoreConfig = null;
-let authKey;
+let authKey = process.env.ASX_GATEWAY_KEY;
 if (AUTH) {
   const file = gatewayConfigPath();
   const had = fs.existsSync(file);

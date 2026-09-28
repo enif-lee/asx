@@ -9,6 +9,7 @@ import type { VaultStatus, VaultInfo, DockerExecResult } from './types.js';
 import { getAsxConfigDir } from '../utils/platform.js';
 import { killHostGatewayListeners } from './port-lock.js';
 import { isInVaultContainer } from '../utils/in-container.js';
+import { exposureError, getGatewayConfig } from '../gateway/gateway-config.js';
 
 export { isInVaultContainer };
 
@@ -303,6 +304,9 @@ export function planVaultContainerAction(state: {
   status?: VaultStatus;
   labeled: boolean;
   publishedPort?: number;
+  /** HostIp of the port binding ('' when Docker reports none). */
+  publishedHost?: string;
+  requestedHost?: string;
   hasConfigMount: boolean;
   hasDistMount?: boolean;
   hasHarnessMount?: boolean;
@@ -313,12 +317,23 @@ export function planVaultContainerAction(state: {
   if (!state.exists || !state.labeled) return 'recreate';
   if (state.imageMatches === false) return 'recreate';
   if (state.publishedPort !== state.requestedPort) return 'recreate';
+  if (state.requestedHost !== undefined && (state.publishedHost || '0.0.0.0') !== state.requestedHost) return 'recreate';
   if (!state.hasConfigMount) return 'recreate';
   if (state.hasDistMount === false) return 'recreate';
   if (state.hasHarnessMount === false) return 'recreate';
   if (state.status === 'running') return state.codeStale ? 'restart' : 'reuse';
   if (state.status === 'stopped') return 'start';
   return 'recreate';
+}
+
+export function publishedHostFromBindings(
+  bindings: Record<string, Array<{ HostIp?: string; HostPort?: string }> | null> | undefined | null,
+): string | undefined {
+  if (!bindings) return undefined;
+  for (const arr of Object.values(bindings)) {
+    if (arr?.[0]?.HostPort) return arr[0].HostIp ?? '';
+  }
+  return undefined;
 }
 
 export function publishedPortFromBindings(
@@ -367,6 +382,8 @@ export interface VaultRunOptions {
   hostConfigDir?: string;
   hostDistDir?: string;
   harnessVolume?: string;
+  /** gateway.json server.publishHost (default 127.0.0.1). */
+  publishHost?: string;
 }
 
 /** docker run argv for the vault gateway container (no `docker` binary prefix). */
@@ -388,7 +405,7 @@ export function buildVaultRunArgs(opts: VaultRunOptions = {}): string[] {
     '-e', `ASX_GATEWAY_PORT=${String(port)}`,
     '-e', `ASX_HARNESS_PREFIX=${VAULT_HARNESS_PREFIX}`,
     '-e', 'XDG_CONFIG_HOME=/root/.config',
-    '-p', `127.0.0.1:${port}:${port}`,
+    '-p', `${opts.publishHost ?? '127.0.0.1'}:${port}:${port}`,
     '-v', `${volumeName}:/home`,
     '-v', `${harnessVolume}:${CONTAINER_HARNESS_MOUNT}`,
     '-v', `${hostConfigDir}:${CONTAINER_CONFIG_MOUNT}`,
@@ -432,9 +449,15 @@ export async function ensureVaultRunning(
   imageName = DEFAULT_VAULT_IMAGE,
   volumeName = DEFAULT_VAULT_VOLUME
 ): Promise<void> {
+  // Fail closed before touching Docker: an exposed publish host needs apiKeys.
+  const gcfg = getGatewayConfig();
+  const exposure = exposureError(gcfg);
+  if (exposure) throw new Error(exposure);
   await ensureVaultImage(imageName);
 
   const requestedPort = Number(process.env.ASX_GATEWAY_PORT) || 8080;
+  // docker -p takes an IP; `localhost` would also never match the reported HostIp.
+  const publishHost = gcfg.server.publishHost.trim().toLowerCase() === 'localhost' ? '127.0.0.1' : gcfg.server.publishHost;
   const hostConfigDir = getAsxConfigDir();
   const hostDistDir = path.join(vaultProjectRoot(), 'dist');
   const info = await inspectContainer(containerName);
@@ -447,6 +470,8 @@ export async function ensureVaultRunning(
     status,
     labeled: info?.Config?.Labels?.[GATEWAY_IMAGE_LABEL] === GATEWAY_IMAGE_LABEL_VALUE,
     publishedPort: publishedPortFromBindings(info?.HostConfig?.PortBindings),
+    publishedHost: publishedHostFromBindings(info?.HostConfig?.PortBindings),
+    requestedHost: publishHost,
     hasConfigMount: bindsIncludeConfigMount(info?.HostConfig?.Binds, hostConfigDir),
     hasDistMount: bindsIncludeDistMount(info?.HostConfig?.Binds, hostDistDir),
     hasHarnessMount: bindsIncludeHarnessMount(info?.HostConfig?.Binds),
@@ -492,6 +517,7 @@ export async function ensureVaultRunning(
     volumeName,
     hostConfigDir,
     hostDistDir,
+    publishHost,
   }), { timeout: 15_000 });
   writeLoadedCodeMs(latestCodeMs);
   // A fresh image wipes /etc/passwd while /home/* persists in the volume —
@@ -548,6 +574,9 @@ export async function execInVault(
   opts: ExecVaultOptions = {},
   containerName = DEFAULT_VAULT_CONTAINER
 ): Promise<DockerExecResult> {
+  // The gateway itself runs inside the vault: run the command directly (as the
+  // vault user via runuser) instead of shelling out to a docker it doesn't have.
+  if (isInVaultContainer()) return execInContainer(command, opts);
   const args = ['exec'];
   if (opts.interactive) args.push('-it');
   else if (opts.tty) args.push('-t');
@@ -597,6 +626,37 @@ export async function execInVault(
         return;
       }
       resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/** Argv + env for running `command` in this container as `opts.user` (docker exec -u equivalent). */
+export function containerExecSpec(command: string[], opts: ExecVaultOptions = {}): { argv: string[]; env: NodeJS.ProcessEnv } {
+  const asUser = opts.user && opts.user !== 'root';
+  const env: NodeJS.ProcessEnv = { ...process.env, ...(asUser ? vaultUserExecEnv(opts.user!, opts.env) : opts.env) };
+  return { argv: asUser ? ['runuser', '-u', opts.user!, '--', ...command] : command, env };
+}
+
+function execInContainer(command: string[], opts: ExecVaultOptions): Promise<DockerExecResult> {
+  const { argv, env } = containerExecSpec(command, opts);
+  const timeoutMs = opts.timeout ?? 60_000;
+  return new Promise((resolve, reject) => {
+    // Own process group so a timeout also stops runuser's children (npm, curl | bash).
+    const child = spawn(argv[0], argv.slice(1), { env, cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (buf: Buffer) => { stdout += buf.toString(); });
+    child.stderr?.on('data', (buf: Buffer) => { stderr += buf.toString(); });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { if (child.pid) process.kill(-child.pid, 'SIGTERM'); } catch {}
+    }, timeoutMs);
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) resolve({ code: 124, stdout, stderr: stderr || `timed out after ${timeoutMs}ms` });
+      else resolve({ code: code ?? 128, stdout, stderr: code == null ? stderr || `terminated by ${signal}` : stderr });
     });
   });
 }

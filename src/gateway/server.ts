@@ -21,8 +21,12 @@ import { noteUpstreamResult } from './cooldown.js';
 import { bindAffinity, orderCandidates, sessionAffinityKey } from './account-selector.js';
 import { isSubagentRequest, noteSessionAccount, sessionAccount } from './session-account.js';
 import { parseSlotMarker } from '../proxy/claude-slots.js';
-import { gatewaySettings, getGatewayConfig, saveGatewaySettings } from './gateway-config.js';
-import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isInternalRequest } from './inbound-auth.js';
+import { finishVaultRegistration, removeAccountByName, renameAccountByName, resolveLoginTarget, storeAccountCredential } from './account-admin.js';
+import { ensureVaultUser } from '../docker/users.js';
+import { registerLoginSocket } from './login-socket.js';
+import { buildLaunchPlan } from './launch-plan.js';
+import { exposureError, gatewaySettings, getGatewayConfig, isExposed, saveGatewaySettings } from './gateway-config.js';
+import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isCrossOrigin, isInternalRequest, requiresAdmin } from './inbound-auth.js';
 
 const FAIL_FAST_HEADER = 'x-asx-fail-fast';
 import { findModelForLookup, formatModelsList, geminiModelObject, selectModelsFormat } from './models-format.js';
@@ -47,7 +51,7 @@ import { attachWebsocketHandlers, websocketStats } from './responses-ws.js';
 import { splitRoutePrefix } from './paths.js';
 export { normalizeInferencePath } from './paths.js';
 import { defaultStatsManager, type GatewayStatsManager } from './stats.js';
-import { buildVirtualModels, parseModelRoute, type ParsedModelRoute, type RouteSession, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
+import { buildVirtualModels, defaultHarnessProfile, parseModelRoute, type ParsedModelRoute, type RouteSession, refreshAndBuildVirtualModels, sortVirtualModelsByLabel, splitModelDecoration, visibleVirtualModels, withoutExcluded } from './models.js';
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
@@ -424,17 +428,21 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     };
   };
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const reqId = randomUUID().slice(0, 8);
     const rawUrl = req.url || '';
     // `/asx-model/<id>/` and `/asx-profile/<name>/` base-URL prefixes (agy) + Codex aliases.
     const pathRoute = splitRoutePrefix(rawUrl.split('?')[0]);
     const urlPath = pathRoute.path;
 
-    // CORS Headers
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    // CORS: any origin on loopback (browser tools, the dev dashboard); an
+    // exposed gateway answers same-origin only, so other sites can't drive it.
+    const gcfgHead = getGatewayConfig();
+    if (!isExposed(gcfgHead)) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -442,8 +450,21 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    // Admin writes never come from another site's page, key or no key.
+    if (requiresAdmin(req.method, urlPath) && isCrossOrigin(req)) {
+      sendJson(res, 403, { error: 'cross-origin admin request refused' });
+      return;
+    }
+
+    // Exposed with no key: fail closed (health stays open for probes).
+    const exposure = exposureError(gcfgHead);
+    if (exposure && !isAuthExemptPath(req.method, urlPath)) {
+      sendJson(res, 503, { error: exposure });
+      return;
+    }
+
     // Inbound API keys (gateway.json apiKeys; empty = localhost trust as before).
-    const inboundKeys = getGatewayConfig().apiKeys;
+    const inboundKeys = gcfgHead.apiKeys;
     // Devin RPC carries its key in the request body metadata — checked after the read below.
     if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)
       && !(req.method === 'POST' && isDevinRpcPath(urlPath))) {
@@ -451,6 +472,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       if (!auth.ok) {
         dlog(`[gateway:${reqId}] ${auth.message} for ${req.method} ${urlPath}`);
         sendJson(res, 401, authErrorBody(urlPath, auth.message));
+        return;
+      }
+      const forcedRefresh = urlPath.startsWith('/api/refresh/') && !/[?&]ifExpired=1\b/.test(rawUrl);
+      if (auth.scope !== 'admin' && (requiresAdmin(req.method, urlPath) || forcedRefresh)) {
+        sendJson(res, 403, { error: 'admin API key required' });
         return;
       }
     }
@@ -484,6 +510,57 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const accounts = await defaultTokenManager.listAllAccounts();
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(accounts));
+      return;
+    }
+
+    // Account registry writes (admin). The gateway is their only writer.
+    if (req.method === 'POST' && urlPath === '/api/accounts/rename') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        renameAccountByName(String(body.from || ''), String(body.to || ''));
+        sendJson(res, 200, { ok: true });
+      } catch (err: any) {
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    const accountPath = urlPath.match(/^\/api\/accounts\/([^/]+)(\/credential|\/register)?$/);
+    if (accountPath && req.method === 'DELETE' && !accountPath[2]) {
+      const removed = removeAccountByName(decodeURIComponent(accountPath[1]));
+      sendJson(res, removed ? 200 : 404, { ok: removed });
+      return;
+    }
+    // Register a credential that is already in the vault (pi: logged in via `asx vault shell`).
+    if (accountPath && req.method === 'POST' && accountPath[2] === '/register') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        const target = resolveLoginTarget(String(body.provider || ''), decodeURIComponent(accountPath[1]), body.vaultUser || undefined);
+        await ensureVaultUser(target.vaultUser);
+        const result = await finishVaultRegistration(target);
+        sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, account: target.name, vaultUser: target.vaultUser } : { ...result, vaultUser: target.vaultUser });
+      } catch (err: any) {
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      }
+      return;
+    }
+    if (accountPath && req.method === 'PUT' && accountPath[2] === '/credential') {
+      try {
+        const body = JSON.parse(await readBody(req) || '{}');
+        const target = resolveLoginTarget(String(body.provider || ''), decodeURIComponent(accountPath[1]), body.vaultUser || undefined);
+        const kind = body.kind === 'claude-long-lived' ? 'claude-long-lived' : 'api-key';
+        const result = await storeAccountCredential(target, kind, String(body.secret || ''));
+        sendJson(res, result.ok ? 200 : 400, result.ok ? { ok: true, account: target.name } : result);
+      } catch (err: any) {
+        sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    // What `asx <harness>` needs from this gateway's registry and catalog (remote clients).
+    if (req.method === 'GET' && urlPath === '/api/launch-plan') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      sendJson(res, 200, buildLaunchPlan(q.get('profile') || defaultHarnessProfile()));
       return;
     }
 
@@ -629,8 +706,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     if (req.method === 'POST' && urlPath.startsWith('/api/refresh/')) {
       const accountName = decodeURIComponent(urlPath.replace('/api/refresh/', ''));
       try {
-        defaultUsageQuotaCache.invalidate(accountName);
-        const cred = await defaultTokenManager.getCredential(accountName, true);
+        // ?ifExpired=1: refresh only when the stored token is expired (the CLI's pre-usage check).
+        const ifExpired = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('ifExpired') === '1';
+        if (!ifExpired) defaultUsageQuotaCache.invalidate(accountName);
+        const cred = await defaultTokenManager.getCredential(accountName, !ifExpired);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: !!cred, accountName }));
       } catch (err: any) {
@@ -1378,6 +1457,18 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     } finally {
       requestActivity.finish(clientClosed);
     }
+  };
+
+  // Any throw in a handler (a malformed %-escape, an ambiguous account name)
+  // answers 500 instead of becoming an unhandled rejection that exits Node.
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err: any) => {
+      dlog(`[asx-gateway] request failed: ${err?.message || err}`);
+      try {
+        if (!res.headersSent) sendJson(res, 500, { error: err?.message || 'internal error' });
+        else res.end();
+      } catch {}
+    });
   });
 
   // One compaction attempt on one account: Codex / xAI-key compact upstream
@@ -1526,13 +1617,15 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
   let selfPort = port;
 
-  // Responses websocket (GET /v1/responses upgrade) and realtime websockets.
+  // Responses websocket (GET /v1/responses upgrade), realtime websockets and remote login.
+  registerLoginSocket();
   attachWebsocketHandlers(server, {
     selfUrl: () => `http://127.0.0.1:${selfPort}`,
     authorize: (req) => {
-      const keys = getGatewayConfig().apiKeys;
-      if (realtimeSecretAccount(req, (req.url || '').split('?')[0])) return { ok: true };
-      return checkInboundAuth(req, keys);
+      const cfg = getGatewayConfig();
+      if (exposureError(cfg)) return { ok: false, message: 'Missing API key' };
+      if (realtimeSecretAccount(req, (req.url || '').split('?')[0])) return { ok: true, scope: 'inference' };
+      return checkInboundAuth(req, cfg.apiKeys);
     },
     getCredential: (a, f) => getGatewayCredential(opts, a, f),
     listAccounts: () => (opts.listAccounts ?? listAccounts)(),

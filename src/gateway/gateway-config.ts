@@ -7,6 +7,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { getAsxConfigDir, ensureDirFor } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
+import { gatewayTarget, readClientConfig } from '../client/target.js';
 
 const payloadModel = z.object({
   name: z.string(),
@@ -26,8 +27,20 @@ const payloadFilterRule = z.object({
 
 const routingStrategy = z.enum(['priority', 'fill-first', 'round-robin', 'weighted']);
 
+// A bare string key is admin (the pre-scope behavior); `inference` keys may call
+// the model APIs and read usage/stats but not change settings or accounts.
+const apiKeyEntry = z.union([
+  z.string().min(1),
+  z.object({ key: z.string().min(1), scope: z.enum(['inference', 'admin']).default('admin') }),
+]);
+
 export const gatewayConfigSchema = z.object({
-  apiKeys: z.array(z.string().min(1)).default([]),
+  apiKeys: z.array(apiKeyEntry).default([]),
+  // Where `asx start` publishes the vault's port. Off loopback = remote clients
+  // can reach it, which requires apiKeys (fail-closed) and drops CORS `*`.
+  server: z.object({
+    publishHost: z.string().min(1).default('127.0.0.1'),
+  }).passthrough().default({ publishHost: '127.0.0.1' }),
   routing: z.object({
     strategy: routingStrategy.default('priority'),
     unknownModelStatus: z.union([z.literal(404), z.literal(400)]).default(404),
@@ -122,10 +135,52 @@ export function setGatewayConfigOverride(cfg: Partial<GatewayConfig> | null): vo
   override = cfg ? parseGatewayConfig(cfg) : null;
 }
 
-/** First inbound key, for host-side clients (CLI, menubar, harness injection). */
+export type KeyScope = 'inference' | 'admin';
+export interface InboundKey { key: string; scope: KeyScope }
+
+export function inboundKeys(cfg: GatewayConfig = getGatewayConfig()): InboundKey[] {
+  return cfg.apiKeys.map((k) => (typeof k === 'string' ? { key: k, scope: 'admin' as const } : k));
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\./.test(h);
+}
+
+/** The vault port is published beyond this machine. */
+export function isExposed(cfg: GatewayConfig = getGatewayConfig()): boolean {
+  return !isLoopbackHost(cfg.server.publishHost);
+}
+
+/** Exposed without any key: refuse to serve (and refuse to start). */
+export function exposureError(cfg: GatewayConfig = getGatewayConfig()): string | undefined {
+  if (!isExposed(cfg) || cfg.apiKeys.length) return undefined;
+  return `gateway.json server.publishHost is ${cfg.server.publishHost} but apiKeys is empty — add a key before exposing the gateway`;
+}
+
+/**
+ * Key written into harness env. Agent tools can read it, so prefer an
+ * inference key: ASX_GATEWAY_HARNESS_KEY, client.json harnessKey, the first
+ * local inference key, then the CLI key.
+ */
+export function gatewayHarnessKey(): string | undefined {
+  if (process.env.ASX_GATEWAY_HARNESS_KEY) return process.env.ASX_GATEWAY_HARNESS_KEY;
+  const cfg = readClientConfig();
+  if (cfg.harnessKey) return cfg.harnessKey;
+  if (!gatewayTarget().remote) {
+    const inference = inboundKeys().find((k) => k.scope === 'inference');
+    if (inference) return inference.key;
+  }
+  return gatewayClientKey();
+}
+
+/** Key for host-side clients (CLI, menubar): env, client.json, then gateway.json (admin first). */
 export function gatewayClientKey(): string | undefined {
-  if (process.env.ASX_GATEWAY_KEY) return process.env.ASX_GATEWAY_KEY;
-  return getGatewayConfig().apiKeys[0];
+  const target = gatewayTarget();
+  if (target.key) return target.key;
+  if (target.remote) return undefined;
+  const keys = inboundKeys();
+  return (keys.find((k) => k.scope === 'admin') || keys[0])?.key;
 }
 
 // Dashboard-editable subset: scalar settings only. apiKeys, aliases,
