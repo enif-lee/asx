@@ -3,6 +3,7 @@ import type { ProviderAdapter } from './base.js';
 import { writeVaultCredential, writeVaultHomeFile } from '../docker/credentials.js';
 import { addAccount, setActive } from '../storage/account-store.js';
 import { readVaultAccountCredential } from './vault-credential.js';
+import { QuotaFetchError } from '../gateway/quota-cache.js';
 import { renderUsageBar, formatReset } from '../utils/bar.js';
 import {
   agyOAuthFromCred,
@@ -158,6 +159,9 @@ async function fetchAgyQuotaRows(accessToken: string): Promise<AgyQuotaRow[]> {
     if (summaryRows.length) return summaryRows;
   }
   const buckets = await retrieveAgyUserQuota(accessToken, project);
+  // The codeassist helpers swallow errors into null: neither answer means the
+  // API failed (rate limit, outage), not that the account has no quota.
+  if (summary == null && buckets == null) throw new QuotaFetchError('agy quota unavailable');
   return agyQuotaRows(buckets);
 }
 
@@ -283,8 +287,9 @@ export const agyAdapter: ProviderAdapter = {
     try {
       const rows = await fetchAgyQuotaRows(oauth.accessToken);
       return rows.map((r) => ({ label: r.label, used: r.used, limit: r.limit, resetsAt: r.resetsAt }));
-    } catch {
-      return [];
+    } catch (e: any) {
+      // The credential is there, so a failed quota call is transient: keep the last quotas.
+      throw new QuotaFetchError(`agy quota: ${e?.message || e}`);
     }
   },
 };

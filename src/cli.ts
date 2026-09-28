@@ -132,10 +132,37 @@ interface ListOpts {
 
 /** Refetch live usage for one account: normalize lines, persist the quota
  * snapshot (history/chart source) and the 5-minute text cache. '' on failure. */
+/**
+ * Usage text through the gateway when it runs: it shares the refresh gate and
+ * the rate-limit backoff with the dashboard poll. undefined = no gateway (read
+ * the provider directly); null = backing off (show the last cached text).
+ */
+async function gatewayUsageText(accountName: string): Promise<{ text: string | null; backoffUntil?: number } | undefined> {
+  if (!isRemoteGateway() && !(await isGatewayRunning())) return undefined;
+  try {
+    return await gatewayApi(`/api/usage/text?account=${encodeURIComponent(accountName)}`);
+  } catch (e: any) {
+    // An older gateway without /api/usage/text: fall back to reading the provider here.
+    if (/HTTP 404 .*Endpoint not found/.test(e?.message || '')) return undefined;
+    throw e;
+  }
+}
+
 async function fetchAccountUsage(provider: string, accountName: string): Promise<string> {
   try {
-    await ensureFresh(provider, accountName, false); // auto-refresh expired token before reading usage
-    const raw = await (getAdapter(provider).getUsage?.(accountName) ?? Promise.resolve(''));
+    const viaGateway = await gatewayUsageText(accountName);
+    if (viaGateway && viaGateway.text == null) {
+      const cached = await defaultUsageStore.getUsageText(accountName);
+      const mins = viaGateway.backoffUntil ? Math.max(1, Math.ceil((viaGateway.backoffUntil - Date.now()) / 60000)) : 0;
+      const note = `⚠ rate limited or unavailable — ${cached ? 'showing the last values' : 'no values yet'}${mins ? `, retry in ${mins}m` : ''}`;
+      return cached ? `${cached.text}\n${note}` : note;
+    }
+    let raw: string;
+    if (viaGateway) raw = viaGateway.text || '';
+    else {
+      await ensureFresh(provider, accountName, false); // auto-refresh expired token before reading usage
+      raw = await (getAdapter(provider).getUsage?.(accountName) ?? Promise.resolve(''));
+    }
     // Normalize per-line indent (adapters emit `  5h:` for legacy list view).
     const usage = String(raw || '').split('\n').map(l => l.trim()).filter(Boolean).join('\n');
     const nowMs = Date.now();

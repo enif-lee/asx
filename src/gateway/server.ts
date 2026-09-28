@@ -27,6 +27,7 @@ import { registerLoginSocket } from './login-socket.js';
 import { buildLaunchPlan } from './launch-plan.js';
 import { contextHeaders, ENDPOINT_HEADER, KEY_ID_HEADER, normalizeEndpoint, requestContext, SESSION_ID_HEADER, type RequestContext } from './request-context.js';
 import { handleAdminApi } from './admin-api.js';
+import { QuotaFetchError } from './quota-cache.js';
 import { exposureError, gatewaySettings, getGatewayConfig, inboundKeys, isExposed, isLoopbackHost, saveGatewaySettings } from './gateway-config.js';
 import { authErrorBody, checkInboundAuth, derivedKeyId, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isCrossOrigin, isInternalRequest, isManagementPath, requiredScope, scopeAllows } from './inbound-auth.js';
 import { SessionTokens } from './session-tokens.js';
@@ -172,6 +173,16 @@ export async function resolveTarget(
 function routeSession(req: http.IncomingMessage, body: any): { key?: string; session: RouteSession } {
   const key = sessionAffinityKey(req.headers, body);
   return { key, session: { account: key ? sessionAccount(key) : undefined, subagent: isSubagentRequest(req.headers) } };
+}
+
+// One usage-text fetch per account at a time (`asx usage` from several shells).
+const usageTextInflight = new Map<string, Promise<string>>();
+function usageTextOnce(account: string, fn: () => Promise<string>): Promise<string> {
+  const running = usageTextInflight.get(account);
+  if (running) return running;
+  const p = fn().finally(() => usageTextInflight.delete(account));
+  usageTextInflight.set(account, p);
+  return p;
 }
 
 /**
@@ -649,7 +660,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const cachedOnly = isCachedUsageRequest(req.url);
       if (!cachedOnly) {
         const force = (req.url || '').includes('refresh=1');
-        await Promise.all(accounts.map(async (a) => {
+        // Providers in parallel, accounts of one provider one at a time: after a
+        // wake every cache is expired, and hitting one provider's usage API with
+        // all its accounts at once is what trips its rate limit.
+        const byProvider = new Map<string, typeof accounts>();
+        for (const a of accounts) byProvider.set(a.provider, [...(byProvider.get(a.provider) || []), a]);
+        const refreshOne = async (a: (typeof accounts)[number]) => {
           // Structured quotas when the adapter offers them (real windowStarts
           // for pace shading); otherwise parse getUsage text as before.
           let quotas: import('./types.js').QuotaWindow[] = [];
@@ -677,16 +693,58 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           } catch {
             quotas = [];
           }
+          // Stale quotas are already stored; re-writing them would add old values to history.
+          if (defaultUsageQuotaCache.state(a.accountName).stale) return;
           if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
           else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
+        };
+        await Promise.all([...byProvider.values()].map(async (group) => {
+          for (const a of group) await refreshOne(a);
         }));
       }
-      const rows = buildUsageRows(accounts, stats.getAll());
+      const rows = buildUsageRows(accounts, stats.getAll()).map((r) => {
+        const st = defaultUsageQuotaCache.state(r.accountName);
+        return st.stale || st.backoffUntil ? { ...r, stale: st.stale, ...(st.backoffUntil ? { retryAt: st.backoffUntil } : {}) } : r;
+      });
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'x-usage-refresh-in': String(defaultUsageQuotaCache.nextRefreshIn()),
       });
       res.end(JSON.stringify(rows));
+      return;
+    }
+
+    // Usage text for `asx usage` (local and remote): the gateway fetches it, so
+    // it shares the refresh gate and backoff with the dashboard's quota poll
+    // instead of the CLI calling every provider on its own.
+    if (req.method === 'GET' && urlPath === '/api/usage/text') {
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      const name = q.get('account') || '';
+      const acct = listAccounts().find((a) => a.name === name);
+      if (!acct) {
+        sendJson(res, 404, { error: `account ${name} not found` });
+        return;
+      }
+      if (defaultUsageQuotaCache.backingOff(name)) {
+        const st = defaultUsageQuotaCache.state(name);
+        sendJson(res, 200, { text: null, backoffUntil: st.backoffUntil, error: st.lastError });
+        return;
+      }
+      try {
+        await defaultTokenManager.getCredential(name).catch(() => null); // refresh an expired token first
+        const text = await usageTextOnce(name, () => getAdapter(acct.provider).getUsage?.(name) ?? Promise.resolve(''));
+        // Adapters report a rate limit as text; treat it as a failure so it
+        // starts the shared backoff and never replaces the last good values.
+        if (/\bHTTP 429\b|rate[- ]limited/i.test(text)) {
+          defaultUsageQuotaCache.noteFailure(name, new QuotaFetchError('rate limited', 429));
+          const st = defaultUsageQuotaCache.state(name);
+          sendJson(res, 200, { text: null, backoffUntil: st.backoffUntil, error: 'rate limited' });
+          return;
+        }
+        sendJson(res, 200, { text });
+      } catch (e: any) {
+        sendJson(res, 502, { error: e?.message || String(e) });
+      }
       return;
     }
 

@@ -5,6 +5,7 @@ import { decodeJwtClaims } from '../utils/jwt.js';
 import { getGrokVersion } from '../utils/platform.js';
 import type { ProviderAdapter } from './base.js';
 import { readVaultAccountCredential } from './vault-credential.js';
+import { parseRetryAfter, QuotaFetchError } from '../gateway/quota-cache.js';
 
 const ZAI_BASE_URL = 'https://api.z.ai/api/coding/paas/v4';
 const ZAI_QUOTA_URL = 'https://api.z.ai/api/monitor/usage/quota/limit';
@@ -310,6 +311,8 @@ interface GrokBillingFetch {
   credBody: any;
   rejectedStatus: number | null;
   unreachable: boolean;
+  /** Network failure, 429 or 5xx on either call. */
+  transient: boolean;
 }
 
 async function fetchGrokBillingBodies(key: string): Promise<GrokBillingFetch> {
@@ -325,11 +328,13 @@ async function fetchGrokBillingBodies(key: string): Promise<GrokBillingFetch> {
   try { defBody = defRes && defRes.ok ? await defRes.json() : null; } catch {}
   try { credBody = credRes && credRes.ok ? await credRes.json() : null; } catch {}
   const rejectedStatus = defRes && (defRes.status === 401 || defRes.status === 403) ? defRes.status : null;
+  const transientStatus = (r: Response | null) => r != null && (r.status === 429 || r.status >= 500);
   return {
     defBody,
     credBody,
     rejectedStatus,
     unreachable: !defRes && !credRes,
+    transient: (!defRes && !credRes) || transientStatus(defRes) || transientStatus(credRes),
   };
 }
 
@@ -347,9 +352,11 @@ async function fetchGrokQuotas(accountName: string): Promise<Array<{
   let fetched: GrokBillingFetch;
   try {
     fetched = await fetchGrokBillingBodies(key);
-  } catch {
-    return [];
+  } catch (e: any) {
+    throw new QuotaFetchError(`grok billing: ${e?.message || e}`);
   }
+  // Neither body because of a rate limit, server error or network: keep the last quotas.
+  if (!fetched.defBody && !fetched.credBody && fetched.transient) throw new QuotaFetchError('grok billing unavailable');
   if (!fetched.defBody && !fetched.credBody) return [];
   const snap = parseGrokBilling(fetched.defBody, fetched.credBody);
   // Mirror text order: weekly, monthly allowance.
@@ -373,15 +380,23 @@ async function fetchZaiQuotas(accountName: string): Promise<Array<{
 }>> {
   const key = await resolveKeyAdapterSecret('zai', accountName);
   if (!key) return [];
+  let res: Response;
   try {
-    const res = await fetch(ZAI_QUOTA_URL, {
+    res = await fetch(ZAI_QUOTA_URL, {
       headers: {
         Authorization: key,
         'Accept-Language': 'en-US,en',
         'Content-Type': 'application/json',
       },
     });
-    if (!res.ok) return [];
+  } catch (e: any) {
+    throw new QuotaFetchError(`zai quota: ${e?.message || e}`);
+  }
+  if (res.status === 429 || res.status >= 500) {
+    throw new QuotaFetchError(`zai quota HTTP ${res.status}`, res.status, parseRetryAfter(res.headers.get('retry-after')));
+  }
+  if (!res.ok) return [];
+  try {
     const windows = zaiQuotasFromMonitorPayload(await res.json());
     return windows.map((w) => ({
       label: w.label,

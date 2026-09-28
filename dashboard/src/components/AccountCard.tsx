@@ -25,6 +25,15 @@ export function AccountCard({ row }: { row: UsageRow }) {
             limited
           </span>
         ) : null}
+        {row.stale ? (
+          <span
+            className="shrink-0 rounded-full bg-muted px-1.5 py-px text-[9px] font-medium uppercase tracking-wide text-yellow-400"
+            data-testid="stale-badge"
+            title={row.retryAt ? `Last refresh failed (rate limit or outage); retrying after ${new Date(row.retryAt).toLocaleTimeString()}` : 'Last refresh failed; showing the previous values'}
+          >
+            stale
+          </span>
+        ) : null}
       </div>
       <div data-testid="win-list">
         {row.windows.map((w) => (

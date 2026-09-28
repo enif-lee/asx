@@ -2,6 +2,7 @@ import { readVaultCredential } from '../docker/credentials.js';
 import { renderUsageBar, formatReset, elapsedFromEndAndWindow } from '../utils/bar.js';
 import { decodeJwtClaims } from '../utils/jwt.js';
 import { readVaultAccountCredential } from './vault-credential.js';
+import { QuotaFetchError } from '../gateway/quota-cache.js';
 
 // Codex windows report reset_at (unix seconds) or reset_after_seconds (relative).
 function codexReset(w: any, nowMs = Date.now()): string {
@@ -155,7 +156,7 @@ async function fetchCodexUsagePayload(
   if (accountId) headers['ChatGPT-Account-Id'] = accountId;
   let res: Response;
   try {
-    res = await fetch(url, { headers });
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
   } catch {
     return { status: 0, payload: null };
   }
@@ -299,6 +300,11 @@ export const codexAdapter: ProviderAdapter = {
     const creds = await loadToken();
     if (!creds) return [];
     let fetched = await fetchCodexUsagePayload(creds.token, creds.accountId);
+    const transient = (s: number) => s === 429 || s === 0 || s >= 500;
+    if (!fetched.payload && transient(fetched.status)) {
+      // Rate limit / server / network: not an auth problem, so no refresh; the gateway backs off.
+      throw new QuotaFetchError(`codex usage HTTP ${fetched.status || 'network error'}`, fetched.status);
+    }
     if (!fetched.payload) {
       // Mirror getUsage: one in-vault refresh retry on auth failure.
       const did = await attemptCodexNativeRefresh(accountName).catch(() => false);
@@ -306,6 +312,7 @@ export const codexAdapter: ProviderAdapter = {
       const retry = await loadToken();
       if (!retry) return [];
       fetched = await fetchCodexUsagePayload(retry.token, retry.accountId);
+      if (!fetched.payload && transient(fetched.status)) throw new QuotaFetchError(`codex usage HTTP ${fetched.status || 'network error'}`, fetched.status);
       if (!fetched.payload) return [];
     }
     return mapCodexQuotas(fetched.payload);
