@@ -485,7 +485,7 @@ asx 게이트웨이의 **추론 표면**(에이전트가 호출하는 API)을 CL
 
 키 공급원은 호스트의 `getAsxConfigDir()/gateway.json`(`apiKeys[0]`)입니다. 컨테이너와 같은 파일이라 따로 동기화할 필요가 없습니다.
 
-> 갱신(원격 gateway): 키는 `{key, scope}` 형식도 받습니다. CLI와 메뉴바는 `ASX_GATEWAY_KEY` → `client.json`(`asx remote set`) → `gateway.json`의 첫 admin 키 순서로 고르고, 하네스에 주입하는 키는 `ASX_GATEWAY_HARNESS_KEY` → `client.json` `harnessKey` → 첫 inference 키 → CLI 키 순서로 고릅니다(`src/gateway/gateway-config.ts`).
+> 갱신(원격 gateway): 키는 `{key, scope: "admin" | "manager"}` 형식도 받습니다. CLI와 메뉴바는 `ASX_GATEWAY_KEY` → `client.json`(`asx remote set`) → `gateway.json`의 첫 admin 키 순서로 고릅니다. 하네스에는 API 키 대신 `asx <harness>` 실행마다 발급하는 session token(`POST /api/sessions`)을 주입하고, 발급에 실패하면 CLI 키를 씁니다(`src/gateway/launch.ts`).
 
 | 클라이언트 | 위치 | 변경 |
 |---|---|---|

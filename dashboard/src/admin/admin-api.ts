@@ -27,7 +27,7 @@ export async function adminFetch<T>(path: string, init: RequestInit = {}): Promi
   return body as T;
 }
 
-export type KeyScope = 'inference' | 'admin';
+export type KeyScope = 'admin' | 'manager';
 
 export interface KeyView {
   id: string;
@@ -52,6 +52,7 @@ export interface Grouped {
 
 export interface Overview {
   days: number;
+  you: { scope: 'admin' | 'manager' | 'session'; keyId: string };
   totals: { requests: number; input: number; output: number; cached: number; reasoning: number };
   errors: number;
   dailyByKey: Array<{ day: string; keyId: string; requests: number; tokens: number; errors: number }>;
@@ -79,13 +80,42 @@ export interface RequestRow {
   error: string | null;
   keyId?: string;
   endpoint?: string;
+  sessionId?: string;
 }
+
+export interface SessionRow {
+  id: string;
+  keyId: string;
+  harness: string;
+  profile: string;
+  host: string;
+  cwd: string;
+  createdAt: number;
+  lastUsedAt: number;
+  endedAt: number | null;
+  endReason: string | null;
+  state: 'active' | 'idle' | 'exited' | 'revoked' | string;
+  requests: number;
+  input: number;
+  output: number;
+  errors: number;
+  lastRequestTs: number | null;
+  accounts: string[];
+  models: string[];
+}
+
+export const fetchSessions = (days: number) =>
+  adminFetch<{ sessions: SessionRow[]; idleExpiryMs: number }>(`/api/admin/sessions?days=${days}`);
+
+export const revokeSession = (id: string) =>
+  adminFetch<{ ok: boolean }>(`/api/admin/sessions/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
 
 export const fetchOverview = (days: number) => adminFetch<Overview>(`/api/admin/overview?days=${days}`);
 
-export const fetchRequests = (f: { keyId?: string; endpoint?: string; status?: string; limit?: number }) => {
+export const fetchRequests = (f: { keyId?: string; endpoint?: string; status?: string; sessionId?: string; limit?: number }) => {
   const q = new URLSearchParams({ limit: String(f.limit ?? 200) });
   if (f.keyId !== undefined) q.set('keyId', f.keyId);
+  if (f.sessionId !== undefined) q.set('sessionId', f.sessionId);
   if (f.endpoint) q.set('endpoint', f.endpoint);
   if (f.status) q.set('status', f.status);
   return adminFetch<{ requests: RequestRow[] }>(`/api/admin/requests?${q}`);

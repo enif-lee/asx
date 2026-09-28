@@ -5,15 +5,19 @@ import { dlog } from '../utils/log.js';
 import { backendChoices, refreshBackendChoices, type BackendChoice } from './models.js';
 import { slugPresentedModelId, contextWindowForModelId } from './model-id.js';
 import { codexModelInfo } from './adapters/codex.js';
-import { gatewayHarnessKey } from '../gateway/gateway-config.js';
+import { gatewayClientKey } from '../gateway/gateway-config.js';
 import { CLAUDE_MODEL_SLOTS, pickRoleSlots, slotMarker } from './claude-slots.js';
 import { getAsxConfigDir } from '../utils/platform.js';
 
-// The configured gateway key (gateway.json apiKeys[0]) replaces the dummy
-// secret harnesses send, so enabling inbound auth keeps `asx run` working.
+// Harnesses send the launch's session token (or, without one, the CLI key)
+// in place of the dummy secret, so inbound auth keeps `asx <harness>` working.
 const DUMMY_KEY = 'asx-proxy-dummy';
+// Set per injectProxyEndpoint call: the launch's session token (ASX_SESSION_TOKEN,
+// from POST /api/sessions), else the CLI key when no token could be issued.
+let injectKey: string | undefined;
+
 function proxyKey(current?: string): string {
-  return gatewayHarnessKey() || current || DUMMY_KEY;
+  return injectKey || current || DUMMY_KEY;
 }
 import {
   HARNESS_OVERRIDE_FILES,
@@ -122,6 +126,7 @@ export async function injectProxyEndpoint(
 ): Promise<void> {
   const prov = sourceProvider.toLowerCase();
   const backend = (backendProvider || prov).toLowerCase();
+  injectKey = env.ASX_SESSION_TOKEN || gatewayClientKey();
   if (backendCredential) {
     await refreshBackendChoices(backend, { credential: backendCredential });
   }
@@ -345,7 +350,7 @@ async function injectClaudeProxy(env: NodeJS.ProcessEnv, proxyBaseUrl: string, m
   // We point it at our proxy. Auth is handled inside proxy using target cred.
   env.ANTHROPIC_BASE_URL = proxyBaseUrl.replace(/\/$/, '');
   env.ANTHROPIC_API_KEY = proxyKey(env.ANTHROPIC_API_KEY);
-  env.ANTHROPIC_AUTH_TOKEN = gatewayHarnessKey() || env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-token';
+  env.ANTHROPIC_AUTH_TOKEN = injectKey || env.ANTHROPIC_AUTH_TOKEN || 'asx-proxy-token';
   // Four built-in slots cannot hide Claude names; remap them onto a diverse slice of the
   // union (one per account when possible so grok/glm appear, not four Codex effort rows).
   // Extra union models show up via gateway discovery; ids are claude-asx- wrapped in formatModels.

@@ -25,10 +25,11 @@ import { finishVaultRegistration, removeAccountByName, renameAccountByName, reso
 import { ensureVaultUser } from '../docker/users.js';
 import { registerLoginSocket } from './login-socket.js';
 import { buildLaunchPlan } from './launch-plan.js';
-import { contextHeaders, ENDPOINT_HEADER, KEY_ID_HEADER, normalizeEndpoint, requestContext, type RequestContext } from './request-context.js';
+import { contextHeaders, ENDPOINT_HEADER, KEY_ID_HEADER, normalizeEndpoint, requestContext, SESSION_ID_HEADER, type RequestContext } from './request-context.js';
 import { handleAdminApi } from './admin-api.js';
-import { exposureError, gatewaySettings, getGatewayConfig, isExposed, isLoopbackHost, saveGatewaySettings } from './gateway-config.js';
-import { authErrorBody, checkInboundAuth, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isCrossOrigin, isInternalRequest, requiresAdmin } from './inbound-auth.js';
+import { exposureError, gatewaySettings, getGatewayConfig, inboundKeys, isExposed, isLoopbackHost, saveGatewaySettings } from './gateway-config.js';
+import { authErrorBody, checkInboundAuth, derivedKeyId, INTERNAL_HEADER, INTERNAL_TOKEN, isAuthExemptPath, isCrossOrigin, isInternalRequest, isManagementPath, requiredScope, scopeAllows } from './inbound-auth.js';
+import { SessionTokens } from './session-tokens.js';
 
 const FAIL_FAST_HEADER = 'x-asx-fail-fast';
 import { findModelForLookup, formatModelsList, geminiModelObject, selectModelsFormat } from './models-format.js';
@@ -389,6 +390,20 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   const port = opts.port ?? (Number(process.env.ASX_GATEWAY_PORT) || 8080);
   const host = opts.host || '127.0.0.1';
   const stats = opts.stats ?? defaultStatsManager;
+  const sessionTokens = new SessionTokens(stats);
+  // A token is only as live as the key that issued it: deleting that key (or
+  // turning auth on over a keyless-issued token) ends its reach.
+  const verifySession = (token: string) => {
+    const s = sessionTokens.verify(token);
+    if (!s) return null;
+    const cfg = getGatewayConfig();
+    if (cfg.apiKeys.length && !inboundKeys(cfg).some((k) => (k.id || derivedKeyId(k.key)) === s.keyId)) return null;
+    return s;
+  };
+  const sessionAlive = (id: string) => {
+    const s = stats.sessions.getSession(id);
+    return !!s && s.endedAt == null;
+  };
   const activeReqs = new Map<http.ServerResponse, { account: string; provider: string }>();
   // Latest terminal result per account — drives the menubar's per-bar error flash.
   const accountResults = new Map<string, { at: number; status: 'ok' | 'error' | 'cancelled'; httpStatus: number; provider: string | null }>();
@@ -455,12 +470,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // Admin writes never come from another site's page, key or no key.
     const keyed = gcfgHead.apiKeys.length > 0;
-    if (requiresAdmin(req.method, urlPath) && isCrossOrigin(req, keyed)) {
+    if (isManagementPath(req.method, urlPath) && isCrossOrigin(req, keyed)) {
       sendJson(res, 403, { error: 'cross-origin admin request refused' });
       return;
     }
     // Keyless trust is for this machine only: a rebound DNS name must not reach admin paths.
-    if (!keyed && requiresAdmin(req.method, urlPath) && !isLoopbackHost(String(req.headers.host || '').replace(/:\d+$/, ''))) {
+    if (!keyed && isManagementPath(req.method, urlPath) && !isLoopbackHost(String(req.headers.host || '').replace(/:\d+$/, ''))) {
       sendJson(res, 403, { error: 'admin paths without apiKeys answer only a loopback Host' });
       return;
     }
@@ -475,31 +490,37 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     // Inbound API keys (gateway.json apiKeys; empty = localhost trust as before).
     const inboundKeys = gcfgHead.apiKeys;
     // Devin RPC carries its key in the request body metadata — checked after the read below.
-    if (inboundKeys.length && !isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)
+    // Keyless mode still runs this: it accepts every caller as admin but a
+    // session token keeps naming its session, so its requests stay attributable.
+    if (!isAuthExemptPath(req.method, urlPath) && !realtimeSecretAccount(req, urlPath)
       && !(req.method === 'POST' && isDevinRpcPath(urlPath))) {
-      const auth = checkInboundAuth(req, inboundKeys);
+      const auth = checkInboundAuth(req, inboundKeys, verifySession);
       if (!auth.ok) {
         dlog(`[gateway:${reqId}] ${auth.message} for ${req.method} ${urlPath}`);
         sendJson(res, 401, authErrorBody(urlPath, auth.message));
         return;
       }
-      const forcedRefresh = urlPath.startsWith('/api/refresh/') && !/[?&]ifExpired=1\b/.test(rawUrl);
-      if (auth.scope !== 'admin' && (requiresAdmin(req.method, urlPath) || forcedRefresh)) {
-        sendJson(res, 403, { error: 'admin API key required' });
+      const need = requiredScope(req.method, urlPath);
+      if (!scopeAllows(auth.scope, need)) {
+        sendJson(res, 403, { error: need === 'admin' ? 'admin API key required' : 'an admin or manager API key is required (session tokens reach the model APIs only)' });
         return;
       }
       ctx.keyId = auth.keyId || '';
+      ctx.sessionId = auth.sessionId || '';
+      ctx.scope = auth.scope;
     }
     ctx.endpoint = normalizeEndpoint(req.method, urlPath);
-    // The gateway's own loopback replays carry the key and endpoint that caused them.
+    // The gateway's own loopback replays carry the key, endpoint and session that caused them.
     if (isInternalRequest(req)) {
       const kid = req.headers[KEY_ID_HEADER];
       const ep = req.headers[ENDPOINT_HEADER];
+      const sid = req.headers[SESSION_ID_HEADER];
       if (typeof kid === 'string') ctx.keyId = kid;
       if (typeof ep === 'string' && ep) ctx.endpoint = ep;
+      if (typeof sid === 'string') ctx.sessionId = sid;
     }
 
-    if (await handleAdminApi(req, res, urlPath, stats)) return;
+    if (await handleAdminApi(req, res, urlPath, stats, sessionTokens, ctx)) return;
 
     // 1. Healthcheck
     if ((req.method === 'GET' || req.method === 'HEAD') && (urlPath === '/healthz' || urlPath === '/health')) {
@@ -841,16 +862,17 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       try {
         const raw = await readRawBody(req);
         const devinKeys = getGatewayConfig().apiKeys;
-        if (devinKeys.length) {
-          const bodyKey = devinRequestApiKey(raw, String(req.headers['content-type'] || ''));
-          const viaHeader = checkInboundAuth(req, devinKeys);
-          const viaBody = bodyKey ? checkInboundAuth({ headers: { authorization: `Bearer ${bodyKey}` }, url: '/' }, devinKeys) : viaHeader;
-          if (!viaHeader.ok && !viaBody.ok) {
-            sendJson(res, 401, authErrorBody(urlPath, viaBody.ok ? viaHeader.message : viaBody.message));
-            return;
-          }
-          ctx.keyId = (viaHeader.ok ? viaHeader.keyId : viaBody.ok ? viaBody.keyId : '') || '';
+        const bodyKey = devinRequestApiKey(raw, String(req.headers['content-type'] || ''));
+        const viaHeader = checkInboundAuth(req, devinKeys, verifySession);
+        const viaBody = bodyKey ? checkInboundAuth({ headers: { authorization: `Bearer ${bodyKey}` }, url: '/' }, devinKeys, verifySession) : viaHeader;
+        if (devinKeys.length && !viaHeader.ok && !viaBody.ok) {
+          sendJson(res, 401, authErrorBody(urlPath, viaBody.ok ? viaHeader.message : viaBody.message));
+          return;
         }
+        // Keyless too: a session token in the header or body still names its session.
+        const via = viaBody.ok && viaBody.sessionId ? viaBody : viaHeader.ok ? viaHeader : viaBody.ok ? viaBody : null;
+        ctx.keyId = via?.keyId || '';
+        ctx.sessionId = via?.sessionId || '';
         if (devinRpcMethod(urlPath) === 'GetChatMessage') requestActivity = trackInference(res);
         await handleDevinRpc({
           req,
@@ -1484,7 +1506,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
   // answers 500 instead of becoming an unhandled rejection that exits Node.
   const server = http.createServer((req, res) => {
     // Key and endpoint for the request log (filled in once auth runs).
-    const ctx: RequestContext = { keyId: '', endpoint: '' };
+    const ctx: RequestContext = { keyId: '', endpoint: '', sessionId: '' };
     requestContext.run(ctx, () => handleRequest(req, res, ctx)).catch((err: any) => {
       dlog(`[asx-gateway] request failed: ${err?.message || err}`);
       try {
@@ -1648,11 +1670,12 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     authorize: (req) => {
       const cfg = getGatewayConfig();
       if (exposureError(cfg)) return { ok: false, message: 'Missing API key' };
-      if (realtimeSecretAccount(req, (req.url || '').split('?')[0])) return { ok: true, scope: 'inference' };
-      return checkInboundAuth(req, cfg.apiKeys);
+      if (realtimeSecretAccount(req, (req.url || '').split('?')[0])) return { ok: true, scope: 'session' };
+      return checkInboundAuth(req, cfg.apiKeys, verifySession);
     },
     getCredential: (a, f) => getGatewayCredential(opts, a, f),
     listAccounts: () => (opts.listAccounts ?? listAccounts)(),
+    sessionAlive,
   });
 
   // Keep harness sockets alive between turns — Node's 5s default closes them,

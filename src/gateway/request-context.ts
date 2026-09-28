@@ -7,6 +7,10 @@ export interface RequestContext {
   keyId: string;
   /** Normalized endpoint, e.g. `POST /v1/messages`. */
   endpoint: string;
+  /** asx launch session the request's token belongs to ('' = none). */
+  sessionId: string;
+  /** The caller's role (admin in keyless mode). */
+  scope?: 'admin' | 'manager' | 'session';
 }
 
 export const requestContext = new AsyncLocalStorage<RequestContext>();
@@ -14,6 +18,7 @@ export const requestContext = new AsyncLocalStorage<RequestContext>();
 /** Headers the gateway's own loopback replays carry (trusted only with the internal token). */
 export const KEY_ID_HEADER = 'x-asx-key-id';
 export const ENDPOINT_HEADER = 'x-asx-endpoint';
+export const SESSION_ID_HEADER = 'x-asx-session-id';
 
 export function currentRequestContext(): RequestContext | undefined {
   return requestContext.getStore();
@@ -23,7 +28,7 @@ export function currentRequestContext(): RequestContext | undefined {
 export function contextHeaders(): Record<string, string> {
   const ctx = currentRequestContext();
   if (!ctx) return {};
-  return { [KEY_ID_HEADER]: ctx.keyId, [ENDPOINT_HEADER]: ctx.endpoint };
+  return { [KEY_ID_HEADER]: ctx.keyId, [ENDPOINT_HEADER]: ctx.endpoint, [SESSION_ID_HEADER]: ctx.sessionId };
 }
 
 /** `POST /v1beta/models/*:generateContent`: model ids and resource ids collapse to `*`. */

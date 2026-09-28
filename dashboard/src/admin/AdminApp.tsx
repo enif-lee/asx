@@ -8,7 +8,9 @@ import {
   deleteKey,
   fetchOverview,
   fetchRequests,
+  fetchSessions,
   keyLabel,
+  revokeSession,
   storeAdminKey,
   storedAdminKey,
   updateKey,
@@ -17,6 +19,7 @@ import {
   type KeyView,
   type Overview,
   type RequestRow,
+  type SessionRow,
 } from './admin-api';
 
 const fmt = (n: number) => n.toLocaleString('en-US');
@@ -46,6 +49,8 @@ export function AdminApp() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState('overview');
+  // Sessions tab → Requests filtered to one session.
+  const [sessionFilter, setSessionFilter] = useState<string | undefined>(undefined);
 
   const load = useCallback(async () => {
     try {
@@ -90,12 +95,14 @@ export function AdminApp() {
         <Tabs value={tab} onValueChange={setTab}>
           <TabsList className="mb-4">
             <TabsTrigger value="overview">Usage</TabsTrigger>
+            <TabsTrigger value="sessions">Sessions</TabsTrigger>
             <TabsTrigger value="keys">API keys</TabsTrigger>
             <TabsTrigger value="requests">Requests</TabsTrigger>
           </TabsList>
           <TabsContent value="overview">{data ? <UsageView data={data} /> : <p className="text-xs text-muted-foreground">Loading…</p>}</TabsContent>
+          <TabsContent value="sessions">{data ? <SessionsView days={days} keys={data.keys} onOpen={(id) => { setSessionFilter(id); setTab('requests'); }} /> : null}</TabsContent>
           <TabsContent value="keys">{data ? <KeysView data={data} onChanged={load} /> : null}</TabsContent>
-          <TabsContent value="requests">{data ? <RequestsView keys={data.keys} byEndpoint={data.byEndpoint} /> : null}</TabsContent>
+          <TabsContent value="requests">{data ? <RequestsView keys={data.keys} byEndpoint={data.byEndpoint} sessionId={sessionFilter} onClearSession={() => setSessionFilter(undefined)} /> : null}</TabsContent>
         </Tabs>
       </main>
     </div>
@@ -111,7 +118,7 @@ function KeyGate({ message, onKey }: { message: string; onKey: (k: string) => vo
         onSubmit={(e) => { e.preventDefault(); if (key.trim()) onKey(key.trim()); }}
       >
         <h1 className="mb-1 text-sm font-semibold">ASX Gateway · Admin</h1>
-        <p className="mb-4 text-xs text-muted-foreground">An admin-scope API key from gateway.json <code>apiKeys</code>.</p>
+        <p className="mb-4 text-xs text-muted-foreground">An admin or manager API key from gateway.json <code>apiKeys</code>.</p>
         <input className={`${input} mb-2 w-full`} type="password" autoFocus value={key} onChange={(e) => setKey(e.target.value)} placeholder="asx_…" data-testid="admin-key-input" />
         {message ? <p className="mb-2 text-xs text-red-400">{message}</p> : null}
         <Button type="submit" size="sm" className="w-full">Sign in</Button>
@@ -231,8 +238,8 @@ function UsageView({ data }: { data: Overview }) {
 
 function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promise<void> }) {
   const [name, setName] = useState('');
-  // The first key must be admin: an inference-only set is refused (it would lock the page out).
-  const [scope, setScope] = useState<KeyScope>(data.keys.length ? 'inference' : 'admin');
+  // The first key must be admin: a set without one is refused (nobody could manage keys).
+  const [scope, setScope] = useState<KeyScope>(data.keys.length ? 'manager' : 'admin');
   const [copied, setCopied] = useState(false);
   const [created, setCreated] = useState<{ name: string; key: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -251,9 +258,15 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
     }
   };
 
+  const canManage = data.you?.scope === 'admin';
   return (
     <div className="flex flex-col gap-4">
-      <Card title="Create a key">
+      {!canManage ? (
+        <p className="rounded-md border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+          Signed in with a manager key: keys are read-only here. Creating, renaming, changing or revoking API keys needs an admin key.
+        </p>
+      ) : null}
+      {canManage ? <Card title="Create a key">
         <form
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
@@ -270,8 +283,8 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
         >
           <input className={`${input} w-56`} value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (e.g. laptop, ci)" data-testid="admin-new-key-name" />
           <select className={input} value={scope} onChange={(e) => setScope(e.target.value as KeyScope)} data-testid="admin-new-key-scope">
-            <option value="inference">inference — model APIs, read usage</option>
-            <option value="admin">admin — settings, accounts, login, this page</option>
+            <option value="manager">manager — everything except API keys</option>
+            <option value="admin">admin — everything, including API keys</option>
           </select>
           <Button type="submit" size="sm">Create</Button>
         </form>
@@ -296,13 +309,13 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
             </div>
           </div>
         ) : null}
-      </Card>
+      </Card> : null}
       {msg ? <p className="text-xs text-red-400">{msg}</p> : null}
       <Card title={`Keys (${data.keys.length})`}>
         {!data.keys.length ? (
           <p className="text-xs text-muted-foreground">
-            No keys: the gateway trusts every local caller. Creating the first key turns authentication on: create an admin key first,
-            and relaunch running harnesses (they were started without a key and get 401 until then).
+            No keys: the gateway trusts every local caller. Creating the first key turns authentication on (the first one must be admin).
+            Harnesses keep working: each <code>asx &lt;harness&gt;</code> launch gets its own session token.
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -325,7 +338,7 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
                   return (
                     <tr key={k.id} className="border-t border-border/60" data-testid="admin-key-row">
                       <td className="py-1.5 pr-3">
-                        {draft !== undefined ? (
+                        {!canManage ? k.name : draft !== undefined ? (
                           <form className="flex gap-1" onSubmit={(e) => { e.preventDefault(); void act(() => updateKey(k.id, { name: draft })).then((ok) => { if (ok) setEditing(({ [k.id]: _, ...rest }) => rest); }); }}>
                             <input className={`${input} h-6 w-40`} autoFocus value={draft} onChange={(e) => setEditing((s) => ({ ...s, [k.id]: e.target.value }))} />
                             <Button type="submit" size="xs">Save</Button>
@@ -338,14 +351,15 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
                       <td className="py-1.5 pr-3">
                         <select
                           className={`${input} h-6`}
+                          disabled={!canManage}
                           value={k.scope}
                           onChange={(e) => {
                             const next = e.target.value as KeyScope;
-                            if (next === 'inference' && !window.confirm(`Make ${k.name} inference-only? It loses access to this page, settings and accounts.`)) return;
+                            if (next === 'manager' && !window.confirm(`Make ${k.name} a manager key? It can no longer create, change or revoke API keys.`)) return;
                             void act(() => updateKey(k.id, { scope: next }));
                           }}
                         >
-                          <option value="inference">inference</option>
+                          <option value="manager">manager</option>
                           <option value="admin">admin</option>
                         </select>
                       </td>
@@ -353,7 +367,7 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
                       <td className="py-1.5 pr-3 text-muted-foreground">{ago(u?.lastTs)}</td>
                       <td className="py-1.5 pr-3 text-muted-foreground">{k.createdAt ? k.createdAt.slice(0, 10) : k.legacy ? 'legacy' : '—'}</td>
                       <td className="py-1.5 text-right">
-                        <Button
+                        {canManage ? <Button
                           type="button"
                           size="xs"
                           variant="ghost"
@@ -361,7 +375,7 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
                           onClick={() => { if (window.confirm(`Revoke ${k.name}? Clients using it get 401 right away.`)) void act(() => deleteKey(k.id)); }}
                         >
                           Revoke
-                        </Button>
+                        </Button> : null}
                       </td>
                     </tr>
                   );
@@ -375,7 +389,7 @@ function KeysView({ data, onChanged }: { data: Overview; onChanged: () => Promis
   );
 }
 
-function RequestsView({ keys, byEndpoint }: { keys: KeyView[]; byEndpoint: Grouped[] }) {
+function RequestsView({ keys, byEndpoint, sessionId, onClearSession }: { keys: KeyView[]; byEndpoint: Grouped[]; sessionId?: string; onClearSession: () => void }) {
   const [keyId, setKeyId] = useState<string | undefined>(undefined);
   const [endpoint, setEndpoint] = useState('');
   const [status, setStatus] = useState('');
@@ -383,16 +397,19 @@ function RequestsView({ keys, byEndpoint }: { keys: KeyView[]; byEndpoint: Group
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchRequests({ keyId, endpoint: endpoint || undefined, status: status || undefined })
+    fetchRequests({ keyId, endpoint: endpoint || undefined, status: status || undefined, sessionId })
       .then((r) => { setRows(r.requests); setError(null); })
       .catch((e) => setError(String(e?.message || e)));
-  }, [keyId, endpoint, status]);
+  }, [keyId, endpoint, status, sessionId]);
 
   return (
     <Card
       title="Recent requests"
       right={(
         <div className="flex flex-wrap gap-2">
+          {sessionId ? (
+            <Button type="button" size="sm" variant="outline" onClick={onClearSession} title="Clear the session filter">Session {sessionId.slice(0, 10)}… ×</Button>
+          ) : null}
           <select className={input} value={keyId ?? '__all'} onChange={(e) => setKeyId(e.target.value === '__all' ? undefined : e.target.value)} data-testid="admin-filter-key">
             <option value="__all">All keys</option>
             <option value="">No key / not tracked</option>
@@ -418,7 +435,7 @@ function RequestsView({ keys, byEndpoint }: { keys: KeyView[]; byEndpoint: Group
           <thead className="text-left text-[10px] uppercase tracking-[0.06em] text-muted-foreground">
             <tr>
               <th className="py-1.5 pr-3 font-medium">Time</th>
-              <th className="py-1.5 pr-3 font-medium">Key</th>
+              <th className="py-1.5 pr-3 font-medium">Key · session</th>
               <th className="py-1.5 pr-3 font-medium">Endpoint</th>
               <th className="py-1.5 pr-3 font-medium">Account · model</th>
               <th className="py-1.5 pr-3 font-medium">Harness</th>
@@ -431,7 +448,7 @@ function RequestsView({ keys, byEndpoint }: { keys: KeyView[]; byEndpoint: Group
             {rows.map((r) => (
               <tr key={r.id} className="border-t border-border/60" title={r.error || undefined}>
                 <td className="whitespace-nowrap py-1.5 pr-3 text-muted-foreground">{new Date(r.ts).toLocaleString()}</td>
-                <td className="py-1.5 pr-3">{keyLabel(r.keyId || '', keys)}</td>
+                <td className="py-1.5 pr-3">{keyLabel(r.keyId || '', keys)}{r.sessionId ? <span className="ml-1 font-mono text-[10px] text-muted-foreground">{r.sessionId.slice(0, 8)}</span> : null}</td>
                 <td className="py-1.5 pr-3 font-mono text-[11px]">{r.endpoint || '—'}</td>
                 <td className="py-1.5 pr-3"><span className="text-foreground">{r.account}</span> <span className="text-muted-foreground">{r.model}</span></td>
                 <td className="py-1.5 pr-3 text-muted-foreground">{r.source}</td>
@@ -444,6 +461,104 @@ function RequestsView({ keys, byEndpoint }: { keys: KeyView[]; byEndpoint: Group
         </table>
         {!rows.length && !error ? <p className="py-2 text-xs text-muted-foreground">No matching requests.</p> : null}
       </div>
+    </Card>
+  );
+}
+
+const STATE_STYLE: Record<string, string> = {
+  active: 'text-green-400',
+  idle: 'text-yellow-400',
+  exited: 'text-muted-foreground',
+  revoked: 'text-red-400',
+};
+
+function duration(ms: number): string {
+  if (ms < 60_000) return `${Math.max(0, Math.round(ms / 1000))}s`;
+  const m = Math.round(ms / 60000);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** One row per `asx <harness>` launch: its token, what it used, and whether it is still live. */
+function SessionsView({ days, keys, onOpen }: { days: number; keys: KeyView[]; onOpen: (id: string) => void }) {
+  const [rows, setRows] = useState<SessionRow[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [only, setOnly] = useState<'all' | 'active'>('all');
+  const load = useCallback(() => fetchSessions(days)
+    .then((r) => { setRows(r.sessions); setError(null); })
+    .catch((e) => setError(String(e?.message || e))), [days]);
+  useEffect(() => { void load(); }, [load]);
+  const shown = only === 'active' ? rows.filter((r) => r.state === 'active') : rows;
+
+  return (
+    <Card
+      title={`Sessions (${shown.length})`}
+      right={(
+        <div className="flex gap-1">
+          {(['all', 'active'] as const).map((v) => (
+            <Button key={v} type="button" size="xs" variant={only === v ? 'secondary' : 'ghost'} onClick={() => setOnly(v)}>{v}</Button>
+          ))}
+        </div>
+      )}
+    >
+      <p className="mb-3 text-[11px] text-muted-foreground">
+        Each <code>asx &lt;harness&gt;</code> launch gets its own token for the model APIs. It ends when the harness exits, and a crashed launch's token expires after 7 days unused.
+      </p>
+      {error ? <p className="text-xs text-red-400">{error}</p> : null}
+      {!shown.length && !error ? <p className="text-xs text-muted-foreground">No sessions in this range.</p> : null}
+      {shown.length ? (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs" data-testid="admin-sessions">
+            <thead className="text-left text-[10px] uppercase tracking-[0.06em] text-muted-foreground">
+              <tr>
+                <th className="py-1.5 pr-3 font-medium">Started</th>
+                <th className="py-1.5 pr-3 font-medium">Harness · profile</th>
+                <th className="py-1.5 pr-3 font-medium">Host · directory</th>
+                <th className="py-1.5 pr-3 font-medium">Issued by</th>
+                <th className="py-1.5 pr-3 text-right font-medium">Requests</th>
+                <th className="py-1.5 pr-3 text-right font-medium">Tokens</th>
+                <th className="py-1.5 pr-3 text-right font-medium">Errors</th>
+                <th className="py-1.5 pr-3 font-medium">Duration</th>
+                <th className="py-1.5 pr-3 font-medium">State</th>
+                <th className="py-1.5" />
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((r) => (
+                <tr key={r.id} className="border-t border-border/60" data-testid="admin-session-row">
+                  <td className="whitespace-nowrap py-1.5 pr-3 text-muted-foreground">{new Date(r.createdAt).toLocaleString()}</td>
+                  <td className="py-1.5 pr-3"><span className="text-foreground">{r.harness || '—'}</span> <span className="text-muted-foreground">{r.profile}</span></td>
+                  <td className="max-w-72 truncate py-1.5 pr-3 text-muted-foreground" title={r.cwd}>{r.host}{r.cwd ? ` · ${r.cwd}` : ''}</td>
+                  <td className="py-1.5 pr-3">{keyLabel(r.keyId, keys)}</td>
+                  <td className="py-1.5 pr-3 text-right tabular-nums">{fmt(r.requests)}</td>
+                  <td className="py-1.5 pr-3 text-right tabular-nums">{compact(r.input + r.output)}</td>
+                  <td className={`py-1.5 pr-3 text-right tabular-nums ${r.errors ? 'text-red-400' : 'text-muted-foreground'}`}>{fmt(r.errors)}</td>
+                  <td className="whitespace-nowrap py-1.5 pr-3 text-muted-foreground">{duration((r.endedAt ?? r.lastUsedAt) - r.createdAt)}</td>
+                  <td className={`py-1.5 pr-3 ${STATE_STYLE[r.state] ?? 'text-muted-foreground'}`}>{r.state}</td>
+                  <td className="whitespace-nowrap py-1.5 text-right">
+                    <Button type="button" size="xs" variant="ghost" onClick={() => onOpen(r.id)}>Requests</Button>
+                    {r.state === 'active' || r.state === 'idle' ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        className="text-red-400"
+                        onClick={() => {
+                          if (!window.confirm(`Revoke this ${r.harness} session? Its harness gets 401 on the next request (an open websocket on its next turn).`)) return;
+                          void revokeSession(r.id).then(load).catch((e) => setError(String(e?.message || e)));
+                        }}
+                      >
+                        Revoke
+                      </Button>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
     </Card>
   );
 }

@@ -1,9 +1,13 @@
-// Web admin page API (/api/admin/*, admin scope): per-key / per-endpoint usage
-// from the request log, and inbound API key management in gateway.json.
+// Web admin page API (/api/admin/*, manager scope; key writes need admin):
+// usage per key / endpoint / session from the request log, inbound API key
+// management in gateway.json, and the per-launch session tokens
+// (/api/sessions) that `asx <harness>` injects instead of an API key.
 import type http from 'node:http';
 import type { GatewayStatsManager } from './stats.js';
 import type { StatsFilter } from './request-log.js';
 import { createApiKey, deleteApiKey, listKeyViews, updateApiKey, type KeyScope } from './gateway-config.js';
+import type { RequestContext } from './request-context.js';
+import { SESSION_IDLE_MS, type SessionTokens } from './session-tokens.js';
 
 async function readJson(req: http.IncomingMessage): Promise<any> {
   const chunks: Buffer[] = [];
@@ -17,7 +21,7 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-const scopeOf = (v: unknown): KeyScope => (v === 'inference' ? 'inference' : 'admin');
+const scopeOf = (v: unknown): KeyScope => (v === 'manager' ? 'manager' : 'admin');
 
 function filterFrom(q: URLSearchParams): StatsFilter {
   const f: StatsFilter = {};
@@ -26,18 +30,60 @@ function filterFrom(q: URLSearchParams): StatsFilter {
     if (v) f[k] = v;
   }
   if (q.has('keyId')) f.keyId = q.get('keyId') || '';
+  if (q.has('sessionId')) f.sessionId = q.get('sessionId') || '';
   return f;
 }
 
-/** Handles /api/admin/*; returns false for other paths. */
+/** Handles /api/admin/* and /api/sessions*; returns false for other paths. */
 export async function handleAdminApi(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   urlPath: string,
   stats: GatewayStatsManager,
+  sessions: SessionTokens,
+  ctx: RequestContext,
 ): Promise<boolean> {
-  if (!urlPath.startsWith('/api/admin/')) return false;
   const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+
+  // `asx <harness>` launch: a session token for the harness, on the caller's key.
+  if (urlPath === '/api/sessions' && req.method === 'POST') {
+    try {
+      const body = await readJson(req);
+      const { session, token } = sessions.issue(body, ctx.keyId);
+      send(res, 201, { session, token, idleExpiryMs: SESSION_IDLE_MS });
+    } catch (e: any) {
+      send(res, 400, { error: e?.message || String(e) });
+    }
+    return true;
+  }
+  const endPath = urlPath.match(/^\/api\/sessions\/(s_[0-9a-f]{16})$/);
+  if (endPath && req.method === 'DELETE') {
+    send(res, 200, { ok: sessions.end(endPath[1], 'exited') });
+    return true;
+  }
+
+  if (!urlPath.startsWith('/api/admin/')) return false;
+
+  if (req.method === 'GET' && urlPath === '/api/admin/sessions') {
+    const days = Math.max(1, Math.min(90, Number(q.get('days')) || 30));
+    const rows = stats.sessions.listSessions(Date.now() - days * 86400_000, Number(q.get('limit')) || 200);
+    const now = Date.now();
+    send(res, 200, {
+      sessions: rows.map((r) => ({
+        ...r,
+        // An unended session unused past the idle limit is dead even before its next use expires it.
+        state: r.endedAt != null ? (r.endReason || 'ended') : now - r.lastUsedAt > SESSION_IDLE_MS ? 'idle' : 'active',
+      })),
+      idleExpiryMs: SESSION_IDLE_MS,
+    });
+    return true;
+  }
+  const revokePath = urlPath.match(/^\/api\/admin\/sessions\/(s_[0-9a-f]{16})\/revoke$/);
+  if (revokePath && req.method === 'POST') {
+    const ended = sessions.end(revokePath[1], 'revoked');
+    send(res, ended ? 200 : 404, ended ? { ok: true } : { error: 'session not found or already ended' });
+    return true;
+  }
 
   if (req.method === 'GET' && urlPath === '/api/admin/overview') {
     const days = Math.max(1, Math.min(90, Number(q.get('days')) || 30));
@@ -51,6 +97,8 @@ export async function handleAdminApi(
     for (const k of keys) if (!byKey.some((r) => r.key === k.id)) byKey.push({ key: k.id, requests: 0, input: 0, output: 0, cached: 0, reasoning: 0, errors: 0, avgMs: null, lastTs: 0 });
     send(res, 200, {
       days,
+      // Who is asking: the page hides key management from managers.
+      you: { scope: ctx.scope ?? 'admin', keyId: ctx.keyId },
       totals: stats.getTotals(since, f),
       errors: byKey.reduce((n, r) => n + (r.errors || 0), 0),
       dailyByKey: stats.getDailyByKey(since, f),

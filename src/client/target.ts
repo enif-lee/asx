@@ -8,10 +8,8 @@ import { ensureDirFor, getAsxConfigDir } from '../utils/platform.js';
 
 export interface ClientConfig {
   url?: string;
-  /** CLI key (admin for login and account changes). */
+  /** CLI and menubar key (admin or manager). Harnesses get per-launch session tokens instead. */
   key?: string;
-  /** Key injected into harnesses (an inference key keeps admin out of agent tools). */
-  harnessKey?: string;
 }
 
 export interface GatewayTarget {

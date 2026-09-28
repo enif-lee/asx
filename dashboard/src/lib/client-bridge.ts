@@ -7,7 +7,6 @@ export interface ClientTarget {
   remote: boolean;
   local: string;
   hasKey: boolean;
-  hasHarnessKey: boolean;
   /** ASX_GATEWAY_URL is set for the app: it wins over client.json. */
   envOverride: boolean;
 }
@@ -37,7 +36,7 @@ export function testGateway(url: string, key?: string): Promise<GatewayTestResul
 }
 
 /** Omitted keys keep the saved ones; the app reloads onto the new gateway. */
-export function saveClientTarget(t: { url: string; key?: string; harnessKey?: string }): Promise<{ ok: boolean }> {
+export function saveClientTarget(t: { url: string; key?: string }): Promise<{ ok: boolean }> {
   return bridge()!.postMessage({ action: 'set', ...t });
 }
 

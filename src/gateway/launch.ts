@@ -8,6 +8,7 @@ import { dlog } from '../utils/log.js';
 import { injectProxyEndpoint } from '../proxy/inject.js';
 import { defaultHarnessProfile } from './models.js';
 import { gatewayTarget } from '../client/target.js';
+import { gatewayClientKey } from './gateway-config.js';
 import { buildLaunchPlan, type LaunchPlan } from './launch-plan.js';
 
 export interface LaunchGatewayOptions {
@@ -29,7 +30,7 @@ export async function setupAgentProxyEnv(
   frontend: string,
   backendProfile: string,
   gatewayUrl = 'http://127.0.0.1:8080'
-): Promise<{ env: NodeJS.ProcessEnv; tempDir: string; cleanup: () => void; plan: LaunchPlan }> {
+): Promise<{ env: NodeJS.ProcessEnv; tempDir: string; cleanup: () => Promise<void>; plan: LaunchPlan; sessionId?: string }> {
   const normFront = frontend.toLowerCase();
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `asx-gw-${normFront}-`));
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -52,27 +53,90 @@ export async function setupAgentProxyEnv(
     env.X_ASX_PROFILE = backendProfile;
   }
 
-  await injectProxyEndpoint(
-    frontend,
-    env,
-    gatewayUrl,
-    tempDir,
-    plan.backendProvider,
-    undefined,
-    plan.launchModels,
-    modelAliases,
-    { webSearch: plan.webSearchModel },
-  );
+  // The harness gets a session token for this launch, never the CLI's API key.
+  const session = await issueSessionToken(gatewayUrl, { harness: normFront, profile: backendProfile });
+  if (session) {
+    env.ASX_SESSION_TOKEN = session.token;
+    env.ASX_SESSION_ID = session.id;
+  }
 
-  const cleanup = () => {
+  // One cleanup run, shared: the signal handler and the child's close both await it.
+  let cleaning: Promise<void> | undefined;
+  const cleanup = () => (cleaning ??= (async () => {
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
     } catch (e: any) {
       dlog(`[launch:cleanup] error removing ${tempDir}: ${e?.message}`);
     }
-  };
+    if (session) await endSessionToken(gatewayUrl, session.id);
+  })());
 
-  return { env, tempDir, cleanup, plan };
+  try {
+    await injectProxyEndpoint(
+      frontend,
+      env,
+      gatewayUrl,
+      tempDir,
+      plan.backendProvider,
+      undefined,
+      plan.launchModels,
+      modelAliases,
+      { webSearch: plan.webSearchModel },
+    );
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
+
+  return { env, tempDir, cleanup, plan, sessionId: session?.id };
+}
+
+function gatewayAuthHeaders(): Record<string, string> {
+  const key = gatewayClientKey();
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+/**
+ * POST /api/sessions with the CLI key. Null only when the gateway predates
+ * session tokens (404): the harness then gets the CLI key, as before. Any
+ * other failure stops the launch rather than handing agent tools an
+ * admin/manager key.
+ */
+async function issueSessionToken(gatewayUrl: string, meta: { harness: string; profile: string }): Promise<{ id: string; token: string } | null> {
+  if (process.env.VITEST) return null; // unit tests must not create sessions on a live gateway
+  let res: Response;
+  try {
+    res = await fetch(`${gatewayUrl.replace(/\/+$/, '')}/api/sessions`, {
+      method: 'POST',
+      headers: { ...gatewayAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...meta, host: os.hostname(), cwd: process.cwd(), client: 'asx-cli' }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (e: any) {
+    throw new Error(`could not get a session token from the gateway (${e?.message || e})`);
+  }
+  if (res.status === 404) {
+    console.error(chalk.yellow('[asx] this gateway predates session tokens; the harness uses the CLI key (restart the gateway to update)'));
+    return null;
+  }
+  const j: any = await res.json().catch(() => ({}));
+  if (!res.ok || !j?.token || !j?.session?.id) {
+    throw new Error(`could not get a session token from the gateway (HTTP ${res.status}${j?.error ? `: ${j.error}` : ''})`);
+  }
+  return { id: j.session.id, token: j.token };
+}
+
+async function endSessionToken(gatewayUrl: string, id: string): Promise<void> {
+  try {
+    await fetch(`${gatewayUrl.replace(/\/+$/, '')}/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: gatewayAuthHeaders(),
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch (e: any) {
+    // Unreachable gateway: the token expires after 7 days unused.
+    dlog(`[launch] end session ${id}: ${e?.message || e}`);
+  }
 }
 
 export const CURSOR_AGENT_LOCAL_HINT =
@@ -204,7 +268,7 @@ export interface HostAgentLaunchPlan {
   args: string[];
   env: NodeJS.ProcessEnv;
   cwd: string;
-  cleanup: () => void;
+  cleanup: () => Promise<void>;
 }
 
 /** `false` skips the official installer (tests). A function may return the installed path. */
@@ -231,11 +295,11 @@ export async function planHostAgentLaunch(
         prependLocalBin(env);
       }
     } catch (e: any) {
-      cleanup();
+      await cleanup();
       throw new Error(`${CURSOR_AGENT_LOCAL_HINT} (${e?.message || e})`);
     }
     if (!resolveCursorAgentLocal(env)) {
-      cleanup();
+      await cleanup();
       throw new Error(CURSOR_AGENT_LOCAL_HINT);
     }
   }
@@ -313,9 +377,8 @@ export async function launchWithGateway(
     });
 
     const handleSig = (sig: NodeJS.Signals) => {
-      cleanup();
       try { child.kill(sig); } catch {}
-      process.exit(sig === 'SIGINT' ? 130 : 143);
+      void cleanup().finally(() => process.exit(sig === 'SIGINT' ? 130 : 143));
     };
 
     process.once('SIGINT', handleSig);
@@ -324,14 +387,12 @@ export async function launchWithGateway(
     child.on('close', (code) => {
       process.off('SIGINT', handleSig);
       process.off('SIGTERM', handleSig);
-      cleanup();
-      resolve(code ?? 0);
+      void cleanup().finally(() => resolve(code ?? 0));
     });
 
     child.on('error', (err) => {
-      cleanup();
       console.error(chalk.red(`Failed to launch agent binary "${binary}": ${err.message}`));
-      resolve(1);
+      void cleanup().finally(() => resolve(1));
     });
   });
 }

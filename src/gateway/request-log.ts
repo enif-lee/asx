@@ -39,6 +39,32 @@ export interface RequestRecord {
   keyId?: string;
   /** Normalized endpoint (`POST /v1/messages`); defaults to the request context. */
   endpoint?: string;
+  /** asx launch session (session token); defaults to the request context. */
+  sessionId?: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  keyId: string;
+  harness: string;
+  profile: string;
+  host: string;
+  cwd: string;
+  client: string;
+  createdAt: number;
+  lastUsedAt: number;
+  endedAt: number | null;
+  endReason: string | null;
+}
+
+export interface SessionUsageRow extends SessionRecord {
+  requests: number;
+  input: number;
+  output: number;
+  errors: number;
+  lastRequestTs: number | null;
+  accounts: string[];
+  models: string[];
 }
 
 export interface TokenTotals {
@@ -76,6 +102,7 @@ export interface RequestRow extends TokenTotals {
   error: string | null;
   keyId?: string;
   endpoint?: string;
+  sessionId?: string;
 }
 
 export interface StatsFilter {
@@ -85,6 +112,7 @@ export interface StatsFilter {
   status?: string;
   keyId?: string;
   endpoint?: string;
+  sessionId?: string;
 }
 
 /** One quota-window observation, recorded each time provider usage is refreshed. */
@@ -173,6 +201,15 @@ CREATE TABLE IF NOT EXISTS usage_cache (
   text TEXT NOT NULL
 );
 `;
+
+function sessionFromRow(r: any): SessionRecord {
+  return {
+    id: String(r.id), keyId: String(r.key_id ?? ''), harness: String(r.harness ?? ''), profile: String(r.profile ?? ''),
+    host: String(r.host ?? ''), cwd: String(r.cwd ?? ''), client: String(r.client ?? ''),
+    createdAt: Number(r.created_at), lastUsedAt: Number(r.last_used_at),
+    endedAt: r.ended_at == null ? null : Number(r.ended_at), endReason: r.end_reason ?? null,
+  };
+}
 
 function int(v: unknown, fb = 0): number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fb;
@@ -304,6 +341,24 @@ export class RequestLog {
     if (!cols.has('key_id')) db.exec("ALTER TABLE requests ADD COLUMN key_id TEXT NOT NULL DEFAULT ''");
     if (!cols.has('endpoint')) db.exec("ALTER TABLE requests ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''");
     db.exec('CREATE INDEX IF NOT EXISTS idx_requests_key_ts ON requests(key_id, ts)');
+    // Per-launch session tokens (`asx <harness>`): requests name their session.
+    if (!cols.has('session_id')) db.exec("ALTER TABLE requests ADD COLUMN session_id TEXT NOT NULL DEFAULT ''");
+    db.exec('CREATE INDEX IF NOT EXISTS idx_requests_session_ts ON requests(session_id, ts)');
+    db.exec(`CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      key_id TEXT NOT NULL DEFAULT '',
+      harness TEXT NOT NULL DEFAULT '',
+      profile TEXT NOT NULL DEFAULT '',
+      host TEXT NOT NULL DEFAULT '',
+      cwd TEXT NOT NULL DEFAULT '',
+      client TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      last_used_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      end_reason TEXT
+    )`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at)');
     return db;
   }
 
@@ -370,6 +425,7 @@ export class RequestLog {
     const ctx = currentRequestContext();
     const keyId = String(r.keyId ?? ctx?.keyId ?? '');
     const endpoint = String(r.endpoint ?? ctx?.endpoint ?? '');
+    const sessionId = String(r.sessionId ?? ctx?.sessionId ?? '');
     try {
       // node:sqlite has no transaction() helper — BEGIN/COMMIT explicitly so
       // the request row and its counter rollup stay atomic.
@@ -378,10 +434,10 @@ export class RequestLog {
         this.db.prepare(
           `INSERT INTO requests
            (ts, account, provider, model, source, stream, status, http_status,
-            input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint, session_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(ts, r.account, provider, model, source, r.stream ? 1 : 0, status, httpStatus,
-          input, output, cached, reasoning, durationMs, error, keyId, endpoint);
+          input, output, cached, reasoning, durationMs, error, keyId, endpoint, sessionId);
         this.db.prepare(
           `INSERT INTO counters (account, provider, requests, input_tokens, output_tokens, cached_tokens, reasoning_tokens, last_used_at)
            VALUES (?, ?, 1, ?, ?, ?, ?, ?)
@@ -414,6 +470,7 @@ export class RequestLog {
     if (f.status) { conds.push(`${pre}status = ?`); params.push(f.status); }
     if (f.keyId != null) { conds.push(`${pre}key_id = ?`); params.push(f.keyId); }
     if (f.endpoint) { conds.push(`${pre}endpoint = ?`); params.push(f.endpoint); }
+    if (f.sessionId != null) { conds.push(`${pre}session_id = ?`); params.push(f.sessionId); }
     return { where: conds.length ? `WHERE ${conds.join(' AND ')}` : '', params };
   }
 
@@ -535,7 +592,7 @@ export class RequestLog {
     try {
       const rows = this.db.prepare(
         `SELECT id, ts, account, provider, model, source, stream, status, http_status,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint
+                input_tokens, output_tokens, cached_tokens, reasoning_tokens, duration_ms, error, key_id, endpoint, session_id
          FROM requests ${where} ORDER BY id DESC LIMIT ?`,
       ).all(...params, Math.max(1, Math.min(500, limit))) as any[];
       return rows.map((r) => ({
@@ -545,7 +602,69 @@ export class RequestLog {
         requests: 1, input: int(r.input_tokens), output: int(r.output_tokens),
         cached: int(r.cached_tokens), reasoning: int(r.reasoning_tokens),
         durationMs: r.duration_ms ?? null, error: r.error ?? null,
-        keyId: String(r.key_id ?? ''), endpoint: String(r.endpoint ?? ''),
+        keyId: String(r.key_id ?? ''), endpoint: String(r.endpoint ?? ''), sessionId: String(r.session_id ?? ''),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  // --- asx launch sessions -------------------------------------------------
+
+  createSession(s: SessionRecord & { tokenHash: string }): void {
+    // A token nobody can verify would 401 every harness request: refuse instead.
+    if (!this.db) throw new Error('the stats database is unavailable; cannot issue session tokens');
+    this.db.prepare(
+      `INSERT INTO sessions (id, token_hash, key_id, harness, profile, host, cwd, client, created_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(s.id, s.tokenHash, s.keyId, s.harness, s.profile, s.host, s.cwd, s.client, s.createdAt, s.lastUsedAt);
+  }
+
+  sessionByTokenHash(hash: string): SessionRecord | undefined {
+    if (!this.db) return undefined;
+    const r = this.db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(hash) as any;
+    return r ? sessionFromRow(r) : undefined;
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    if (!this.db) return undefined;
+    const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as any;
+    return r ? sessionFromRow(r) : undefined;
+  }
+
+  touchSession(id: string, ts: number): void {
+    try { this.db?.prepare('UPDATE sessions SET last_used_at = ? WHERE id = ? AND last_used_at < ?').run(ts, id, ts); } catch {}
+  }
+
+  /** Mark ended (exited / revoked / idle); a no-op when already ended. */
+  endSession(id: string, reason: string, ts = Date.now()): boolean {
+    if (!this.db) return false;
+    const before = this.getSession(id);
+    if (!before || before.endedAt != null) return false;
+    this.db.prepare('UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL').run(ts, reason, id);
+    return true;
+  }
+
+  /** Sessions created or used since `sinceMs`, newest first, with their request rollup. */
+  listSessions(sinceMs: number, limit = 200): SessionUsageRow[] {
+    if (!this.db) return [];
+    try {
+      const rows = this.db.prepare(
+        `SELECT s.*, COUNT(r.id) AS requests,
+                COALESCE(SUM(r.input_tokens),0) AS input, COALESCE(SUM(r.output_tokens),0) AS output,
+                COALESCE(SUM(CASE WHEN r.status != 'ok' THEN 1 ELSE 0 END),0) AS errors,
+                MAX(r.ts) AS last_ts,
+                GROUP_CONCAT(DISTINCT r.account) AS accounts, GROUP_CONCAT(DISTINCT r.model) AS models
+         FROM sessions s LEFT JOIN requests r ON r.session_id = s.id
+         WHERE s.last_used_at >= ? OR s.created_at >= ?
+         GROUP BY s.id ORDER BY s.created_at DESC LIMIT ?`,
+      ).all(sinceMs, sinceMs, Math.max(1, Math.min(1000, limit))) as any[];
+      return rows.map((r) => ({
+        ...sessionFromRow(r),
+        requests: int(r.requests), input: int(r.input), output: int(r.output), errors: int(r.errors),
+        lastRequestTs: r.last_ts == null ? null : Number(r.last_ts),
+        accounts: r.accounts ? String(r.accounts).split(',') : [],
+        models: r.models ? String(r.models).split(',') : [],
       }));
     } catch {
       return [];

@@ -764,15 +764,14 @@ const remoteCmd = program
 remoteCmd
   .command('set <url>')
   .description('Use the gateway at <url> (e.g. https://asx.tailnet.ts.net) with an API key')
-  .option('-k, --key <key>', 'Gateway API key (admin scope for login and account changes)')
-  .option('--harness-key <key>', 'Inference-scope key injected into harnesses (default: --key)')
-  .action(async (url: string, o: { key?: string; harnessKey?: string }) => {
+  .option('-k, --key <key>', 'Gateway API key (admin or manager role; harnesses get their own session token)')
+  .action(async (url: string, o: { key?: string }) => {
     const clean = url.trim().replace(/\/+$/, '');
     if (!/^https?:\/\//.test(clean)) {
       console.error(chalk.red('URL must start with http:// or https://'));
       process.exit(1);
     }
-    writeClientConfig({ url: clean, ...(o.key ? { key: o.key } : {}), ...(o.harnessKey ? { harnessKey: o.harnessKey } : {}) });
+    writeClientConfig({ url: clean, ...(o.key ? { key: o.key } : {}) });
     const ok = await fetch(`${clean}/healthz`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok).catch(() => false);
     console.log(chalk.green(`Remote gateway set: ${clean}`) + (ok ? '' : chalk.yellow(' (not answering /healthz yet)')));
   });

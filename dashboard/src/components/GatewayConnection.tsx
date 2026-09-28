@@ -17,7 +17,6 @@ export function GatewayConnection() {
   const [target, setTarget] = useState<ClientTarget | null>(null);
   const [url, setUrl] = useState('');
   const [key, setKey] = useState('');
-  const [harnessKey, setHarnessKey] = useState('');
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -53,7 +52,7 @@ export function GatewayConnection() {
       setStatus({ ok: false, text: `Not saved: ${r.error || 'unreachable'}` });
       return;
     }
-    await saveClientTarget({ url: url.trim(), ...(key ? { key } : {}), ...(harnessKey ? { harnessKey } : {}) });
+    await saveClientTarget({ url: url.trim(), ...(key ? { key } : {}) });
   });
 
   return (
@@ -78,12 +77,8 @@ export function GatewayConnection() {
               <input className={field} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://asx.example.ts.net" spellCheck={false} autoComplete="off" />
             </label>
             <label className="flex flex-col gap-0.5">
-              <span className="text-muted-foreground">API key (admin, for login and account changes)</span>
+              <span className="text-muted-foreground">API key (admin or manager; harnesses get their own session token)</span>
               <input className={field} type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder={target.hasKey ? 'saved key kept for this URL' : 'none'} autoComplete="off" />
-            </label>
-            <label className="flex flex-col gap-0.5">
-              <span className="text-muted-foreground">Harness key (inference, optional)</span>
-              <input className={field} type="password" value={harnessKey} onChange={(e) => setHarnessKey(e.target.value)} placeholder={target.hasHarnessKey ? 'saved key kept' : 'uses the API key'} autoComplete="off" />
             </label>
             <div className="flex items-center gap-1.5">
               <Button type="button" size="xs" variant="outline" disabled={busy} onClick={() => void onTest()}>Test</Button>
