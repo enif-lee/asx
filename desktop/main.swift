@@ -745,7 +745,6 @@ final class ClientBridge: NSObject, WKScriptMessageHandlerWithReply {
                 "remote": app.isRemote(),
                 "local": "http://127.0.0.1:\(app.gatewayPort())",
                 "hasKey": !((saved["key"] as? String) ?? "").isEmpty,
-                "hasHarnessKey": !((saved["harnessKey"] as? String) ?? "").isEmpty,
                 "envOverride": !(ProcessInfo.processInfo.environment["ASX_GATEWAY_URL"] ?? "").isEmpty,
             ], nil)
         case "test":
@@ -764,7 +763,7 @@ final class ClientBridge: NSObject, WKScriptMessageHandlerWithReply {
             // An omitted key keeps the saved one for the same URL (like re-running
             // `asx remote set`, a new URL starts without keys); "" removes it.
             let sameURL = url == (saved["url"] as? String)
-            for field in ["key", "harnessKey"] {
+            for field in ["key"] {
                 let value = (body[field] as? String) ?? (sameURL ? saved[field] as? String : nil) ?? ""
                 if !value.isEmpty { next[field] = value }
             }

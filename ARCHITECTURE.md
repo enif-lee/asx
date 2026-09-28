@@ -344,7 +344,7 @@ flowchart LR
 ### Remote gateway and account registration
 
 The gateway can serve other machines (`gateway.json` `server.publishHost`, key
-scopes `inference` / `admin`, fail-closed without keys, no CORS `*` when
+roles `admin` / `manager`, fail-closed without keys, no CORS `*` when
 exposed). The client resolves one target in `src/client/target.ts`: the local
 vault by default, or the URL from `asx remote set` / `ASX_GATEWAY_URL`. In
 remote mode it never starts Docker; launches read `GET /api/launch-plan`
@@ -370,10 +370,32 @@ of `docker exec`. Token refresh runs only in the gateway: the CLI's pre-usage
 check calls `POST /api/refresh/<name>?ifExpired=1`. The PTY is sized once from
 the client's window; `script` offers no resize after start.
 
+### Session tokens
+
+Harnesses never see an API key (except against a gateway that predates
+session tokens, which answers 404: then the CLI key is injected as before; any
+other issuance failure stops the launch). `setupAgentProxyEnv` asks the gateway for a
+per-launch token (`POST /api/sessions` with the CLI's admin/manager key;
+`src/gateway/session-tokens.ts`) and injects it as the harness's key
+(`ASX_SESSION_TOKEN`, `ASX_SESSION_ID`); `asx` ends it on exit and SIGINT/SIGTERM
+(`DELETE /api/sessions/:id`). Tokens are `asxs_` + 32 random bytes; the
+`sessions` table in stats.sqlite keeps only their sha256 with the launch's
+harness, profile, host, cwd and issuing key, and a token unused for 7 days is
+ended as `idle`. `requiredScope` maps paths to the least scope (`session` for
+the model APIs, `manager` for `/api/*`, `admin` for key writes); a session token
+is `session`, so it cannot reach `/api`. Requests carry the session id in the
+request context (`requests.session_id`; loopback replays forward
+`x-asx-session-id`), so usage can be analysed per launch. In keyless mode every
+caller is trusted, but a live token still names its session. A token is valid
+only while its issuing key is still in `apiKeys`, and an open Responses
+websocket re-checks its session on every turn, so revoking takes effect there
+too.
+
 ### Admin page
 
 `/dashboard/admin` is the same SPA bundle routed by path (`dashboard/src/admin`),
-backed by `/api/admin/*` (`src/gateway/admin-api.ts`, admin scope). Each request
+backed by `/api/admin/*` (`src/gateway/admin-api.ts`; manager role, API key
+writes admin). Each request
 runs in an `AsyncLocalStorage` context (`src/gateway/request-context.ts`) holding
 the inbound key id (`id` in gateway.json, else `k_` + a hash prefix of the key)
 and the normalized endpoint; `recordRequest` stores both (`key_id`, `endpoint`

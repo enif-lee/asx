@@ -135,6 +135,11 @@ export class GatewayStatsManager {
   getDailyByKey(sinceMs: number, f?: StatsFilter) {
     return this.log.getDailyByKey(sinceMs, f);
   }
+
+  /** The request log's DB also holds asx launch sessions (session-tokens.ts). */
+  get sessions(): Pick<RequestLog, 'createSession' | 'sessionByTokenHash' | 'getSession' | 'touchSession' | 'endSession' | 'listSessions'> {
+    return this.log;
+  }
 }
 
 export const defaultStatsManager = new GatewayStatsManager();

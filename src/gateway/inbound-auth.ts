@@ -43,21 +43,48 @@ export function isInternalRequest(req: Pick<http.IncomingMessage, 'headers'>): b
   return typeof v === 'string' && safeEqual(v, INTERNAL_TOKEN);
 }
 
-export type KeyScope = 'inference' | 'admin';
+/** Roles of gateway.json apiKeys. */
+export type KeyScope = 'admin' | 'manager';
+/**
+ * What a caller may do: an API key's role, or `session` for the per-launch
+ * token `asx <harness>` gets (inference only).
+ */
+export type Scope = KeyScope | 'session';
 type KeyEntry = string | { key: string; scope: KeyScope; id?: string };
 
-export type AuthResult = { ok: true; scope: KeyScope; keyId?: string } | { ok: false; message: 'Missing API key' | 'Invalid API key' };
+export type AuthResult =
+  | { ok: true; scope: Scope; keyId?: string; sessionId?: string }
+  | { ok: false; message: 'Missing API key' | 'Invalid API key' };
+
+/** Per-launch session tokens start with this; the rest is random. */
+export const SESSION_TOKEN_PREFIX = 'asxs_';
+
+/** Resolves a session token to its session (null: unknown, ended or idle-expired). */
+export type SessionVerifier = (token: string) => { sessionId: string; keyId: string } | null;
 
 /** Stable id for a key that has none in gateway.json: never reveals the key. */
 export function derivedKeyId(key: string): string {
   return `k_${createHash('sha256').update(key).digest('hex').slice(0, 10)}`;
 }
 
-/** No keys configured (localhost trust) and internal calls act as admin. */
-export function checkInboundAuth(req: Pick<http.IncomingMessage, 'headers' | 'url'>, keys: readonly KeyEntry[]): AuthResult {
-  if (!keys.length || isInternalRequest(req)) return { ok: true, scope: 'admin' };
+/**
+ * No keys configured (localhost trust) and internal calls act as admin; a
+ * session token still names its session then, so its requests stay attributable.
+ */
+export function checkInboundAuth(
+  req: Pick<http.IncomingMessage, 'headers' | 'url'>,
+  keys: readonly KeyEntry[],
+  verifySession?: SessionVerifier,
+): AuthResult {
   const key = presentedKey(req);
+  const session = key?.startsWith(SESSION_TOKEN_PREFIX) && verifySession ? verifySession(key) : null;
+  if (!keys.length || isInternalRequest(req)) {
+    return session ? { ok: true, scope: 'admin', keyId: session.keyId, sessionId: session.sessionId } : { ok: true, scope: 'admin' };
+  }
   if (!key) return { ok: false, message: 'Missing API key' };
+  if (key.startsWith(SESSION_TOKEN_PREFIX)) {
+    return session ? { ok: true, scope: 'session', keyId: session.keyId, sessionId: session.sessionId } : { ok: false, message: 'Invalid API key' };
+  }
   for (const k of keys) {
     const entry = typeof k === 'string' ? { key: k, scope: 'admin' as const } : k;
     if (safeEqual(entry.key, key)) return { ok: true, scope: entry.scope, keyId: entry.id || derivedKeyId(entry.key) };
@@ -86,13 +113,26 @@ export function isCrossOrigin(req: Pick<http.IncomingMessage, 'headers'>, trustF
   }
 }
 
-/** Changes to settings, routing and accounts, and remote login, need an admin key. */
-export function requiresAdmin(method: string | undefined, urlPath: string): boolean {
-  if (urlPath === '/api/login' || urlPath.startsWith('/api/admin/')) return true;
-  if (method === 'GET' || method === 'HEAD') return false;
-  return urlPath === '/api/settings'
-    || urlPath.startsWith('/api/route-priority')
-    || urlPath.startsWith('/api/accounts');
+const RANK: Record<Scope, number> = { session: 0, manager: 1, admin: 2 };
+
+/**
+ * Least scope a path needs. Model APIs (everything outside /api) take a
+ * session token; the gateway's own /api needs a manager key (login, accounts,
+ * settings, usage, sessions); changing API keys needs admin.
+ */
+export function requiredScope(method: string | undefined, urlPath: string): Scope {
+  if (urlPath.startsWith('/api/admin/keys') && method !== 'GET' && method !== 'HEAD') return 'admin';
+  if (urlPath.startsWith('/api/')) return 'manager';
+  return 'session';
+}
+
+export function scopeAllows(have: Scope, need: Scope): boolean {
+  return RANK[have] >= RANK[need];
+}
+
+/** Paths that change or reveal gateway state (not the model APIs). */
+export function isManagementPath(method: string | undefined, urlPath: string): boolean {
+  return requiredScope(method, urlPath) !== 'session';
 }
 
 /** Paths that stay open with keys configured: health probes and the SPA shell. */

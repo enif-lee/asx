@@ -3,8 +3,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
-import { checkInboundAuth, isCrossOrigin, requiresAdmin } from './inbound-auth.js';
-import { exposureError, inboundKeys, isExposed, isLoopbackHost, parseGatewayConfig, setGatewayConfigOverride, gatewayClientKey, gatewayHarnessKey } from './gateway-config.js';
+import { checkInboundAuth, isCrossOrigin, requiredScope, scopeAllows } from './inbound-auth.js';
+import { exposureError, inboundKeys, isExposed, isLoopbackHost, parseGatewayConfig, setGatewayConfigOverride, gatewayClientKey } from './gateway-config.js';
 import { startGatewayServer } from './server.js';
 import { buildVaultRunArgs, containerExecSpec, planVaultContainerAction, publishedHostFromBindings } from '../docker/container.js';
 import { ptyArgv, runInPty, type PtyBridge } from './login-socket.js';
@@ -19,30 +19,39 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('key scopes', () => {
-  const keys = ['legacy', { key: 'inf', scope: 'inference' as const }, { key: 'adm', scope: 'admin' as const }];
+describe('key roles', () => {
+  const keys = ['legacy', { key: 'mgr', scope: 'manager' as const }, { key: 'adm', scope: 'admin' as const }];
+  const verify = (t: string) => (t === 'asxs_live' ? { sessionId: 's_1', keyId: 'k_m' } : null);
 
-  it('treats a bare string key and no keys as admin', () => {
+  it('treats a bare string key and no keys as admin; session tokens resolve to their session', () => {
     expect(checkInboundAuth({ headers: { authorization: 'Bearer legacy' }, url: '/' }, keys)).toMatchObject({ ok: true, scope: 'admin' });
     expect(checkInboundAuth({ headers: {}, url: '/' }, [])).toEqual({ ok: true, scope: 'admin' });
-    expect(checkInboundAuth({ headers: { 'x-api-key': 'inf' }, url: '/' }, keys)).toMatchObject({ ok: true, scope: 'inference', keyId: expect.stringMatching(/^k_[0-9a-f]{10}$/) });
+    expect(checkInboundAuth({ headers: { 'x-api-key': 'mgr' }, url: '/' }, keys)).toMatchObject({ ok: true, scope: 'manager', keyId: expect.stringMatching(/^k_[0-9a-f]{10}$/) });
     expect(checkInboundAuth({ headers: { 'x-api-key': 'nope' }, url: '/' }, keys).ok).toBe(false);
+    expect(checkInboundAuth({ headers: { authorization: 'Bearer asxs_live' }, url: '/' }, keys, verify)).toEqual({ ok: true, scope: 'session', keyId: 'k_m', sessionId: 's_1' });
+    expect(checkInboundAuth({ headers: { authorization: 'Bearer asxs_dead' }, url: '/' }, keys, verify).ok).toBe(false);
+    // Keyless: everyone is trusted, a live token still names its session.
+    expect(checkInboundAuth({ headers: { authorization: 'Bearer asxs_live' }, url: '/' }, [], verify)).toEqual({ ok: true, scope: 'admin', keyId: 'k_m', sessionId: 's_1' });
   });
 
-  it('marks settings, routing, account writes and login as admin-only', () => {
-    expect(requiresAdmin('PUT', '/api/settings')).toBe(true);
-    expect(requiresAdmin('POST', '/api/route-priority/prefer')).toBe(true);
-    expect(requiresAdmin('DELETE', '/api/accounts/x')).toBe(true);
-    expect(requiresAdmin('GET', '/api/login')).toBe(true);
-    expect(requiresAdmin('GET', '/api/accounts')).toBe(false);
-    expect(requiresAdmin('GET', '/api/settings')).toBe(false);
-    expect(requiresAdmin('POST', '/v1/messages')).toBe(false);
-    expect(requiresAdmin('POST', '/api/refresh/x')).toBe(false);
+  it('gives sessions the model APIs, managers the gateway API, admins API keys', () => {
+    expect(requiredScope('POST', '/v1/messages')).toBe('session');
+    expect(requiredScope('POST', '/exa.api_server_pb.ApiServerService/GetChatMessage')).toBe('session');
+    expect(requiredScope('GET', '/api/usage')).toBe('manager');
+    expect(requiredScope('PUT', '/api/settings')).toBe('manager');
+    expect(requiredScope('GET', '/api/login')).toBe('manager');
+    expect(requiredScope('GET', '/api/admin/keys')).toBe('manager');
+    expect(requiredScope('POST', '/api/admin/keys')).toBe('admin');
+    expect(requiredScope('DELETE', '/api/admin/keys/k_1')).toBe('admin');
+    expect(scopeAllows('session', 'manager')).toBe(false);
+    expect(scopeAllows('manager', 'manager')).toBe(true);
+    expect(scopeAllows('manager', 'admin')).toBe(false);
+    expect(scopeAllows('admin', 'admin')).toBe(true);
   });
 
   it('normalizes keys and prefers an admin key for host clients', () => {
-    const cfg = parseGatewayConfig({ apiKeys: [{ key: 'inf', scope: 'inference' }, 'adm'] });
-    expect(inboundKeys(cfg)).toEqual([{ key: 'inf', scope: 'inference' }, { key: 'adm', scope: 'admin' }]);
+    const cfg = parseGatewayConfig({ apiKeys: [{ key: 'mgr', scope: 'manager' }, 'adm'] });
+    expect(inboundKeys(cfg)).toEqual([{ key: 'mgr', scope: 'manager' }, { key: 'adm', scope: 'admin' }]);
     setGatewayConfigOverride(cfg);
     expect(gatewayClientKey()).toBe('adm');
     process.env.ASX_GATEWAY_KEY = 'env';
@@ -206,16 +215,8 @@ describe('hardening', () => {
     expect(isCrossOrigin({ headers: { host: '127.0.0.1:8080', origin: 'null' } })).toBe(true);
   });
 
-  it('injects an inference key into harnesses when one exists', () => {
-    setGatewayConfigOverride(parseGatewayConfig({ apiKeys: ['adm', { key: 'inf', scope: 'inference' }] }));
-    expect(gatewayHarnessKey()).toBe('inf');
-    expect(gatewayClientKey()).toBe('adm');
-    setGatewayConfigOverride(parseGatewayConfig({ apiKeys: ['adm'] }));
-    expect(gatewayHarnessKey()).toBe('adm');
-  });
-
-  it('answers 500 for a malformed escape, refuses cross-origin admin writes and forced refresh with an inference key', async () => {
-    setGatewayConfigOverride(parseGatewayConfig({ apiKeys: ['adm', { key: 'inf', scope: 'inference' }] }));
+  it('answers 500 for a malformed escape and refuses cross-origin management calls', async () => {
+    setGatewayConfigOverride(parseGatewayConfig({ apiKeys: ['adm', { key: 'mgr', scope: 'manager' }] }));
     const gw = await startGatewayServer({ port: 0, host: '127.0.0.1' } as any);
     try {
       const url = gw.url;
@@ -224,11 +225,9 @@ describe('hardening', () => {
       expect((await fetch(`${url}/healthz`)).status).toBe(200);
       const cross = await fetch(`${url}/api/accounts/rename`, { method: 'POST', headers: { authorization: 'Bearer adm', origin: 'https://evil.example' }, body: '{}' });
       expect(cross.status).toBe(403);
-      const forced = await fetch(`${url}/api/refresh/nobody`, { method: 'POST', headers: { authorization: 'Bearer inf' } });
-      expect(forced.status).toBe(403);
-      const ifExpired = await fetch(`${url}/api/refresh/nobody?ifExpired=1`, { method: 'POST', headers: { authorization: 'Bearer inf' } });
+      const ifExpired = await fetch(`${url}/api/refresh/nobody?ifExpired=1`, { method: 'POST', headers: { authorization: 'Bearer mgr' } });
       expect(ifExpired.status).toBe(200);
-      const plan = await (await fetch(`${url}/api/launch-plan?profile=x`, { headers: { authorization: 'Bearer inf' } })).json();
+      const plan = await (await fetch(`${url}/api/launch-plan?profile=x`, { headers: { authorization: 'Bearer mgr' } })).json();
       expect(plan.profile).toBe('x');
       expect(Array.isArray(plan.launchModels)).toBe(true);
     } finally {

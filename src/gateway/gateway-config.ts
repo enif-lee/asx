@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { getAsxConfigDir, ensureDirFor } from '../utils/platform.js';
 import { dlog } from '../utils/log.js';
-import { gatewayTarget, readClientConfig } from '../client/target.js';
+import { gatewayTarget } from '../client/target.js';
 import { derivedKeyId } from './inbound-auth.js';
 
 const payloadModel = z.object({
@@ -29,13 +29,15 @@ const payloadFilterRule = z.object({
 
 const routingStrategy = z.enum(['priority', 'fill-first', 'round-robin', 'weighted']);
 
-// A bare string key is admin (the pre-scope behavior); `inference` keys may call
-// the model APIs and read usage/stats but not change settings or accounts.
+// A bare string key is admin (the pre-role behavior). `manager` keys may do
+// everything but change API keys. Harnesses never get these keys: `asx
+// <harness>` is issued a per-launch session token (session-tokens.ts).
 const apiKeyEntry = z.union([
   z.string().min(1),
   z.object({
     key: z.string().min(1),
-    scope: z.enum(['inference', 'admin']).default('admin'),
+    // `inference` (a pre-release scope) reads as manager, so an old file never fails open.
+    scope: z.preprocess((v) => (v === 'inference' ? 'manager' : v), z.enum(['admin', 'manager'])).default('admin'),
     // Set by the admin page; bare strings and older objects get a derived id.
     id: z.string().optional(),
     name: z.string().optional(),
@@ -144,7 +146,7 @@ export function setGatewayConfigOverride(cfg: Partial<GatewayConfig> | null): vo
   override = cfg ? parseGatewayConfig(cfg) : null;
 }
 
-export type KeyScope = 'inference' | 'admin';
+export type KeyScope = 'admin' | 'manager';
 export interface InboundKey { key: string; scope: KeyScope; id?: string; name?: string; createdAt?: string }
 
 export function inboundKeys(cfg: GatewayConfig = getGatewayConfig()): InboundKey[] {
@@ -167,22 +169,6 @@ export function isExposed(cfg: GatewayConfig = getGatewayConfig()): boolean {
 export function exposureError(cfg: GatewayConfig = getGatewayConfig()): string | undefined {
   if (!isExposed(cfg) || cfg.apiKeys.length) return undefined;
   return `gateway.json server.publishHost is ${cfg.server.publishHost} but apiKeys is empty — add a key before exposing the gateway`;
-}
-
-/**
- * Key written into harness env. Agent tools can read it, so prefer an
- * inference key: ASX_GATEWAY_HARNESS_KEY, client.json harnessKey, the first
- * local inference key, then the CLI key.
- */
-export function gatewayHarnessKey(): string | undefined {
-  if (process.env.ASX_GATEWAY_HARNESS_KEY) return process.env.ASX_GATEWAY_HARNESS_KEY;
-  const cfg = readClientConfig();
-  if (cfg.harnessKey) return cfg.harnessKey;
-  if (!gatewayTarget().remote) {
-    const inference = inboundKeys().find((k) => k.scope === 'inference');
-    if (inference) return inference.key;
-  }
-  return gatewayClientKey();
 }
 
 /** Key for host-side clients (CLI, menubar): env, client.json, then gateway.json (admin first). */

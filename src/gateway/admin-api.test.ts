@@ -29,18 +29,18 @@ const write = (cfg: unknown) => { fs.writeFileSync(file, JSON.stringify(cfg)); r
 
 describe('API key management', () => {
   it('lists legacy and named keys without the key itself', () => {
-    write({ apiKeys: ['legacy-secret-1', { key: 'inf-secret-22', scope: 'inference', name: 'ci' }], routing: { strategy: 'priority' } });
+    write({ apiKeys: ['legacy-secret-1', { key: 'mgr-secret-22', scope: 'manager', name: 'ci' }], routing: { strategy: 'priority' } });
     const views = listKeyViews();
     expect(views).toMatchObject([
       { id: derivedKeyId('legacy-secret-1'), name: 'legacy key', scope: 'admin', prefix: '…', legacy: true },
-      { id: derivedKeyId('inf-secret-22'), name: 'ci', scope: 'inference', legacy: false },
+      { id: derivedKeyId('mgr-secret-22'), name: 'ci', scope: 'manager', legacy: false },
     ]);
     expect(JSON.stringify(views)).not.toContain('secret-1');
   });
 
   it('creates, renames, rescopes and revokes, keeping other settings', () => {
     write({ apiKeys: ['legacy-secret-1'], menubar: { accounts: ['a'] } });
-    const created = createApiKey('laptop', 'inference');
+    const created = createApiKey('laptop', 'manager');
     expect(created.key).toMatch(/^asx_/);
     expect(created.prefix).toBe(`asx_…${created.key.slice(-4)}`);
     updateApiKey(derivedKeyId('legacy-secret-1'), { name: 'owner' });
@@ -55,8 +55,8 @@ describe('API key management', () => {
   });
 
   it('refuses to lock admins out or leave an exposed gateway keyless', () => {
-    write({ apiKeys: [{ key: 'adm-secret', scope: 'admin', id: 'k_a' }, { key: 'inf-secret', scope: 'inference', id: 'k_i' }] });
-    expect(() => updateApiKey('k_a', { scope: 'inference' })).toThrow(/admin key must remain/);
+    write({ apiKeys: [{ key: 'adm-secret', scope: 'admin', id: 'k_a' }, { key: 'mgr-secret', scope: 'manager', id: 'k_i' }] });
+    expect(() => updateApiKey('k_a', { scope: 'manager' })).toThrow(/admin key must remain/);
     expect(() => deleteApiKey('k_a')).toThrow(/admin key must remain/);
     deleteApiKey('k_i');
     write({ apiKeys: [{ key: 'adm-secret', scope: 'admin', id: 'k_a' }], server: { publishHost: '0.0.0.0' } });
@@ -88,16 +88,18 @@ describe('request attribution', () => {
 
 describe('/api/admin', () => {
   it('needs an admin key and serves overview and key management', async () => {
-    write({ apiKeys: [{ key: 'adm-secret', scope: 'admin', id: 'k_a', name: 'owner' }, { key: 'inf-secret', scope: 'inference', id: 'k_i' }] });
+    write({ apiKeys: [{ key: 'adm-secret', scope: 'admin', id: 'k_a', name: 'owner' }, { key: 'mgr-secret', scope: 'manager', id: 'k_i' }] });
     const gw = await startGatewayServer({ port: 0, host: '127.0.0.1' } as any);
     try {
       const get = (p: string, key: string) => fetch(`${gw.url}${p}`, { headers: { authorization: `Bearer ${key}` } });
-      expect((await get('/api/admin/overview', 'inf-secret')).status).toBe(403);
+      expect((await get('/api/admin/overview', 'mgr-secret')).status).toBe(200);
+      const mgrCreate = await fetch(`${gw.url}/api/admin/keys`, { method: 'POST', headers: { authorization: 'Bearer mgr-secret' }, body: JSON.stringify({ name: 'x' }) });
+      expect(mgrCreate.status).toBe(403);
       const ov = await (await get('/api/admin/overview?days=7', 'adm-secret')).json();
       expect(ov.days).toBe(7);
       expect(ov.keys.map((k: any) => k.id)).toEqual(['k_a', 'k_i']);
       expect(ov.byKey.map((r: any) => r.key).sort()).toEqual(['k_a', 'k_i']);
-      const created = await fetch(`${gw.url}/api/admin/keys`, { method: 'POST', headers: { authorization: 'Bearer adm-secret' }, body: JSON.stringify({ name: 'ci', scope: 'inference' }) });
+      const created = await fetch(`${gw.url}/api/admin/keys`, { method: 'POST', headers: { authorization: 'Bearer adm-secret' }, body: JSON.stringify({ name: 'ci', scope: 'manager' }) });
       expect(created.status).toBe(201);
       const { key } = await created.json();
       expect((await get('/v1/models', key.key)).status).toBe(200);

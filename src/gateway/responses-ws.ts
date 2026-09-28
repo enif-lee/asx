@@ -9,7 +9,7 @@ import type { Duplex } from 'node:stream';
 import { dlog } from '../utils/log.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { INTERNAL_HEADER, INTERNAL_TOKEN, type AuthResult } from './inbound-auth.js';
-import { ENDPOINT_HEADER, KEY_ID_HEADER } from './request-context.js';
+import { ENDPOINT_HEADER, KEY_ID_HEADER, SESSION_ID_HEADER } from './request-context.js';
 import { getGatewayConfig } from './gateway-config.js';
 import { splitRoutePrefix } from './paths.js';
 
@@ -18,6 +18,8 @@ export interface WebsocketDeps {
   authorize: (req: http.IncomingMessage) => AuthResult;
   getCredential: (account: string, forceRefresh?: boolean) => Promise<{ token: string; provider: string } | null>;
   listAccounts: () => Array<{ name: string; provider: string }>;
+  /** A session token's session is still live (checked on every websocket turn). */
+  sessionAlive?: (sessionId: string) => boolean;
 }
 
 const MAX_PAYLOAD = 64 * 1024 * 1024;
@@ -63,7 +65,7 @@ const FORWARD = [
   'x-codex-turn-state', 'x-codex-turn-metadata', 'x-codex-beta-features', 'x-client-request-id',
   'chatgpt-account-id', 'openai-beta',
   // Set below from the upgrade's auth, so replays are attributed to its key.
-  KEY_ID_HEADER, ENDPOINT_HEADER,
+  KEY_ID_HEADER, ENDPOINT_HEADER, SESSION_ID_HEADER,
 ];
 
 export function attachWebsocketHandlers(server: http.Server, deps: WebsocketDeps): void {
@@ -78,6 +80,7 @@ export function attachWebsocketHandlers(server: http.Server, deps: WebsocketDeps
     }
     req.headers[KEY_ID_HEADER] = auth.keyId || '';
     req.headers[ENDPOINT_HEADER] = `WS ${urlPath}`;
+    req.headers[SESSION_ID_HEADER] = auth.sessionId || '';
     try {
       if (/^\/(v1\/)?responses\/?$/.test(urlPath)) {
         await handleResponsesSocket(req, socket, head, deps);
@@ -180,6 +183,14 @@ async function handleResponsesSocket(req: http.IncomingMessage, socket: Duplex, 
   });
 
   async function runTurn(sock: WebSocket, text: string): Promise<void> {
+    // The upgrade was authorized once; a session revoked or expired since then
+    // must not keep driving turns over the already-open socket.
+    const sid = req.headers[SESSION_ID_HEADER];
+    if (typeof sid === 'string' && sid && deps.sessionAlive && !deps.sessionAlive(sid)) {
+      sock.send(errorEvent(401, 'session token revoked or expired', 'invalid_api_key', 'authentication_error'));
+      sock.close(4401, 'session ended');
+      return;
+    }
     let msg: any;
     try { msg = JSON.parse(text); } catch {
       sock.send(errorEvent(400, 'invalid JSON message'));

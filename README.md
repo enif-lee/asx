@@ -81,7 +81,7 @@ The icon shows one horizontal bar per registered account (up to six; Settings ca
 - **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
 - **Models** (virtual models, `GET /v1/models`): Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
 - **Settings**: Gateway target for this Mac (menubar app only: local Docker vault or a remote URL + keys, with a connection test). Pick the accounts the menubar icon shows, and edit the scalar `gateway.json` options (routing strategy, unknown-model status, session affinity, retry, cooldown, streaming) through `GET`/`PUT /api/settings`. `apiKeys`, `aliases`, `excludedModels`, `payload` and `routing.weights` stay file-only.
-- **Admin page** (`/dashboard/admin`, admin key): a full-width web page with usage per API key, endpoint, model, account and harness (daily chart, errors, latency), recent requests with filters, and API key management: create (the key is shown once), rename, change scope, revoke. It refuses changes that would leave no admin key, or no key at all on an exposed gateway. Requests are attributed to the inbound key and endpoint from this version on; older rows show as "No key / not tracked".
+- **Admin page** (`/dashboard/admin`, admin or manager key): a full-width web page with usage per API key, endpoint, model, account and harness (daily chart, errors, latency), one row per `asx <harness>` session (harness, profile, host, directory, requests, tokens, state, revoke), recent requests filterable by key, endpoint, status and session, and API key management for admins: create (the key is shown once), rename, change role, revoke. It refuses changes that would leave no admin key, or no key at all on an exposed gateway. Requests are attributed to the inbound key and endpoint from this version on; older rows show as "No key / not tracked".
 - **Stats**: `GET /api/stats/summary` and `GET /api/stats/requests` roll up per-request tokens from `~/Library/Application Support/asx/stats.sqlite`. While the gateway runs it is the only process that opens this file (the vault bind mount shares no file locks with the host); `asx usage` reads and writes its cache and history through `/api/usage/cache`, `/api/usage/snapshot` and `/api/usage/history`.
 
 ## 🔌 Gateway API
@@ -91,7 +91,7 @@ The gateway serves the same client-facing inference surface as CLIProxyAPI, plus
 - **Chat**: `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses` (+ `compact`, and a websocket on `GET /v1/responses`), Gemini `:generateContent` / `:streamGenerateContent` / `:countTokens`, and the Codex `chatgpt_base_url` aliases `/backend-api/codex/*`.
 - **Models**: `GET /v1/models` answers in OpenAI, Anthropic (`anthropic-version` header or `claude-cli` UA), Codex catalog (`?client_version=`) or Grok Shell shape. Gemini clients use `GET /v1beta/models[/{m}]`.
 - **Model names**: `$profile $name` virtual ids, bare model ids, `account/model`, and CLIProxyAPI thinking suffixes such as `gpt-5.5(high)` or `claude-sonnet-5(8192)`. An id nothing resolves returns `model_not_found`; it is not silently sent to a default account. Inside an `asx <harness>` session, subagents that ask for a bare id or a Claude slot alias (`haiku`/`sonnet`/`opus`) prefer the account the session is on (a bare id only when that account serves it; see ARCHITECTURE.md).
-- **Admin**: `/api/admin/overview` (usage by key, endpoint, model, account, harness), `/api/admin/requests`, `/api/admin/keys` (GET/POST, PATCH/DELETE `/:id`); admin key only.
+- **Admin**: `/api/admin/overview` (usage by key, endpoint, model, account, harness), `/api/admin/requests`, `/api/admin/sessions` (+ `POST /:id/revoke`), `/api/admin/keys` (GET; POST, PATCH/DELETE `/:id` admin only); `POST /api/sessions` / `DELETE /api/sessions/:id` issue and end launch tokens. Manager key or above.
 - **Media**: `/v1/images/generations|edits` (gpt-image on Codex, grok-imagine on xAI), `/v1/videos*` (xAI), `/v1beta/interactions` (Gemini API-key accounts), and `/v1/realtime*` / `/v1/live*` (Codex realtime, with `ek_` client secrets).
 - **Compaction**: Codex compacts natively. Every other backend summarizes locally into a `compaction` item that later turns expand back. Summaries compacted by CLIProxyAPI are read too.
 
@@ -99,7 +99,7 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
 
 ```jsonc
 {
-  "apiKeys": ["my-secret", { "key": "laptop-key", "scope": "inference" }], // Bearer / x-api-key / x-goog-api-key / ?key=; a bare string = admin
+  "apiKeys": ["my-secret", { "key": "laptop-key", "scope": "manager" }], // Bearer / x-api-key / x-goog-api-key / ?key=; a bare string = admin
   "server": { "publishHost": "127.0.0.1" }, // where `asx start` publishes the vault port; off loopback needs apiKeys
   "routing": { "strategy": "round-robin", "sessionAffinity": { "enabled": true } },
   "retry": { "requestRetry": 1 },      // extra rounds over the accounts serving a bare model
@@ -111,7 +111,7 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
 }
 ```
 
-With `apiKeys` set, `asx <harness>`, `asx usage`, the menubar and the dashboard all send a key automatically (the first admin key, or the one from `asx remote set`). `/healthz` stays open. An `inference` key can call the model APIs and read usage and stats; changing settings, routing or accounts and `asx login` need an `admin` key. See [docs/INFERENCE_SUPERSET_PLAN.md](docs/INFERENCE_SUPERSET_PLAN.md) for the full design.
+With `apiKeys` set, `asx usage`, the menubar and the dashboard send a key automatically (the first admin key, or the one from `asx remote set`). `/healthz` stays open. Keys have a role: `admin` can do everything, `manager` everything except creating, changing or revoking API keys; both can also call the model APIs. Harnesses don't get these keys: every `asx <harness>` launch asks the gateway for its own **session token** (`POST /api/sessions`), injects it instead, and ends it when the harness exits (tokens of crashed launches expire after 7 days unused; deleting the issuing key ends them too). Against a gateway that predates session tokens, the CLI key is injected as before. A session token reaches the model APIs only, and every request it makes is recorded under that session (admin page → Sessions). See [docs/INFERENCE_SUPERSET_PLAN.md](docs/INFERENCE_SUPERSET_PLAN.md) for the full design.
 
 ### Remote gateway
 

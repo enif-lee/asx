@@ -149,7 +149,7 @@ for (const s of SCENARIOS.filter((x) => !ONLY.length || ONLY.includes(x.id))) {
   results.push({ id: s.id, ok, ms: r.ms, code: r.code, detail: checks.join('; '), tail: ok ? undefined : r.out.slice(-600) });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${s.id.padEnd(22)} ${String(Math.round(r.ms / 1000)).padStart(4)}s  ${checks.join('; ')}`);
   if (!ok) console.log(`      exit=${r.code} ${r.out.slice(-400).replace(/\s+/g, ' ')}`);
-  plan.cleanup?.();
+  await plan.cleanup?.();
   fs.rmSync(cwd, { recursive: true, force: true });
 }
 
