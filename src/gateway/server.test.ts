@@ -132,6 +132,24 @@ describe('Central Gateway Server', () => {
     expect(Array.isArray(stats)).toBe(true);
   });
 
+  it('serves per-account token rollups for 5h/daily/weekly', async () => {
+    const res = await fetch(`${gateway.url}/api/stats/tokens`);
+    expect(res.status).toBe(200);
+    const j: any = await res.json();
+    expect(j.now).toBeGreaterThan(0);
+    for (const w of ['5h', 'daily', 'weekly']) {
+      expect(typeof j.windows[w]).toBe('object');
+      for (const v of Object.values<any>(j.windows[w])) {
+        expect(v).toMatchObject({
+          requests: expect.any(Number),
+          input: expect.any(Number),
+          output: expect.any(Number),
+          cached: expect.any(Number),
+        });
+      }
+    }
+  });
+
   it('serves a cached usage read without a refresh query', async () => {
     const res = await fetch(`${gateway.url}/api/usage?cached=1`);
     expect(res.status).toBe(200);

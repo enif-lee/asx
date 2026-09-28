@@ -132,6 +132,28 @@ export async function fetchStats(): Promise<StatsAccountRow[]> {
   return Array.isArray(j) ? j : [];
 }
 
+export interface TokenWindow {
+  requests: number;
+  input: number;
+  output: number;
+  cached: number;
+}
+
+export interface AccountTokens {
+  now: number;
+  windows: { '5h': Record<string, TokenWindow>; daily: Record<string, TokenWindow>; weekly: Record<string, TokenWindow> };
+}
+
+export async function fetchAccountTokens(): Promise<AccountTokens | null> {
+  try {
+    const r = await apiFetch('/api/stats/tokens');
+    const j = await r.json();
+    return j && j.windows ? j : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchModelGroups(force = false): Promise<ModelGroupsResponse> {
   const r = await apiFetch(force ? '/api/model-groups?refresh=1' : '/api/model-groups');
   const j = await r.json();

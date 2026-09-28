@@ -11,6 +11,7 @@ import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/S
 import { GatewayConnection } from '@/components/GatewayConnection';
 import { Sparkline } from '@/components/Sparkline';
 import {
+  fetchAccountTokens,
   fetchActiveAccounts,
   fetchHealth,
   fetchModelGroups,
@@ -24,6 +25,7 @@ import {
   type GatewaySettings,
   type RoutePriorityPolicy,
   type StatsSummary,
+  type TokenWindow,
   type UsageRow,
 } from '@/lib/api';
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
@@ -51,6 +53,7 @@ export function App() {
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const [activeAccounts, setActiveAccounts] = useState<Set<string>>(() => new Set());
+  const [accountTokens, setAccountTokens] = useState<Record<string, { '5h'?: TokenWindow; daily?: TokenWindow; weekly?: TokenWindow }> | null>(null);
   const [settings, setSettings] = useState<GatewaySettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const snapRef = useRef<DashboardSnapshot>({
@@ -97,6 +100,24 @@ export function App() {
     };
     void tick();
     const timer = setInterval(() => void tick(), ACTIVE_ACCOUNTS_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+
+  // Token rollups (cache hit, in/out) per account; slow-moving, 30s is plenty.
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      if (document.hidden) return;
+      const t = await fetchAccountTokens();
+      if (!alive || !t) return;
+      setAccountTokens((prev) => {
+        const next = { '5h': t.windows['5h'], daily: t.windows.daily, weekly: t.windows.weekly };
+        if (prev && JSON.stringify(prev) === JSON.stringify(next)) return prev;
+        return next;
+      });
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), 30_000);
     return () => { alive = false; clearInterval(timer); };
   }, []);
 
@@ -332,7 +353,7 @@ export function App() {
                 </EmptyHeader>
               </Empty>
             ) : (
-              rows.map((row) => <AccountCard key={row.accountName} row={row} active={activeAccounts.has(row.accountName)} />)
+              rows.map((row) => <AccountCard key={row.accountName} row={row} active={activeAccounts.has(row.accountName)} tokens={accountTokens?.[row.accountName]} />)
             )}
           </TabsContent>
           <TabsContent value="models" className="mt-0 flex flex-col gap-1.5">
