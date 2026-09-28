@@ -39,6 +39,27 @@ export async function fetchRemoteUsage(force = false): Promise<UsageRow[]> {
   return Array.isArray(j) ? j : j.rows || [];
 }
 
+/**
+ * `fetchRemoteUsage` plus the server's refresh clock: `nextRefreshIn` comes
+ * from the `x-usage-refresh-in` header so callers (usage live) follow the
+ * gateway's TTL instead of their own interval.
+ */
+export async function fetchRemoteUsageWithClock(clock: { nextRefreshIn?: number }): Promise<UsageRow[]> {
+  const t = gatewayTarget();
+  const key = gatewayClientKey();
+  const headers: Record<string, string> = {};
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const res = await fetch(`${t.url}/api/usage`, { headers });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`gateway GET /api/usage: HTTP ${res.status} ${text}`);
+  let body: any = text;
+  try { body = text ? JSON.parse(text) : {}; } catch {}
+  const v = Number(res.headers.get('x-usage-refresh-in'));
+  // 0 = due now; keep it so callers follow the server clock exactly.
+  if (Number.isFinite(v) && v >= 0) clock.nextRefreshIn = v;
+  return Array.isArray(body) ? body : body.rows || [];
+}
+
 /** One `label: bar used X% - reset` line per quota window, the adapters' text shape. */
 export function usageTextFromRow(row: UsageRow): string {
   return row.windows.map((w) => {

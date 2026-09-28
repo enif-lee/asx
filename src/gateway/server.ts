@@ -59,7 +59,7 @@ import { buildVirtualModels, defaultHarnessProfile, parseModelRoute, type Parsed
 import { getActive, listAccounts } from '../storage/account-store.js';
 import { dlog } from '../utils/log.js';
 import { buildUsageRows } from './usage.js';
-import { defaultUsageQuotaCache, isCachedUsageRequest } from './quota-cache.js';
+import { defaultUsageQuotaCache, isCachedUsageRequest, USAGE_CACHE_TTL_MS } from './quota-cache.js';
 import { getAdapter, normalizeProvider } from '../providers/index.js';
 import { groupModelsByRealId } from './dashboard-models.js';
 import { tryServeDashboard } from './dashboard-static.js';
@@ -182,6 +182,39 @@ function usageTextOnce(account: string, fn: () => Promise<string>): Promise<stri
   if (running) return running;
   const p = fn().finally(() => usageTextInflight.delete(account));
   usageTextInflight.set(account, p);
+  return p;
+}
+
+/**
+ * Server-side refresh gate for `/api/usage`: dashboard, `asx usage`, menubar
+ * and remote CLIs all poll this endpoint, so the *server* owns the refresh
+ * clock. A non-forced poll inside the TTL serves stored rows without touching
+ * providers, and a refresh already in flight is shared rather than restarted —
+ * however many clients ask, each TTL window produces one provider call set.
+ */
+const usageRefreshGate = { inflight: null as Promise<void> | null, lastDoneAt: 0 };
+/** Test seam: reset the gate between tests. */
+export function resetUsageRefreshGate(): void {
+  usageRefreshGate.inflight = null;
+  usageRefreshGate.lastDoneAt = 0;
+}
+/** Test seam: TTL elapsed (or forced) → the next poll should refresh. */
+export function usageRefreshDueForTest(force: boolean, now = Date.now()): boolean {
+  return force || now - usageRefreshGate.lastDoneAt >= USAGE_CACHE_TTL_MS;
+}
+function usageRefreshDue(force: boolean): boolean {
+  return usageRefreshDueForTest(force);
+}
+export function runUsageRefresh(refresh: () => Promise<void>): Promise<void> {
+  if (usageRefreshGate.inflight) return usageRefreshGate.inflight;
+  const p = refresh()
+    .then(() => { usageRefreshGate.lastDoneAt = Date.now(); })
+    .finally(() => {
+      if (usageRefreshGate.inflight === p) usageRefreshGate.inflight = null;
+      // On failure lastDoneAt stays untouched: the next non-forced poll may
+      // retry — the per-account quota-cache backoff still keeps providers safe.
+    });
+  usageRefreshGate.inflight = p;
   return p;
 }
 
@@ -640,6 +673,19 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       return;
     }
 
+    // Per-account token rollups for fixed windows (5h / 24h / 7d), ok requests
+    // only. Drives the dashboard account cards' cache-hit and in/out metrics.
+    if (req.method === 'GET' && urlPath === '/api/stats/tokens') {
+      const now = Date.now();
+      const hours = (h: number) => now - h * 3600_000;
+      const by = (since: number) => Object.fromEntries(
+        stats.getByAccount(since, { status: 'ok' })
+          .map((r) => [r.key, { requests: r.requests, input: r.input, output: r.output, cached: r.cached }]),
+      );
+      sendJson(res, 200, { now, windows: { '5h': by(hours(5)), daily: by(hours(24)), weekly: by(hours(7 * 24)) } });
+      return;
+    }
+
     if (req.method === 'GET' && urlPath === '/api/stats/requests') {
       const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
       const filter = {
@@ -658,8 +704,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
       const accounts = await defaultTokenManager.listAllAccounts();
       // The menubar icon polls with cached=1. Provider usage refresh stays on the dashboard poll.
       const cachedOnly = isCachedUsageRequest(req.url);
-      if (!cachedOnly) {
-        const force = (req.url || '').includes('refresh=1');
+      if (!cachedOnly && usageRefreshDue((req.url || '').includes('refresh=1'))) {
         // Providers in parallel, accounts of one provider one at a time: after a
         // wake every cache is expired, and hitting one provider's usage API with
         // all its accounts at once is what trips its rate limit.
@@ -675,7 +720,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
               quotas = await defaultUsageQuotaCache.quotaForStructured(
                 { accountName: a.accountName, provider: a.provider },
                 (acc) => adapter.getQuotas!(acc.accountName),
-                force,
+                false,
               );
             } else {
               quotas = await defaultUsageQuotaCache.quotaFor(
@@ -687,7 +732,7 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
                     return '';
                   }
                 },
-                force,
+                false,
               );
             }
           } catch {
@@ -698,17 +743,28 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           if (quotas.length) stats.setQuotas(a.accountName, a.provider, quotas);
           else stats.clearQuotas(a.accountName); // no credential → don't serve stale windows
         };
-        await Promise.all([...byProvider.values()].map(async (group) => {
-          for (const a of group) await refreshOne(a);
-        }));
+        // The server owns the clock: one refresh per TTL window regardless of
+        // how many clients (dashboard, menubar, local and remote CLIs) poll,
+        // and concurrent polls share the in-flight refresh.
+        await runUsageRefresh(async () => {
+          await Promise.all([...byProvider.values()].map(async (group) => {
+            for (const a of group) await refreshOne(a);
+          }));
+        });
       }
       const rows = buildUsageRows(accounts, stats.getAll()).map((r) => {
         const st = defaultUsageQuotaCache.state(r.accountName);
         return st.stale || st.backoffUntil ? { ...r, stale: st.stale, ...(st.backoffUntil ? { retryAt: st.backoffUntil } : {}) } : r;
       });
+      // updatedAt/nextRefreshIn tell clients (usage live) when the server will
+      // next refresh, so they follow the server clock instead of their own.
+      const nextRefreshIn = Math.max(
+        cachedOnly ? 0 : Math.max(0, usageRefreshGate.lastDoneAt + USAGE_CACHE_TTL_MS - Date.now()),
+        defaultUsageQuotaCache.nextRefreshIn(),
+      );
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        'x-usage-refresh-in': String(defaultUsageQuotaCache.nextRefreshIn()),
+        'x-usage-refresh-in': String(nextRefreshIn),
       });
       res.end(JSON.stringify(rows));
       return;
@@ -716,14 +772,41 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
 
     // Usage text for `asx usage` (local and remote): the gateway fetches it, so
     // it shares the refresh gate and backoff with the dashboard's quota poll
-    // instead of the CLI calling every provider on its own.
+    // instead of the CLI calling every provider on its own. It shares the SAME
+    // usageRefreshGate window as /api/usage — whichever endpoint opens the
+    // window, the other serves stored data until it expires — and non-forced
+    // reads inside the TTL come from the text cache: the server owns the
+    // refresh clock, not the polling client.
     if (req.method === 'GET' && urlPath === '/api/usage/text') {
       const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
       const name = q.get('account') || '';
+      const force = q.get('force') === '1';
       const acct = listAccounts().find((a) => a.name === name);
       if (!acct) {
         sendJson(res, 404, { error: `account ${name} not found` });
         return;
+      }
+      const gateNextIn = () => Math.max(0, usageRefreshGate.lastDoneAt + USAGE_CACHE_TTL_MS - Date.now());
+      if (!force) {
+        const cached = stats.getUsageText(name);
+        if (cached && cached.text && Date.now() - cached.ts < USAGE_CACHE_TTL_MS) {
+          sendJson(res, 200, {
+            text: cached.text,
+            cachedAt: cached.ts,
+            nextRefreshIn: Math.max(gateNextIn(), Math.max(0, cached.ts + USAGE_CACHE_TTL_MS - Date.now())),
+          });
+          return;
+        }
+        // The /api/usage quota poll opened the shared window: serve the stored
+        // text (from a previous window) rather than hitting the provider again.
+        if (cached?.text && !usageRefreshDue(false)) {
+          sendJson(res, 200, {
+            text: cached.text,
+            cachedAt: cached.ts,
+            nextRefreshIn: gateNextIn(),
+          });
+          return;
+        }
       }
       if (defaultUsageQuotaCache.backingOff(name)) {
         const st = defaultUsageQuotaCache.state(name);
@@ -741,6 +824,13 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           sendJson(res, 200, { text: null, backoffUntil: st.backoffUntil, error: 'rate limited' });
           return;
         }
+        // Persist so the TTL gate above can serve repeat polls without the CLI
+        // having to write a snapshot back.
+        if (text) stats.setUsageText(name, acct.provider, text);
+        // This fetch opened the shared window: /api/usage now serves stored
+        // rows until it expires, so the two endpoints never run separate
+        // provider-refresh windows.
+        if (text) usageRefreshGate.lastDoneAt = Date.now();
         sendJson(res, 200, { text });
       } catch (e: any) {
         sendJson(res, 502, { error: e?.message || String(e) });

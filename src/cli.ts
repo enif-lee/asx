@@ -33,7 +33,7 @@ import { defaultUsageStore } from './usage-store.js';
 import { dlog } from './utils/log.js';
 import { ensureGatewayRunning } from './gateway/daemon.js';
 import { gatewayLogin } from './client/remote-login.js';
-import { fetchRemoteAccounts, fetchRemoteUsage, gatewayApi, usageTextFromRow } from './client/remote-api.js';
+import { fetchRemoteAccounts, fetchRemoteUsage, fetchRemoteUsageWithClock, gatewayApi, usageTextFromRow } from './client/remote-api.js';
 import { clearClientConfig, gatewayTarget, isRemoteGateway, readClientConfig, writeClientConfig } from './client/target.js';
 
 /** Commands that manage this machine's Docker vault. */
@@ -128,6 +128,8 @@ interface ListOpts {
   sink?: string[];
   /** Called with each account name before its usage is fetched. */
   onFetch?: (name: string) => void;
+  /** Receives the server's next-refresh hint (ms) when the gateway serves the usage. */
+  clock?: { nextRefreshIn?: number };
 }
 
 /** Refetch live usage for one account: normalize lines, persist the quota
@@ -136,11 +138,13 @@ interface ListOpts {
  * Usage text through the gateway when it runs: it shares the refresh gate and
  * the rate-limit backoff with the dashboard poll. undefined = no gateway (read
  * the provider directly); null = backing off (show the last cached text).
+ * `nextRefreshIn` (ms) is present when the server served from its TTL cache —
+ * clients use it to follow the server's refresh clock.
  */
-async function gatewayUsageText(accountName: string): Promise<{ text: string | null; backoffUntil?: number } | undefined> {
+async function gatewayUsageText(accountName: string, force = false): Promise<{ text: string | null; backoffUntil?: number; nextRefreshIn?: number } | undefined> {
   if (!isRemoteGateway() && !(await isGatewayRunning())) return undefined;
   try {
-    return await gatewayApi(`/api/usage/text?account=${encodeURIComponent(accountName)}`);
+    return await gatewayApi(`/api/usage/text?account=${encodeURIComponent(accountName)}${force ? '&force=1' : ''}`);
   } catch (e: any) {
     // An older gateway without /api/usage/text: fall back to reading the provider here.
     if (/HTTP 404 .*Endpoint not found/.test(e?.message || '')) return undefined;
@@ -148,9 +152,10 @@ async function gatewayUsageText(accountName: string): Promise<{ text: string | n
   }
 }
 
-async function fetchAccountUsage(provider: string, accountName: string): Promise<string> {
+async function fetchAccountUsage(provider: string, accountName: string, force = false, clock?: { nextRefreshIn?: number }): Promise<string> {
   try {
-    const viaGateway = await gatewayUsageText(accountName);
+    const viaGateway = await gatewayUsageText(accountName, force);
+    if (clock && viaGateway?.nextRefreshIn != null) clock.nextRefreshIn = viaGateway.nextRefreshIn;
     if (viaGateway && viaGateway.text == null) {
       const cached = await defaultUsageStore.getUsageText(accountName);
       const mins = viaGateway.backoffUntil ? Math.max(1, Math.ceil((viaGateway.backoffUntil - Date.now()) / 60000)) : 0;
@@ -182,10 +187,16 @@ async function fetchAccountUsage(provider: string, accountName: string): Promise
 }
 
 /** Same 5-minute cache rule as `asx usage`, applied before `history`/`chart`
- * read recorded snapshots: every account whose cached text is missing or
- * stale gets refetched (which also records a fresh history row). */
+ * read recorded snapshots. With the gateway running (local or remote) one
+ * non-forced `/api/usage` poll delegates the decision — the server's TTL gate
+ * refreshes only what is stale; without it, each stale account is refetched
+ * here (which also records a fresh history row). */
 async function refreshStaleUsage(provider?: string, account?: string): Promise<void> {
   if (isRemoteGateway()) return; // the remote gateway records its own snapshots
+  if (await isGatewayRunning()) {
+    await fetchRemoteUsage(false).catch(() => {});
+    return;
+  }
   const targets: Array<{ p: string; name: string }> = [];
   for (const p of provider ? [provider] : listKnownProviders()) {
     for (const a of listAccounts(p)) {
@@ -320,7 +331,11 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
       // Remote: the gateway's registry and its usage rows (it refreshes tokens itself).
       const [accts, usageRows] = await Promise.all([
         fetchRemoteAccounts(),
-        opts.usage ? fetchRemoteUsage(!!opts.force) : Promise.resolve([]),
+        opts.usage
+          ? (opts.force
+            ? fetchRemoteUsage(true)
+            : fetchRemoteUsageWithClock(opts.clock ??= {}))
+          : Promise.resolve<import('./gateway/usage.js').UsageRow[]>([]),
       ]);
       const usageBy = new Map(usageRows.map((r) => [r.accountName, r]));
       for (const a of accts) {
@@ -364,7 +379,7 @@ async function runAccountList(provider: string | undefined, opts: ListOpts): Pro
             spinLabel = a.name;
             opts.onFetch?.(a.name);
             startSpinner();
-            usage = await fetchAccountUsage(p, a.name);
+            usage = await fetchAccountUsage(p, a.name, !!opts.force, opts.clock);
           }
         }
 
@@ -680,11 +695,13 @@ usageCmd
     const compact = !opts.full;
     const render = async (force: boolean, onFetch: (name: string) => void, cols?: number) => {
       const sink: string[] = [];
-      await runAccountList(provider, { usage: true, force, sink, onFetch, compact, cols });
-      return sink;
+      const clock: { nextRefreshIn?: number } = {};
+      await runAccountList(provider, { usage: true, force, sink, onFetch, compact, cols, clock });
+      return { lines: sink, nextRefreshIn: clock.nextRefreshIn };
     };
     if (!process.stdout.isTTY || !process.stdin.isTTY) {
-      console.log((await render(false, () => {})).join('\n'));
+      const r = await render(false, () => {});
+      console.log(r.lines.join('\n'));
       return;
     }
     const { parseTimeArg } = await import('./cli-usage.js');

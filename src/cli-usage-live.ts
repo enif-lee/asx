@@ -146,8 +146,13 @@ export function composeLiveFrame(s: LiveFrameState): string[] {
 }
 
 export interface LiveUsageOptions {
-  /** Render the usage lines; `force` bypasses the cache, `onFetch` reports progress. */
-  render: (force: boolean, onFetch: (name: string) => void, cols: number) => Promise<string[]>;
+  /**
+   * Render the usage lines; `onFetch` reports progress. Returns the lines and,
+   * when the server owns the refresh clock (gateway running), `nextRefreshIn`:
+   * ms until the server refreshes again, so the countdown follows the server
+   * instead of a client-side interval.
+   */
+  render: (force: boolean, onFetch: (name: string) => void, cols: number) => Promise<string[] | { lines: string[]; nextRefreshIn?: number }>;
   /** Render the usage chart at a plot height; null when there is no history. */
   renderChart?: (cols: number, height: number) => Promise<string[] | null>;
   intervalMs: number;
@@ -207,14 +212,22 @@ export async function runUsageLive(opts: LiveUsageOptions): Promise<void> {
     st.error = undefined;
     draw();
     try {
-      st.body = await opts.render(force, (name) => { st.fetching = name; draw(); }, out.columns || 80);
+      const r = await opts.render(force, (name) => { st.fetching = name; draw(); }, out.columns || 80);
+      st.body = Array.isArray(r) ? r : r.lines;
       st.updatedAt = Date.now();
+      // Follow the server's refresh clock when it reports one (gateway
+      // running); otherwise fall back to the client-side interval. 0 means
+      // "due now" — poll again on the next tick.
+      const nextIn = Array.isArray(r) ? undefined : r.nextRefreshIn;
+      st.nextAt = nextIn != null ? Date.now() + nextIn : Date.now() + opts.intervalMs;
     } catch (e: any) {
       st.error = String(e?.message || e).split('\n')[0];
+      // A failed render must back off to the fallback interval, not retry
+      // every tick against a failing backend.
+      st.nextAt = Date.now() + opts.intervalMs;
     } finally {
       refreshing = false;
       st.fetching = undefined;
-      st.nextAt = Date.now() + opts.intervalMs;
       draw();
     }
     await updateChart();
@@ -228,7 +241,10 @@ export async function runUsageLive(opts: LiveUsageOptions): Promise<void> {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(async () => {
       if (refreshing) return;
-      try { st.body = await opts.render(false, () => {}, out.columns || 80); } catch { /* keep last body */ }
+      try {
+        const r = await opts.render(false, () => {}, out.columns || 80);
+        st.body = Array.isArray(r) ? r : r.lines;
+      } catch { /* keep last body */ }
       draw();
       await updateChart();
     }, 250);
@@ -237,7 +253,9 @@ export async function runUsageLive(opts: LiveUsageOptions): Promise<void> {
   await new Promise<void>((resolve) => {
     let done = false;
     const tick = setInterval(() => {
-      if (!refreshing && st.nextAt && Date.now() >= st.nextAt) void refresh(true);
+      // Non-forced: when the gateway runs it serves from its TTL cache and
+      // refreshes on its own clock, so the poll cannot trip provider limits.
+      if (!refreshing && st.nextAt && Date.now() >= st.nextAt) void refresh(false);
       else draw();
     }, 1000);
     const onKey = (buf: Buffer) => {
