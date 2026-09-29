@@ -12,7 +12,7 @@ import { isContextOverflowMessage } from '../types.js';
 import { anthropicToolChoice, fitToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import { createHash } from 'node:crypto';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
-import { anthropicUsage } from '../usage-events.js';
+import { anthropicUsage, mergeUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
 import { sseEvent as anthEvent, sseHeaders, toText } from './util.js';
 import { crossWireFunctionTool } from '../native-tools.js';
@@ -212,6 +212,14 @@ export const claudeAgent: AgentAdapter = {
         + anthEvent('content_block_start', { type: 'content_block_start', index: resIdx, content_block: { type: 'web_search_tool_result', tool_use_id: id, content: webSearchResultBlocks(ev.results) } })
         + anthEvent('content_block_stop', { type: 'content_block_stop', index: resIdx });
     }
+    // Backend token usage: merge the (cumulative) reports and put the real
+    // counts on the final message_delta — Claude Code's per-session /
+    // subagent token accounting reads the usage object, and an always-zero
+    // value makes it re-estimate locally on every response.
+    if (ev.type === 'usage') {
+      ctx.usageAcc = ctx.usageAcc ? mergeUsage(ctx.usageAcc, ev.usage) : ev.usage;
+      return '';
+    }
     if (ev.type !== 'done' && ev.type !== 'error') return ''; // unknown events are dropped, never treated as stream end
     // done or error: surface error text, ensure at least one block, then close the message.
     if (ev.type === 'error') {
@@ -237,6 +245,18 @@ export const claudeAgent: AgentAdapter = {
     }
     out += closeAny();
     const stopReason = ctx.items!.length ? 'tool_use' : 'end_turn';
+    // Real token counts from the backend (merged from its cumulative usage
+    // reports). message_delta usage is additive to message_start's, so input
+    // fields go on message_start (or zero when unknown) and only the output
+    // count rides here, matching Anthropic's own split.
+    const u = ctx.usageAcc;
+    // Backends like zai report usage only on the final chunk — after
+    // message_start went out with zeros. So the breakdown rides here. Fields
+    // are disjoint buckets (clients sum them): COMMON `input` already includes
+    // the cached portion, so subtract it back out of input_tokens.
+    const usage: any = { output_tokens: u?.output ?? 0 };
+    if (u?.input) usage.input_tokens = u.input - (u.cached ?? 0);
+    if (u?.cached) usage.cache_read_input_tokens = u.cached;
     return out
       + anthEvent('message_delta', {
         type: 'message_delta',
@@ -247,7 +267,7 @@ export const claudeAgent: AgentAdapter = {
           // a turn without them latches Claude Code to local classification.
           ...(ctx.safeguardResults !== undefined ? { safeguard_results: ctx.safeguardResults } : {}),
         },
-        usage: { output_tokens: 0 },
+        usage,
       })
       + anthEvent('message_stop', { type: 'message_stop' });
   },
@@ -275,10 +295,17 @@ export const claudeAgent: AgentAdapter = {
       content.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
     }
     if (!content.length) content.push({ type: 'text', text: '' });
+    // Real backend token counts when the COMMON response carries them (the
+    // streaming path reports usage on message_delta the same way).
+    // Disjoint buckets like the streaming path: COMMON input includes the
+    // cached portion, so subtract it out of input_tokens.
+    const usage: any = { ...ZERO_USAGE, output_tokens: resp.usage?.output ?? 0 };
+    if (resp.usage?.input) usage.input_tokens = resp.usage.input - (resp.usage.cached ?? 0);
+    if (resp.usage?.cached) usage.cache_read_input_tokens = resp.usage.cached;
     return {
       id: 'msg_asx', type: 'message', role: 'assistant', content,
       stop_reason: (resp.toolCalls || []).length ? 'tool_use' : 'end_turn',
-      usage: ZERO_USAGE,
+      usage,
       ...(resp.safeguardResults !== undefined ? { safeguard_results: resp.safeguardResults } : {}),
     };
   },
