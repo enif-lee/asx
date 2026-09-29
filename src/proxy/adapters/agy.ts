@@ -270,6 +270,10 @@ export function sanitizeGeminiSchema(node: any): any {
   // A node that lost every key (e.g. only $ref/additionalProperties) must still
   // be a valid Schema — fall back to a generic object.
   if (!Object.keys(out).length) out.type = 'object';
+  // The proto Schema requires `items` on every array type — a bare
+  // {type:'array'} (e.g. tuple arrays that only carried prefixItems, which the
+  // proto cannot express) is rejected with "items: missing field".
+  if (out.type === 'array' && !out.items) out.items = { type: 'string' };
   return out;
 }
 
