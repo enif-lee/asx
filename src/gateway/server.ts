@@ -205,6 +205,18 @@ export function usageRefreshDueForTest(force: boolean, now = Date.now()): boolea
 function usageRefreshDue(force: boolean): boolean {
   return usageRefreshDueForTest(force);
 }
+/**
+ * The canonical next-refresh instant (absolute epoch ms): one clock shared by
+ * /api/usage and /api/usage/text, so the dashboard, `asx usage` and `asx usage
+ * live` all count down to the same moment.
+ */
+function usageNextRefreshAt(cachedOnly = false): number {
+  const nextRefreshIn = Math.max(
+    cachedOnly ? 0 : Math.max(0, usageRefreshGate.lastDoneAt + USAGE_CACHE_TTL_MS - Date.now()),
+    defaultUsageQuotaCache.nextRefreshIn(),
+  );
+  return Date.now() + nextRefreshIn;
+}
 export function runUsageRefresh(refresh: () => Promise<void>): Promise<void> {
   if (usageRefreshGate.inflight) return usageRefreshGate.inflight;
   const p = refresh()
@@ -758,15 +770,14 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         const st = defaultUsageQuotaCache.state(r.accountName);
         return st.stale || st.backoffUntil ? { ...r, stale: st.stale, ...(st.backoffUntil ? { retryAt: st.backoffUntil } : {}) } : r;
       });
-      // updatedAt/nextRefreshIn tell clients (usage live) when the server will
-      // next refresh, so they follow the server clock instead of their own.
-      const nextRefreshIn = Math.max(
-        cachedOnly ? 0 : Math.max(0, usageRefreshGate.lastDoneAt + USAGE_CACHE_TTL_MS - Date.now()),
-        defaultUsageQuotaCache.nextRefreshIn(),
-      );
+      // nextRefreshAt (absolute epoch ms) tells clients (usage live, dashboard)
+      // when the server will next refresh, so every surface shows the same
+      // countdown regardless of when its own poll landed inside the TTL window.
+      const nextRefreshAt = usageNextRefreshAt(cachedOnly);
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        'x-usage-refresh-in': String(nextRefreshIn),
+        'x-usage-refresh-in': String(Math.max(0, nextRefreshAt - Date.now())),
+        'x-usage-next-refresh-at': String(nextRefreshAt),
       });
       res.end(JSON.stringify(rows));
       return;
@@ -788,25 +799,27 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
         sendJson(res, 404, { error: `account ${name} not found` });
         return;
       }
-      const gateNextIn = () => Math.max(0, usageRefreshGate.lastDoneAt + USAGE_CACHE_TTL_MS - Date.now());
+      // nextRefreshAt is the SAME canonical clock /api/usage reports, so every
+      // surface counts down to the same moment.
+      const sendCached = (cached: { text: string; ts: number }) => {
+        const nextRefreshAt = usageNextRefreshAt();
+        sendJson(res, 200, {
+          text: cached.text,
+          cachedAt: cached.ts,
+          nextRefreshIn: Math.max(0, nextRefreshAt - Date.now()),
+          nextRefreshAt,
+        });
+      };
       if (!force) {
         const cached = stats.getUsageText(name);
         if (cached && cached.text && Date.now() - cached.ts < USAGE_CACHE_TTL_MS) {
-          sendJson(res, 200, {
-            text: cached.text,
-            cachedAt: cached.ts,
-            nextRefreshIn: Math.max(gateNextIn(), Math.max(0, cached.ts + USAGE_CACHE_TTL_MS - Date.now())),
-          });
+          sendCached(cached);
           return;
         }
         // The /api/usage quota poll opened the shared window: serve the stored
         // text (from a previous window) rather than hitting the provider again.
         if (cached?.text && !usageRefreshDue(false)) {
-          sendJson(res, 200, {
-            text: cached.text,
-            cachedAt: cached.ts,
-            nextRefreshIn: gateNextIn(),
-          });
+          sendCached(cached);
           return;
         }
       }

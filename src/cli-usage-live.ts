@@ -148,11 +148,11 @@ export function composeLiveFrame(s: LiveFrameState): string[] {
 export interface LiveUsageOptions {
   /**
    * Render the usage lines; `onFetch` reports progress. Returns the lines and,
-   * when the server owns the refresh clock (gateway running), `nextRefreshIn`:
-   * ms until the server refreshes again, so the countdown follows the server
-   * instead of a client-side interval.
+   * when the server owns the refresh clock (gateway running), `nextRefreshAt`:
+   * absolute epoch ms of the server's next refresh, so the countdown follows
+   * the server instead of a client-side interval and matches the dashboard.
    */
-  render: (force: boolean, onFetch: (name: string) => void, cols: number) => Promise<string[] | { lines: string[]; nextRefreshIn?: number }>;
+  render: (force: boolean, onFetch: (name: string) => void, cols: number) => Promise<string[] | { lines: string[]; nextRefreshAt?: number }>;
   /** Render the usage chart at a plot height; null when there is no history. */
   renderChart?: (cols: number, height: number) => Promise<string[] | null>;
   intervalMs: number;
@@ -216,10 +216,12 @@ export async function runUsageLive(opts: LiveUsageOptions): Promise<void> {
       st.body = Array.isArray(r) ? r : r.lines;
       st.updatedAt = Date.now();
       // Follow the server's refresh clock when it reports one (gateway
-      // running); otherwise fall back to the client-side interval. 0 means
-      // "due now" — poll again on the next tick.
-      const nextIn = Array.isArray(r) ? undefined : r.nextRefreshIn;
-      st.nextAt = nextIn != null ? Date.now() + nextIn : Date.now() + opts.intervalMs;
+      // running) — an absolute epoch time, so the countdown matches every
+      // other surface; otherwise fall back to the client-side interval. An
+      // already-past server time means "due now": the 1s tick polls again,
+      // and the server's in-flight gate keeps that cheap (cached response).
+      const nextAt = Array.isArray(r) ? undefined : r.nextRefreshAt;
+      st.nextAt = nextAt != null ? nextAt : Date.now() + opts.intervalMs;
     } catch (e: any) {
       st.error = String(e?.message || e).split('\n')[0];
       // A failed render must back off to the fallback interval, not retry

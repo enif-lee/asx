@@ -40,11 +40,12 @@ export async function fetchRemoteUsage(force = false): Promise<UsageRow[]> {
 }
 
 /**
- * `fetchRemoteUsage` plus the server's refresh clock: `nextRefreshIn` comes
- * from the `x-usage-refresh-in` header so callers (usage live) follow the
- * gateway's TTL instead of their own interval.
+ * `fetchRemoteUsage` plus the server's refresh clock: `nextRefreshAt` (absolute
+ * epoch ms) comes from the `x-usage-next-refresh-at` header so callers (usage
+ * live) follow the gateway's TTL instead of their own interval, and every
+ * surface shows the same countdown no matter when its poll landed.
  */
-export async function fetchRemoteUsageWithClock(clock: { nextRefreshIn?: number }): Promise<UsageRow[]> {
+export async function fetchRemoteUsageWithClock(clock: { nextRefreshAt?: number }): Promise<UsageRow[]> {
   const t = gatewayTarget();
   const key = gatewayClientKey();
   const headers: Record<string, string> = {};
@@ -54,9 +55,8 @@ export async function fetchRemoteUsageWithClock(clock: { nextRefreshIn?: number 
   if (!res.ok) throw new Error(`gateway GET /api/usage: HTTP ${res.status} ${text}`);
   let body: any = text;
   try { body = text ? JSON.parse(text) : {}; } catch {}
-  const v = Number(res.headers.get('x-usage-refresh-in'));
-  // 0 = due now; keep it so callers follow the server clock exactly.
-  if (Number.isFinite(v) && v >= 0) clock.nextRefreshIn = v;
+  const v = Number(res.headers.get('x-usage-next-refresh-at'));
+  if (Number.isFinite(v) && v > 0) clock.nextRefreshAt = v;
   return Array.isArray(body) ? body : body.rows || [];
 }
 

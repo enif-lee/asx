@@ -128,8 +128,8 @@ interface ListOpts {
   sink?: string[];
   /** Called with each account name before its usage is fetched. */
   onFetch?: (name: string) => void;
-  /** Receives the server's next-refresh hint (ms) when the gateway serves the usage. */
-  clock?: { nextRefreshIn?: number };
+  /** Receives the server's next-refresh time (absolute epoch ms) when the gateway serves the usage. */
+  clock?: { nextRefreshAt?: number };
 }
 
 /** Refetch live usage for one account: normalize lines, persist the quota
@@ -138,10 +138,11 @@ interface ListOpts {
  * Usage text through the gateway when it runs: it shares the refresh gate and
  * the rate-limit backoff with the dashboard poll. undefined = no gateway (read
  * the provider directly); null = backing off (show the last cached text).
- * `nextRefreshIn` (ms) is present when the server served from its TTL cache —
- * clients use it to follow the server's refresh clock.
+ * `nextRefreshAt` (absolute epoch ms, the same value /api/usage reports) is
+ * present when the server served from its TTL cache — clients use it so every
+ * surface shows the same countdown.
  */
-async function gatewayUsageText(accountName: string, force = false): Promise<{ text: string | null; backoffUntil?: number; nextRefreshIn?: number } | undefined> {
+async function gatewayUsageText(accountName: string, force = false): Promise<{ text: string | null; backoffUntil?: number; nextRefreshAt?: number } | undefined> {
   if (!isRemoteGateway() && !(await isGatewayRunning())) return undefined;
   try {
     return await gatewayApi(`/api/usage/text?account=${encodeURIComponent(accountName)}${force ? '&force=1' : ''}`);
@@ -152,10 +153,10 @@ async function gatewayUsageText(accountName: string, force = false): Promise<{ t
   }
 }
 
-async function fetchAccountUsage(provider: string, accountName: string, force = false, clock?: { nextRefreshIn?: number }): Promise<string> {
+async function fetchAccountUsage(provider: string, accountName: string, force = false, clock?: { nextRefreshAt?: number }): Promise<string> {
   try {
     const viaGateway = await gatewayUsageText(accountName, force);
-    if (clock && viaGateway?.nextRefreshIn != null) clock.nextRefreshIn = viaGateway.nextRefreshIn;
+    if (clock && viaGateway?.nextRefreshAt != null) clock.nextRefreshAt = viaGateway.nextRefreshAt;
     if (viaGateway && viaGateway.text == null) {
       const cached = await defaultUsageStore.getUsageText(accountName);
       const mins = viaGateway.backoffUntil ? Math.max(1, Math.ceil((viaGateway.backoffUntil - Date.now()) / 60000)) : 0;
@@ -695,9 +696,9 @@ usageCmd
     const compact = !opts.full;
     const render = async (force: boolean, onFetch: (name: string) => void, cols?: number) => {
       const sink: string[] = [];
-      const clock: { nextRefreshIn?: number } = {};
+      const clock: { nextRefreshAt?: number } = {};
       await runAccountList(provider, { usage: true, force, sink, onFetch, compact, cols, clock });
-      return { lines: sink, nextRefreshIn: clock.nextRefreshIn };
+      return { lines: sink, nextRefreshAt: clock.nextRefreshAt };
     };
     if (!process.stdout.isTTY || !process.stdin.isTTY) {
       const r = await render(false, () => {});

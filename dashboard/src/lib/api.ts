@@ -78,13 +78,13 @@ export async function fetchActiveAccounts(): Promise<Set<string>> {
 
 export interface UsageResponse {
   rows: UsageRow[];
-  /** Ms until the gateway's quota cache next refreshes (null when unknown). */
-  usageRefreshInMs: number | null;
+  /** Absolute epoch ms of the gateway's next quota refresh (null when unknown). */
+  usageRefreshAt: number | null;
 }
 
 export async function fetchUsage(force = false): Promise<UsageResponse> {
   const r = await apiFetch(force ? '/api/usage?refresh=1' : '/api/usage');
-  const refreshIn = Number(r.headers.get('x-usage-refresh-in'));
+  const refreshAt = Number(r.headers.get('x-usage-next-refresh-at'));
   const j = await r.json();
   let rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
   if (rows.length && !rows.every((row) => typeof row.totalTokens === 'number')) {
@@ -92,7 +92,7 @@ export async function fetchUsage(force = false): Promise<UsageResponse> {
     const tokens = new Map(stats.map((s) => [s.accountName, s.totalTokens || 0]));
     rows = rows.map((row) => ({ ...row, totalTokens: tokens.get(row.accountName) ?? 0 }));
   }
-  return { rows, usageRefreshInMs: Number.isFinite(refreshIn) && refreshIn > 0 ? refreshIn : null };
+  return { rows, usageRefreshAt: Number.isFinite(refreshAt) && refreshAt > 0 ? refreshAt : null };
 }
 
 export interface StatsSummaryDay {

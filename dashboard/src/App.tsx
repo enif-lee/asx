@@ -50,7 +50,9 @@ export function App() {
   const [familiesOpen, setFamiliesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [booting, setBooting] = useState(!cached);
+  // The server's own next-refresh time (epoch ms); every countdown follows it.
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
+  const [usageUpdating, setUsageUpdating] = useState(false);
   const [, setTick] = useState(0);
   const [activeAccounts, setActiveAccounts] = useState<Set<string>>(() => new Set());
   const [accountTokens, setAccountTokens] = useState<Record<string, { '5h'?: TokenWindow; daily?: TokenWindow; weekly?: TokenWindow }> | null>(null);
@@ -77,14 +79,16 @@ export function App() {
       return;
     }
     setError(null);
+    setUsageUpdating(true);
     try {
       const usage = await fetchUsage(force);
       setRows(usage.rows);
-      if (usage.usageRefreshInMs != null) setUsageRefreshAt(Date.now() + usage.usageRefreshInMs);
+      setUsageRefreshAt(usage.usageRefreshAt);
       remember({ rows: usage.rows });
     } catch (e) {
       console.error(e);
     } finally {
+      setUsageUpdating(false);
       setBooting(false);
     }
   }, [remember]);
@@ -223,9 +227,13 @@ export function App() {
     };
   }, [summary, rows, groups]);
 
-  const refreshRemaining = usagePoll.phase === 'idle'
-    ? Math.max(0, usagePoll.nextAt - Date.now())
-    : (usageRefreshAt != null ? Math.max(0, usageRefreshAt - Date.now()) : null);
+  // The countdown follows the server's clock — the same value the CLI (usage
+  // live) shows. Until the server reports one (fresh gateway, failed first
+  // poll — e.g. right after `asx restart`), fall back to when this dashboard
+  // will next poll, which is when it will learn the server time.
+  const refreshRemaining = usageRefreshAt != null
+    ? Math.max(0, usageRefreshAt - Date.now())
+    : Math.max(0, usagePoll.nextAt - Date.now());
 
   async function persistPolicy(next: RoutePriorityPolicy) {
     const saved = await saveRoutePriority(next);
@@ -401,10 +409,11 @@ export function App() {
           type="button"
           className="cursor-pointer tabular-nums transition-colors hover:text-foreground"
           data-testid="usage-refresh-in"
+          data-updating={usageUpdating ? 'true' : 'false'}
           title="Refresh usage now"
           onClick={() => usagePoll.pollNow(true)}
         >
-          {refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
+          {usageUpdating ? 'updating usage…' : refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
         </button>
       </footer>
     </div>
