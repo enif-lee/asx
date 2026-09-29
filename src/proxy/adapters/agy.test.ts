@@ -292,6 +292,9 @@ describe('Gemini tool converters', () => {
     // items:false becomes the generic-object fallback, but it IS present —
     // the API only requires the field to exist.
     expect(where.items.items).toEqual({ type: 'object' });
+    // bare array with no items field at all gets default { type: 'string' }
+    const bare = sanitizeGeminiSchema({ type: 'array', prefixItems: [{ type: 'number' }] });
+    expect(bare).toEqual({ type: 'array', items: { type: 'string' } });
     // arrays that already declare items are untouched
     const kept = sanitizeGeminiSchema({ type: 'array', items: { type: 'number' } });
     expect(kept).toEqual({ type: 'array', items: { type: 'number' } });
