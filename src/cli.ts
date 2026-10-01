@@ -135,14 +135,14 @@ interface ListOpts {
 /** Refetch live usage for one account: normalize lines, persist the quota
  * snapshot (history/chart source) and the 5-minute text cache. '' on failure. */
 /**
- * Usage text through the gateway when it runs: it shares the refresh gate and
- * the rate-limit backoff with the dashboard poll. undefined = no gateway (read
+ * Usage text through the gateway when it runs: it shares the per-account
+ * rate-limit backoff with the dashboard poll. undefined = no gateway (read
  * the provider directly); null = backing off (show the last cached text).
  * `nextRefreshAt` (absolute epoch ms, the same value /api/usage reports) is
  * present when the server served from its TTL cache — clients use it so every
  * surface shows the same countdown.
  */
-async function gatewayUsageText(accountName: string, force = false): Promise<{ text: string | null; backoffUntil?: number; nextRefreshAt?: number } | undefined> {
+async function gatewayUsageText(accountName: string, force = false): Promise<{ text: string | null; backoffUntil?: number; nextRefreshAt?: number; cachedAt?: number } | undefined> {
   if (!isRemoteGateway() && !(await isGatewayRunning())) return undefined;
   try {
     return await gatewayApi(`/api/usage/text?account=${encodeURIComponent(accountName)}${force ? '&force=1' : ''}`);
@@ -177,7 +177,10 @@ async function fetchAccountUsage(provider: string, accountName: string, force = 
     const qs = usage.split('\n')
       .map((l) => parseQuotaFromUsageText(l, nowMs))
       .filter((q): q is NonNullable<typeof q> => q != null);
-    if (qs.length || usage) {
+    // Don't write back a server-cached response (`cachedAt` present): the text
+    // was not fetched now, so re-saving it would re-stamp the cache and the
+    // history row as fresh, hiding the real fetch time.
+    if ((qs.length || usage) && viaGateway?.cachedAt == null) {
       await defaultUsageStore.saveUsage(accountName, provider, usage, qs, nowMs)
         .catch((e) => dlog(`[usage] save ${accountName}: ${e?.message || e}`));
     }
@@ -193,8 +196,7 @@ async function fetchAccountUsage(provider: string, accountName: string, force = 
  * refreshes only what is stale; without it, each stale account is refetched
  * here (which also records a fresh history row). */
 async function refreshStaleUsage(provider?: string, account?: string): Promise<void> {
-  if (isRemoteGateway()) return; // the remote gateway records its own snapshots
-  if (await isGatewayRunning()) {
+  if (isRemoteGateway() || await isGatewayRunning()) {
     await fetchRemoteUsage(false).catch(() => {});
     return;
   }

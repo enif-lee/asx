@@ -784,12 +784,11 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
     }
 
     // Usage text for `asx usage` (local and remote): the gateway fetches it, so
-    // it shares the refresh gate and backoff with the dashboard's quota poll
-    // instead of the CLI calling every provider on its own. It shares the SAME
-    // usageRefreshGate window as /api/usage — whichever endpoint opens the
-    // window, the other serves stored data until it expires — and non-forced
-    // reads inside the TTL come from the text cache: the server owns the
-    // refresh clock, not the polling client.
+    // it shares the per-account backoff with the dashboard's quota poll
+    // instead of the CLI calling every provider on its own. The text cache has
+    // its own TTL — it does NOT share the usageRefreshGate window: a quota
+    // refresh produces no text and a text fetch produces no quotas, so tying
+    // them to one clock just serves stale data of the other kind.
     if (req.method === 'GET' && urlPath === '/api/usage/text') {
       const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
       const name = q.get('account') || '';
@@ -816,12 +815,6 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           sendCached(cached);
           return;
         }
-        // The /api/usage quota poll opened the shared window: serve the stored
-        // text (from a previous window) rather than hitting the provider again.
-        if (cached?.text && !usageRefreshDue(false)) {
-          sendCached(cached);
-          return;
-        }
       }
       if (defaultUsageQuotaCache.backingOff(name)) {
         const st = defaultUsageQuotaCache.state(name);
@@ -840,12 +833,10 @@ export async function startGatewayServer(opts: GatewayServerOptions = {}): Promi
           return;
         }
         // Persist so the TTL gate above can serve repeat polls without the CLI
-        // having to write a snapshot back.
+        // having to write a snapshot back. A text fetch is not a quota
+        // refresh — it must not move usageRefreshGate, or /api/usage would go
+        // on serving quota rows older than the TTL.
         if (text) stats.setUsageText(name, acct.provider, text);
-        // This fetch opened the shared window: /api/usage now serves stored
-        // rows until it expires, so the two endpoints never run separate
-        // provider-refresh windows.
-        if (text) usageRefreshGate.lastDoneAt = Date.now();
         sendJson(res, 200, { text });
       } catch (e: any) {
         sendJson(res, 502, { error: e?.message || String(e) });
