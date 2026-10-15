@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { AccountCard } from '@/components/AccountCard';
+import { AccountList } from '@/components/AccountList';
 import { FamiliesPanel } from '@/components/FamiliesPanel';
 import { ModelCard } from '@/components/ModelCard';
 import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/SettingsPanel';
@@ -29,6 +29,7 @@ import {
   type UsageRow,
 } from '@/lib/api';
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
+import { sortByAccountOrder } from '../../src/gateway/account-order.js';
 import { loadSnapshot, saveSnapshot, type DashboardSnapshot } from '@/lib/snapshot';
 import { filterModelGroups } from '@/lib/search';
 import { useUsagePoll } from '@/lib/useUsagePoll';
@@ -64,6 +65,8 @@ export function App() {
     policy: cached?.policy ?? emptyPolicy,
     familyLabels: cached?.familyLabels ?? {},
   });
+  // Account reorder saves in flight, and when the last one settled (ms epoch).
+  const reorder = useRef({ pending: 0, settledAt: 0 });
 
   const remember = useCallback((patch: Partial<DashboardSnapshot>) => {
     snapRef.current = { ...snapRef.current, ...patch };
@@ -80,11 +83,16 @@ export function App() {
     }
     setError(null);
     setUsageUpdating(true);
+    const startedAt = Date.now();
     try {
       const usage = await fetchUsage(force);
-      setRows(usage.rows);
+      // A poll that started before a drag returns the old order; keep the dragged one.
+      const next = reorder.current.pending > 0 || reorder.current.settledAt >= startedAt
+        ? sortByAccountOrder(usage.rows, snapRef.current.rows.map((r) => r.accountName))
+        : usage.rows;
+      setRows(next);
       setUsageRefreshAt(usage.usageRefreshAt);
-      remember({ rows: usage.rows });
+      remember({ rows: next });
     } catch (e) {
       console.error(e);
     } finally {
@@ -163,11 +171,12 @@ export function App() {
 
   // Saves run one at a time; the UI updates first so quick toggles build on each other.
   const settingsQueue = useRef<Promise<unknown>>(Promise.resolve());
-  function onSettingsChange(patch: SettingsPatch) {
+  function onSettingsChange(patch: SettingsPatch): Promise<unknown> {
     setSettings((prev) => (prev ? mergeSettings(prev, patch) : prev));
     settingsQueue.current = settingsQueue.current.then(() => saveSettings(patch)
       .then((s) => { setSettings(s); setSettingsError(null); })
       .catch((e) => { setSettingsError(String(e?.message || e)); void loadSettings(); }));
+    return settingsQueue.current;
   }
 
   useEffect(() => {
@@ -253,6 +262,17 @@ export function App() {
     setPolicy(models.policy);
     setFamilyLabels(models.families);
     remember({ groups: models.groups, policy: models.policy, familyLabels: models.families });
+  }
+
+  function onReorderAccounts(names: string[]) {
+    const next = sortByAccountOrder(rows, names);
+    setRows(next);
+    remember({ rows: next });
+    reorder.current.pending += 1;
+    void onSettingsChange({ dashboard: { accountOrder: names } }).finally(() => {
+      reorder.current.pending -= 1;
+      reorder.current.settledAt = Date.now();
+    });
   }
 
   function onToggle(modelId: string, provider: string, family?: string) {
@@ -361,7 +381,7 @@ export function App() {
                 </EmptyHeader>
               </Empty>
             ) : (
-              rows.map((row) => <AccountCard key={row.accountName} row={row} active={activeAccounts.has(row.accountName)} tokens={accountTokens?.[row.accountName]} />)
+              <AccountList rows={rows} activeAccounts={activeAccounts} tokens={accountTokens} onReorder={onReorderAccounts} />
             )}
           </TabsContent>
           <TabsContent value="models" className="mt-0 flex flex-col gap-1.5">

@@ -319,7 +319,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         return 2
     }
 
-    /// Stable registration order up to the cap; beyond it, attention first.
+    /// Server (account list) order up to the cap; beyond it, attention first.
     static func orderedBars(_ bars: [BarState]) -> [BarState] {
         guard bars.count > maxBars else { return bars }
         return bars.sorted {

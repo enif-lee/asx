@@ -59,6 +59,15 @@ describe('gateway settings', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).menubar).toEqual({});
   });
 
+  it('saves and removes the account display order', () => {
+    expect(gatewaySettings().dashboard.accountOrder).toBeNull();
+    saveGatewaySettings({ dashboard: { accountOrder: ['b', 'a'] } });
+    expect(gatewaySettings().dashboard.accountOrder).toEqual(['b', 'a']);
+    saveGatewaySettings({ dashboard: { accountOrder: null } });
+    expect(gatewaySettings().dashboard.accountOrder).toBeNull();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).dashboard).toEqual({});
+  });
+
   it('rejects file-only keys and invalid values without writing', () => {
     expect(() => saveGatewaySettings({ apiKeys: ['x'] })).toThrow();
     expect(() => saveGatewaySettings({ routing: { weights: { a: 1 } } })).toThrow();
