@@ -11,6 +11,7 @@
 import { isContextOverflowMessage } from '../types.js';
 import { anthropicToolChoice, fitToolChoice, normalizeToolChoice } from '../tool-choice.js';
 import { createHash } from 'node:crypto';
+import { claudeStopReason } from '../finish-reason.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, CommonMessage, CommonToolCall, CommonToolDef, CommonPart, StreamCtx } from '../types.js';
 import { anthropicUsage, mergeUsage } from '../usage-events.js';
 import { resolveChoice } from '../models.js';
@@ -244,7 +245,7 @@ export const claudeAgent: AgentAdapter = {
       out += anthEvent('content_block_delta', { type: 'content_block_delta', index: ctx.textIndex, delta: { type: 'text_delta', text: '' } });
     }
     out += closeAny();
-    const stopReason = ctx.items!.length ? 'tool_use' : 'end_turn';
+    const stopReason = claudeStopReason(ev.type === 'done' ? ev.finishReason : undefined, ctx.items!.length > 0);
     // Real token counts from the backend (merged from its cumulative usage
     // reports). message_delta usage is additive to message_start's, so input
     // fields go on message_start (or zero when unknown) and only the output
@@ -304,7 +305,7 @@ export const claudeAgent: AgentAdapter = {
     if (resp.usage?.cached) usage.cache_read_input_tokens = resp.usage.cached;
     return {
       id: 'msg_asx', type: 'message', role: 'assistant', content,
-      stop_reason: (resp.toolCalls || []).length ? 'tool_use' : 'end_turn',
+      stop_reason: claudeStopReason(resp.finishReason, (resp.toolCalls || []).length > 0),
       usage,
       ...(resp.safeguardResults !== undefined ? { safeguard_results: resp.safeguardResults } : {}),
     };
@@ -567,15 +568,27 @@ export function isForcedToolChoiceUnsupported(status: number, errText: string | 
  */
 export function claudeInputSchema(schema: any): any {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return { type: 'object', properties: {} };
-  const key = ['oneOf', 'anyOf', 'allOf'].find((k) => Array.isArray(schema[k]));
   const out: any = { ...schema };
-  if (key) {
+  for (const key of ['oneOf', 'anyOf', 'allOf']) {
+    if (!Array.isArray(schema[key])) continue;
     const variants: any[] = schema[key].filter((v: any) => v && typeof v === 'object');
     delete out[key];
-    const props: Record<string, any> = { ...(schema.properties || {}) };
-    for (const v of variants) Object.assign(props, v.properties || {});
+    const props: Record<string, any> = { ...(out.properties || {}) };
+    const declarations = new Map<string, any[]>();
+    for (const v of variants) {
+      for (const [name, value] of Object.entries(v.properties || {})) {
+        const values = declarations.get(name) || [];
+        if (!values.some((entry) => JSON.stringify(entry) === JSON.stringify(value))) values.push(value);
+        declarations.set(name, values);
+      }
+    }
+    for (const [name, values] of declarations) {
+      const branch = values.length === 1 ? values[0] : { [key === 'allOf' ? 'allOf' : 'anyOf']: values };
+      // Root properties and separate root combinators are conjunctive.
+      props[name] = Object.hasOwn(props, name) ? { allOf: [props[name], branch] } : branch;
+    }
     const reqSets = variants.map((v) => new Set<string>(Array.isArray(v.required) ? v.required : []));
-    const base = new Set<string>(Array.isArray(schema.required) ? schema.required : []);
+    const base = new Set<string>(Array.isArray(out.required) ? out.required : []);
     let required: string[];
     if (key === 'allOf') required = [...new Set([...base, ...reqSets.flatMap((r) => [...r])])];
     else {
@@ -583,11 +596,11 @@ export function claudeInputSchema(schema: any): any {
       required = [...new Set([...base, ...common])];
     }
     out.properties = props;
-    if (required.length) out.required = required.filter((n) => n in props);
+    if (required.length) out.required = required;
     else delete out.required;
     if (key !== 'allOf' && variants.length > 1) {
       const shapes = variants.map((v, i) => v.title || v.description || `shape ${i + 1}: ${Object.keys(v.properties || {}).join(', ')}`);
-      out.description = [schema.description, `Accepts one of: ${shapes.join(' | ')}`].filter(Boolean).join('\n');
+      out.description = [out.description, `Accepts one of: ${shapes.join(' | ')}`].filter(Boolean).join('\n');
     }
   }
   out.type = 'object';
@@ -703,12 +716,14 @@ export const claudeBackend: BackendAdapter = {
     // input out of the client tool accumulator and pair query with results.
     const server = new Map<number, { id: string; name: string; json: string }>();
     const queries = new Map<string, string>();
+    let finishReason: string | undefined;
     return (block: string): CommonEvent[] => {
       const out: CommonEvent[] = [];
       const rest: string[] = [];
       for (const line of block.split('\n')) {
         if (!line.startsWith('data:')) { rest.push(line); continue; }
         let j: any; try { j = JSON.parse(line.slice(5).trim()); } catch { rest.push(line); continue; }
+        if (j.type === 'message_delta' && typeof j.delta?.stop_reason === 'string') finishReason = j.delta.stop_reason;
         const idx = j.index ?? 0;
         if (j.type === 'content_block_start' && j.content_block?.type === 'server_tool_use') {
           server.set(idx, { id: j.content_block.id || '', name: j.content_block.name || '', json: j.content_block.input && Object.keys(j.content_block.input).length ? JSON.stringify(j.content_block.input) : '' });
@@ -736,7 +751,8 @@ export const claudeBackend: BackendAdapter = {
         }
         rest.push(line);
       }
-      return rest.length ? [...out, ...claudeBackend.parseStreamChunk(rest.join('\n'))] : out;
+      const events = rest.length ? [...out, ...claudeBackend.parseStreamChunk(rest.join('\n'))] : out;
+      return events.map((event) => event.type === 'done' && finishReason ? { ...event, finishReason } : event);
     };
   },
   parseStreamChunk(block: string): CommonEvent[] {

@@ -111,7 +111,8 @@ describe('harness dummy auth + model catalog (shipped inject)', () => {
           expect(String(json.authMethod || json.apiKeySource || '')).toMatch(/api_key|ANTHROPIC_API_KEY|oauth/i);
         } else if (harness === 'codex') {
           const auth = await spawnCapture(bin!, ['login', 'status'], env);
-          expect(auth.out).toMatch(/logged in/i);
+          expect(auth.code).toBe(0);
+          expect(auth.out).toMatch(/logged in|API key configured/i);
           expect(auth.out).not.toMatch(/^Not logged in$/m);
           const models = await spawnCapture(bin!, ['debug', 'models'], env, 30_000);
           expect(models.code).toBe(0);

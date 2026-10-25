@@ -50,6 +50,43 @@ describe('COMMON tool_choice', () => {
 });
 
 describe('Claude input_schema unions', () => {
+  it('keeps conflicting property declarations from every union branch', () => {
+    const schema = { anyOf: [
+      { type: 'object', properties: { kind: { const: 'text' }, value: { type: 'string' } }, required: ['kind', 'value'] },
+      { type: 'object', properties: { kind: { const: 'count' }, value: { type: 'integer' } }, required: ['kind', 'value'] },
+    ] };
+    const out = claudeInputSchema(schema);
+    expect(out.properties.kind).toEqual({ anyOf: [{ const: 'text' }, { const: 'count' }] });
+    expect(out.properties.value).toEqual({ anyOf: [{ type: 'string' }, { type: 'integer' }] });
+    expect(out.required).toEqual(['kind', 'value']);
+    expect(schema.anyOf).toHaveLength(2);
+  });
+
+  it('folds every root combinator and retains conjunctive property constraints', () => {
+    const out = claudeInputSchema({
+      allOf: [
+        { properties: { count: { type: 'integer', minimum: 0 } }, required: ['count'] },
+        { properties: { count: { type: 'integer', maximum: 5 } } },
+      ],
+      anyOf: [{ properties: { label: { type: 'string' } } }, { properties: { other: { type: 'boolean' } } }],
+    });
+    expect(out).not.toHaveProperty('allOf');
+    expect(out).not.toHaveProperty('anyOf');
+    expect(out.properties.count).toEqual({ allOf: [{ type: 'integer', minimum: 0 }, { type: 'integer', maximum: 5 }] });
+    expect(out.required).toEqual(['count']);
+    expect(out.properties.label).toEqual({ type: 'string' });
+  });
+
+  it('keeps root requirements whose properties are declared by a later combinator', () => {
+    const out = claudeInputSchema({
+      required: ['x'],
+      anyOf: [{ properties: { a: { type: 'string' } } }, { properties: { b: { type: 'string' } } }],
+      allOf: [{ properties: { x: { type: 'integer' } } }],
+    });
+    expect(out.required).toEqual(['x']);
+    expect(out.properties.x).toEqual({ type: 'integer' });
+  });
+
   it('merges top-level oneOf/anyOf into one object schema', () => {
     const s = claudeInputSchema({
       oneOf: [

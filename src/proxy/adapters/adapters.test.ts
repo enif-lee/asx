@@ -236,7 +236,7 @@ describe('codex backend (Responses wire)', () => {
     ].join('\n'));
     expect(evs).toEqual([
       { type: 'thinking_delta', text: 'thought' },
-      { type: 'done', finishReason: 'stop' },
+      { type: 'done', finishReason: 'max_output_tokens' },
     ]);
     // Non-reasoning non-function items are ignored without breaking the stream.
     const others = codexBackend.parseStreamChunk(

@@ -132,6 +132,7 @@ export type CommonEvent =
   | { type: 'web_search'; id: string; query: string; results: WebSearchResult[] }
   // Anthropic auto-mode classifier verdicts (message_delta.delta.safeguard_results).
   | { type: 'safeguard_results'; results: unknown }
+  // Native backend reason, translated by each agent (limits/refusals are not normal stops).
   | { type: 'done'; finishReason?: string }
   | { type: 'error'; message: string };
 

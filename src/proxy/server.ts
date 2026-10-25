@@ -9,6 +9,8 @@ import { wireFamilyForPath, wireFamilyForProvider, sameWireFamily } from './wire
 import { rewritePassthrough, pipeUpstreamResponse } from './passthrough.js';
 import { providerFetch, upstreamDispatcher } from './http-transport.js';
 import { dlog } from '../utils/log.js';
+import { isContextOverflowMessage } from './types.js';
+import { upstreamErrorResponse } from './upstream-error.js';
 
 // Short-lived in-process proxy for one exec session.
 //   agent wire ─[agent.parseRequest]─▶ COMMON ─[backend.buildRequest]─▶ upstream
@@ -256,22 +258,32 @@ export async function startProxy(options: ProxyStartOptions): Promise<ProxyHandl
         // Agent wanted non-stream; backend still streams — accumulate, then format once.
         let text = '';
         let finishReason: string | undefined;
+        let lastError = '';
         const tools = toolAccumulator(common.tools);
         try {
           await forEachUpstreamEvent(upstreamRes.body, backend, (ev) => {
             if (ev.type === 'safeguard_results') { ctx.safeguardResults = ev.results; return; }
             if (ev.type === 'text') text += ev.text;
+            else if (ev.type === 'error') { lastError = ev.message || 'upstream stream failed'; text += lastError; }
             else if (ev.type === 'tool_call_delta') tools.push(ev);
             else if (ev.type === 'done') finishReason = ev.finishReason;
           }, { isCancelled: () => clientClosed });
         } catch (streamErr: any) {
           if (clientClosed) return;
           dlog(`[asx-proxy] stream error (non-stream mode): ${streamErr?.message || streamErr}`);
-          text += `\n[asx-proxy] stream interrupted: ${streamErr?.message || 'connection lost'}`;
+          lastError = `stream interrupted: ${streamErr?.message || 'connection lost'}`;
+          text += `\n[asx-proxy] ${lastError}`;
         } finally {
           try { await upstreamRes.body?.cancel(); } catch {}
         }
         const toolCalls = tools.list().map((t) => ({ id: t.id, name: t.name, arguments: t.arguments }));
+        if (clientClosed) return;
+        if (lastError && !toolCalls.length) {
+          const { status, body } = upstreamErrorResponse(sourceFamily, isContextOverflowMessage(lastError) ? 400 : 502, `[asx-proxy] ${lastError}`);
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(body));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(agent.formatResponse({ text, toolCalls, finishReason, ...(ctx.safeguardResults !== undefined ? { safeguardResults: ctx.safeguardResults } : {}) }, common)));
       }

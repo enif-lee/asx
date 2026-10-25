@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isContextOverflowMessage } from '../types.js';
+import { geminiFinishReason } from '../finish-reason.js';
 import { fitToolChoice, geminiToolConfig } from '../tool-choice.js';
 import type { AgentAdapter, BackendAdapter, CommonRequest, CommonEvent, CommonResponse, StreamCtx, CommonMessage, CommonPart, CommonToolDef } from '../types.js';
 import { geminiUsage } from '../usage-events.js';
@@ -410,7 +411,7 @@ export const agyAgent: AgentAdapter = {
     }
 
     if (ev.type === 'done') {
-      const reason = ctx.items.length ? 'STOP' : (ev.finishReason === 'length' ? 'MAX_TOKENS' : 'STOP');
+      const reason = geminiFinishReason(ev.finishReason);
       return sse({
         candidates: [{
           finishReason: reason,
@@ -467,7 +468,7 @@ export const agyAgent: AgentAdapter = {
           role: 'model',
           parts: parts.length ? parts : [{ text: '' }],
         },
-        finishReason: resp.finishReason || 'STOP',
+        finishReason: geminiFinishReason(resp.finishReason),
       }],
     };
   },
@@ -576,6 +577,16 @@ export const agyBackend: BackendAdapter = {
       if (u) out.push({ type: 'usage', usage: u });
 
       const cand = j.candidates?.[0];
+      const blockReason = j.promptFeedback?.blockReason;
+      if (!j.candidates?.length && typeof blockReason === 'string' && blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+        const detail = j.promptFeedback.blockReasonMessage;
+        out.push({ type: 'error', message: `Gemini blocked the prompt: ${blockReason}${detail ? ` - ${detail}` : ''}` });
+        continue;
+      }
+      if (j.error) {
+        out.push({ type: 'error', message: j.error.message || 'Gemini upstream error' });
+        continue;
+      }
       const parts = cand?.content?.parts;
       if (Array.isArray(parts)) {
         for (const p of parts) {
@@ -612,7 +623,9 @@ export const agyBackend: BackendAdapter = {
       }
 
       if (cand?.finishReason) {
-        out.push({ type: 'done', finishReason: cand.finishReason });
+        out.push(cand.finishReason === 'MALFORMED_FUNCTION_CALL'
+          ? { type: 'error', message: 'Gemini response finished with MALFORMED_FUNCTION_CALL' }
+          : { type: 'done', finishReason: cand.finishReason });
       }
     }
     return out;

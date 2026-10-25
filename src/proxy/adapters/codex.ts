@@ -9,6 +9,7 @@
 //        response.output_item.added/done {item:{type:function_call,...}},
 //        response.function_call_arguments.delta {delta}, response.completed.
 import { isContextOverflowMessage } from '../types.js';
+import { responsesTerminal } from '../finish-reason.js';
 import { claudeUuidFromSeed } from './claude.js';
 import { fitToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { randomUUID, createHash } from 'node:crypto';
@@ -330,7 +331,7 @@ export const codexBackend: BackendAdapter = {
         if (text) out.push({ type: 'thinking_delta', text });
       } else if (j.type === 'response.completed' || j.type === 'response.incomplete') {
         // response.incomplete (e.g. max_output_tokens) still ends the stream.
-        out.push({ type: 'done', finishReason: 'stop' });
+        out.push({ type: 'done', finishReason: j.type === 'response.incomplete' ? j.response?.incomplete_details?.reason || 'incomplete' : 'stop' });
       } else if (j.type === 'response.failed' || j.type === 'error') {
         out.push({ type: 'error', message: j.response?.error?.message || j.message || 'codex error' });
       }
@@ -635,7 +636,9 @@ export const codexAgent: AgentAdapter = {
     }
     if (!ctx.textOpen && !ctx.items!.length) out += openText();
     out += closeText();
-    return out + resp('response.completed', { type: 'response.completed', response: { id: ctx.id, object: 'response', status: 'completed', model: ctx.model, output: ctx.items } });
+    const terminal = responsesTerminal(ev.type === 'done' ? ev.finishReason : undefined);
+    const type = terminal.status === 'incomplete' ? 'response.incomplete' : 'response.completed';
+    return out + resp(type, { type, response: { id: ctx.id, object: 'response', ...terminal, model: ctx.model, output: ctx.items } });
   },
 
   formatResponse(resp: CommonResponse, req: CommonRequest) {
@@ -651,7 +654,7 @@ export const codexAgent: AgentAdapter = {
       output.push({ id: 'fc_' + tc.id, type: 'function_call', call_id: tc.id, name, ...(namespace ? { namespace } : {}), arguments: tc.arguments || '{}' });
     }
     if (!output.length) output.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] });
-    return { id: 'resp_asx', object: 'response', status: 'completed', output };
+    return { id: 'resp_asx', object: 'response', ...responsesTerminal(resp.finishReason), output };
   },
 
   // Codex 0.142.x deserializes GET /models into { models: ModelInfo[] } where ModelInfo has many

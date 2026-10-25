@@ -5,6 +5,7 @@
 //   stream response: strict chat.completion.chunk (id/object/created/model/choices required),
 //   terminated by `data: [DONE]`. Tool calls stream as delta.tool_calls[] and finish_reason=tool_calls.
 import { isContextOverflowMessage } from '../types.js';
+import { chatFinishReason } from '../finish-reason.js';
 import { chatToolChoice, fitToolChoice, normalizeToolChoice, responsesToolChoice } from '../tool-choice.js';
 import { codexBackend, messagesToInput } from './codex.js';
 import { crossWireFunctionTool } from '../native-tools.js';
@@ -69,7 +70,7 @@ export const grokAgent: AgentAdapter = {
       return `data: ${JSON.stringify({ error: { message: `[asx-gateway] ${ev.message}`, type, code: overflow ? 'context_length_exceeded' : type } })}\n\n`;
     }
     if (ev.type === 'done') {
-      const reason = ctx.items!.length ? 'tool_calls' : (ev.finishReason || 'stop');
+      const reason = chatFinishReason(ev.finishReason, ctx.items!.length > 0);
       // Grok TUI: "The model returned no content. Empty response" when a
       // completion has reasoning_content / finish but no `content` (title,
       // recap, prompt-suggest, or thinking-only turns).
@@ -93,7 +94,7 @@ export const grokAgent: AgentAdapter = {
     }
     return {
       id: 'chatcmpl-asx', object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: req.model,
-      choices: [{ index: 0, message, finish_reason: resp.toolCalls?.length ? 'tool_calls' : (resp.finishReason || 'stop') }],
+      choices: [{ index: 0, message, finish_reason: chatFinishReason(resp.finishReason, !!resp.toolCalls?.length) }],
     };
   },
   // OpenAI Chat Completions GET /v1/models shape (grok's picker).
