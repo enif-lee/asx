@@ -208,6 +208,14 @@ npx vite-node scripts/verify-superset-harnesses.mjs [--auth]
 
 Developer guides: [Architecture](ARCHITECTURE.md) · [Proxy protocol](docs/PROXY_PROTOCOL.md) · [Adding an Agent or Provider](docs/ADDING_AGENT_OR_PROVIDER.md) · [Provider implementations](docs/providers/README.md) · [Capability matrix](docs/PROVIDER_MATRIX.md)
 
+Experimental macOS desktop launch: `asx codex --desktop` starts an installed
+`Codex.app` from `/Applications` or `~/Applications` with the gateway environment
+and a separate Electron user-data directory for each launch. The terminal stays
+attached until the app exits, then removes that directory and ends the gateway
+session. Tokens are inherited through the process environment, not command arguments.
+This path still needs a real-app connection and shutdown check before release.
+Claude Desktop, CLI desktop launchers, and `--desktop --bypass` are not supported.
+
 Release:
 
 ```bash

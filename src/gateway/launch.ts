@@ -10,9 +10,11 @@ import { defaultHarnessProfile } from './models.js';
 import { gatewayTarget } from '../client/target.js';
 import { gatewayClientKey } from './gateway-config.js';
 import { buildLaunchPlan, type LaunchPlan } from './launch-plan.js';
+import { resolveDesktopLaunch } from '../desktop-launcher.js';
 
 export interface LaunchGatewayOptions {
   bypass?: boolean;
+  desktop?: boolean;
   debug?: boolean;
   cwd?: string;
 }
@@ -284,7 +286,17 @@ export async function planHostAgentLaunch(
     installCursorAgentLocal?: InstallCursorAgentLocal;
   }
 ): Promise<HostAgentLaunchPlan> {
-  const { env, cleanup, plan } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
+  if (opts.desktop && opts.bypass) throw new Error('--desktop cannot be combined with --bypass.');
+  const { env, tempDir, cleanup, plan } = await setupAgentProxyEnv(frontend, backend, opts.gatewayUrl);
+  if (opts.desktop) {
+    try {
+      const desktop = resolveDesktopLaunch(frontend, args, path.join(tempDir, 'desktop-user-data'));
+      return { ...desktop, env, cwd: opts.cwd || process.cwd(), cleanup };
+    } catch (error) {
+      await cleanup();
+      throw error;
+    }
+  }
   const firstModel = plan.launchModels[0]?.id;
   if (isCursorFrontend(frontend) && !resolveCursorAgentLocal(env)) {
     try {

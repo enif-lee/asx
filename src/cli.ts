@@ -907,12 +907,15 @@ for (const name of harnessNames) {
     .allowExcessArguments(true)
     .helpOption(false)
     .option('-b, --bypass', 'Inject full-access bypass flags for this harness')
-    .action(async (opts: { bypass?: boolean }) => {
+    .option('--desktop', 'Launch Codex desktop on macOS through the gateway (experimental)')
+    .action(async (opts: { bypass?: boolean; desktop?: boolean }) => {
       const idx = process.argv.findIndex((a) => a === name || resolveHarnessId(a) === harness);
-      const rest = process.argv.slice(idx >= 0 ? idx + 1 : process.argv.length)
-        .filter((a) => a !== '-b' && a !== '--bypass');
+      const raw = process.argv.slice(idx >= 0 ? idx + 1 : process.argv.length);
+      const separator = raw.indexOf('--');
+      const rest = raw.filter((a, i) => a !== '-b' && a !== '--bypass'
+        && (a !== '--desktop' || (separator >= 0 && i > separator)));
       try {
-        const code = await launchHarness(harness, rest, { bypass: opts.bypass });
+        const code = await launchHarness(harness, rest, { bypass: opts.bypass, desktop: opts.desktop });
         process.exit(code);
       } catch (e: any) {
         console.error(chalk.red(e?.message || e));

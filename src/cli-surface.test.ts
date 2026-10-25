@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createAsxProgram } from './cli.js';
+import { launchHarness } from './gateway/launch.js';
 import {
   HARNESS_IDS,
   REMOVED_COMMANDS,
@@ -7,6 +8,8 @@ import {
   listProgramCommandNames,
   resolveHarnessId,
 } from './cli-surface.js';
+
+vi.mock('./gateway/launch.js', () => ({ launchHarness: vi.fn(async () => 0) }));
 
 describe('asx CLI surface', () => {
   const names = listProgramCommandNames(createAsxProgram());
@@ -76,5 +79,22 @@ describe('asx CLI surface', () => {
     expect(names).toContain('stop');
     expect(names).toContain('restart');
     expect(names).toContain('status');
+  });
+
+  it.each([
+    { args: ['--desktop', '.'], forwarded: ['.'], desktop: true },
+    { args: ['--', '--desktop'], forwarded: ['--', '--desktop'], desktop: undefined },
+  ])('handles the desktop flag and preserves literals after --: $args', async ({ args, forwarded, desktop }) => {
+    const argv = process.argv;
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      process.argv = ['node', 'asx', 'codex', ...args];
+      await createAsxProgram().parseAsync(process.argv);
+      expect(launchHarness).toHaveBeenLastCalledWith('codex', forwarded, { bypass: undefined, desktop });
+    } finally {
+      process.argv = argv;
+      exit.mockRestore();
+      vi.mocked(launchHarness).mockClear();
+    }
   });
 });
