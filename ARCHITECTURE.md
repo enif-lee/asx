@@ -598,6 +598,13 @@ A flat `function_call` named `multi_agent_v1` fails codex's tool registry lookup
 
 ### Proxy Robustness
 
+- COMMON retains native terminal reasons. Agent adapters translate token/context
+  limits and filtering into their own wire's terminal fields, including Responses
+  `response.incomplete`; Claude server-tool pauses retain `pause_turn`. Gemini
+  prompt blocks and malformed function-call finishes surface as errors. Both the
+  gateway and standalone non-stream proxy return wire errors before headers are
+  committed when no tool call survives an upstream error (the gateway also
+  retains responses carrying server-side search results).
 - Upstream calls retry transient failures (network errors, 408/429/5xx, provider
   `isRetryable` body signals) with exponential backoff + jitter. `Retry-After` is
   honored (capped at 30s). Auth/bad-request class statuses including **415**

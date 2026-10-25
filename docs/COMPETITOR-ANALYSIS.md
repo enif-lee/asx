@@ -3,6 +3,68 @@
 2026-09-16. Survey of projects that turn AI coding-tool subscriptions into
 API/backend services, and the resulting gap list for asx.
 
+## 2026-10-25 재검토
+
+asx 기준은 `main`의 `66075c5`이다. 기존 비교 대상의 현재 기본 브랜치와
+2026-09-16 이후 변경을 조회하고, CLIProxyAPI는 마지막 비교 기준 `2430354` 이후의
+추론 변환·executor 변경을 대조했다. 아래 SHA는 이번 조회의 고정점이며 자동 추적은 아니다.
+
+| 대상 | 확인한 기본 브랜치 HEAD | 이번 판단 |
+|---|---|---|
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/commit/bc0643405a1d0adf77dd0f109972ac3313d66397) | `bc0643405a` (2026-10-24) | 종료 사유와 Gemini 프롬프트 차단 처리 적용 |
+| [Quotio](https://github.com/nguyenphutrong/quotio/commit/210cdb00ad21dc8ceca551dc427a7fb5d1a6a664) | `210cdb00ad` (2026-10-23) | 최근 변경의 중심은 quota/UI/vault. proxy 통합 대상 아님 |
+| [star-cliproxy](https://github.com/starhunt/star-cliproxy/commit/796b648e2bd13fcd477eafc624b2e0cbb5bbea2b) | `796b648e2b` (2026-08-12) | 이전 조사 이후 기본 브랜치 변경 없음 |
+| [WindsurfAPI](https://github.com/dwgx/WindsurfAPI/commit/70f45c8f74387d74e924e37d449acefdf65cd971) | `70f45c8f74` (2026-10-25) | 이미지 전달·Claude의 context editing/deferred tools 변경 검토. 현재 범위에서는 보류 |
+| [oh-my-pi](https://github.com/can1357/oh-my-pi/commit/0b5c27ab24719c86a5986b95ee55f4e75bc1aaa0) | `0b5c27ab24` (2026-10-22) | Claude root union 도구 스키마의 속성 손실 수정 적용 |
+
+### 적용
+
+- **종료 의미 보존.** CLIProxyAPI의 [Gemini 종료 사유 수정](https://github.com/router-for-me/CLIProxyAPI/commit/3f5d3a161b0861f18c6fa1d101e9a0446448ad33),
+  [Claude 종료 사유 매핑](https://github.com/router-for-me/CLIProxyAPI/commit/aadb34f9161a7d4f1b5a3e30cd286452206d5188)을 대조했다.
+  asx는 Claude `message_delta.delta.stop_reason`을 무시하고, Codex의
+  `response.incomplete`도 `stop`으로 바꿨다. 이제 native 이유를 COMMON에 보존하고
+  각 agent가 `max_tokens` / `length` / `MAX_TOKENS` /
+  `response.incomplete`와 `incomplete_details`로 변환한다. 거부·콘텐츠 필터와
+  Claude `pause_turn`도 보존한다. 스트림과 비스트림 모두 적용하며, 제한 종료를
+  도구 호출 여부로 정상 종료로 덮어쓰지 않는다. 같은 wire의 passthrough는 그대로다.
+- **빈 성공 대신 명시적 오류.** 같은 Gemini upstream 수정에 맞춰
+  `promptFeedback.blockReason`(candidate가 없고 unspecified가 아닌 경우), SSE의
+  `error`, `MALFORMED_FUNCTION_CALL`을 COMMON 오류로 내보낸다. gateway뿐 아니라
+  standalone proxy의 비스트림 응답도 오류를 빈 HTTP 200으로 숨기지 않는다.
+  두 HTTP 경로는 기존 gateway 오류 포맷 함수를 공유한다.
+- **Claude union 스키마의 속성 보존.** oh-my-pi의 [root union 수정](https://github.com/can1357/oh-my-pi/commit/0d20eee217ab90c087baf48d9989207e7197f7fd)을 대조했다.
+  asx는 이미 root combinator folding이 있었지만 같은 이름의 속성을 마지막
+  분기로 덮어썼고, 첫 combinator만 제거했다. 이제 모든 root combinator를 접고,
+  서로 다른 속성 선언은 중첩 `anyOf` / `allOf`로 남기며 필수 속성을 보존한다.
+  이 변환은 여전히 손실 변환이며 union의 분기 간 상관관계까지 검증하지 않는다.
+- **설치된 Codex CLI 검사 호환.** 로컬 `codex-cli 0.164.0`은 dummy API key로
+  `login status`를 실행하면 종료 코드 0과 `API key configured`를 출력한다.
+  기존 `logged in` 전용 assertion은 변경 전 코드에서도 실패했다. 실제 provider
+  인증 성공으로 해석하지 않고, key 설정 여부를 검사하는 테스트가 두 문구와
+  성공 종료 코드를 확인하도록 고쳤다.
+
+### 보류·이미 충족
+
+- CLIProxyAPI의 [명시적 parallel_tool_calls=false 보존](https://github.com/router-for-me/CLIProxyAPI/commit/99d1698f7c59bd8bd694974486e45eaca7bf1879)은
+  asx의 Codex backend와 Claude `disable_parallel_tool_use` 변환에 이미 반영되어 있다.
+- CLIProxyAPI의 [Gemini $ref sibling 수정](https://github.com/router-for-me/CLIProxyAPI/commit/29150a2262b4e9d102986c7775d794c7122670a7)은
+  참조 해소·순환·팽창 예산을 포함하는 별도 작업이다. 현재 proto Schema sanitizer에
+  일부만 이식하면 제약을 잘못 합칠 수 있어 이번 변경에서는 다루지 않는다.
+- Quotio의 [stale quota/실패 표시](https://github.com/nguyenphutrong/quotio/commit/9dfaf803da77462e94f9bb7405af50cf01be959c)는
+  현재 asx의 quota cache/backoff/stale 표시에 대응한다. 호스트 credential 수집과
+  Quotio 통합은 vault-only 원칙 및 기존 비범위 결정을 유지한다.
+- WindsurfAPI의 [Claude context editing/deferred tools](https://github.com/dwgx/WindsurfAPI/commit/774f70fc1668cd74d3e7d1393dc427aa438afa12)는
+  지원하지 않는 편집 거절·도구 지연 로딩 정책을 포함한다. asx의 같은 wire 요청은
+  원문을 전달하지만 교차 wire에서 같은 의미를 지원하려면 COMMON 확장이 필요하다.
+  지원을 가장하는 필드 복사나 context 삭제는 추가하지 않았다.
+
+검증은 native SSE fixture, 임시 HTTP gateway/standalone proxy, 기존 전체 비-live
+테스트와 빌드로 한다. 실제 계정·유료 provider 호출 및 실행 중 vault 재시작을 수행하는
+live Docker 테스트는 별도 검증 대상이다. 종료 사유의 의미는
+[Anthropic 문서](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons),
+[Gemini API](https://ai.google.dev/api/generate-content),
+[Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)도 대조했다.
+
 ## Landscape
 
 | Project | Approach | Notes |
