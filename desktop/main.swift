@@ -135,7 +135,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             options: .userInitiatedAllowingIdleSystemSleep,
             reason: "Keep dashboard usage polling on schedule while the Mac is idle"
         )
-        let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollGatewayStatus() }
+        let statusTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            self?.pollGatewayStatus()
+            self?.fitPopoverToContent() // no-op unless the popover is open
+        }
         statusTimer.tolerance = 0.2
         RunLoop.main.add(statusTimer, forMode: .common)
         self.statusTimer = statusTimer
@@ -158,6 +161,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 
     // MARK: - Polling
+
+    /// Fit the popover to the Accounts tab's content height (accounts grow
+    /// it, few shrink it) instead of a fixed 810: the page measures its scroll
+    /// container and we clamp between a minimum and the screen height, so the
+    /// account list never scrolls until it can't fit the screen. Measured on
+    /// the Accounts tab only — other tabs keep whatever size it settled on.
+    func fitPopoverToContent() {
+        guard popover.isShown else { return }
+        let js = """
+        (() => {
+          const active = document.querySelector('[data-state="active"][role="tab"]');
+          if (!active || active.textContent.trim() !== 'Accounts') return null;
+          const sc = document.querySelector('.overflow-y-auto');
+          if (!sc) return document.body.scrollHeight;
+          const foot = document.querySelector('footer');
+          return Math.ceil(sc.getBoundingClientRect().top + window.scrollY
+            + sc.scrollHeight + (foot ? foot.offsetHeight : 0));
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self, self.popover.isShown, let h = result as? Double, h > 0 else { return }
+            let maxH = max(320.0, (NSScreen.main?.visibleFrame.height ?? 900) - 40)
+            let height = min(max(h, 320), maxH)
+            if abs(self.popover.contentSize.height - height) > 1 {
+                self.popover.contentSize = NSSize(width: 308, height: height)
+            }
+        }
+    }
 
     func pollGatewayStatus() {
         guard !pollInFlight, let url = URL(string: "\(gatewayBase())/healthz") else { return }
@@ -288,7 +319,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         return 2
     }
 
-    /// Stable registration order up to the cap; beyond it, attention first.
+    /// Server (account list) order up to the cap; beyond it, attention first.
     static func orderedBars(_ bars: [BarState]) -> [BarState] {
         guard bars.count > maxBars else { return bars }
         return bars.sorted {

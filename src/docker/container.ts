@@ -487,8 +487,20 @@ export async function ensureVaultRunning(
   if (plan === 'reuse') return;
 
   if (plan === 'restart') {
+    // Defer the reload while requests are in flight: a restart kills every
+    // live SSE stream ("Connection lost mid-response" in harness CLIs).
+    // The stale stamp stays, so the next asx command retries the reload.
+    const port = requestedPort;
+    const busy = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1500) })
+      .then((r) => r.json())
+      .then((j: any) => (j?.activity?.activeRequests ?? 0) > 0)
+      .catch(() => false);
+    if (busy && !process.env.ASX_FORCE_GATEWAY_RELOAD) {
+      console.log('Gateway code changed but requests are in flight — keeping the old code; the reload applies once idle.');
+      return;
+    }
     console.log('Reloading gateway (JS changed, vault image reused)...');
-    await execFileAsync('docker', ['restart', '-t', '2', containerName], { timeout: 15_000 });
+    await execFileAsync('docker', ['restart', '-t', '30', containerName], { timeout: 60_000 });
     writeLoadedCodeMs(latestCodeMs);
     return;
   }

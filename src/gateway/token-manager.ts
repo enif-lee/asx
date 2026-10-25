@@ -3,6 +3,8 @@ import { readVaultCredential } from '../docker/credentials.js';
 import { SingleFlight } from './single-flight.js';
 import { getAdapter } from '../providers/index.js';
 import { dlog } from '../utils/log.js';
+import { getGatewayConfig } from './gateway-config.js';
+import { sortByAccountOrder } from './account-order.js';
 
 export interface CachedCredential {
   accountName: string;
@@ -104,9 +106,8 @@ export class GatewayTokenManager {
       });
     }
 
-    // Dashboard + /api/accounts order: account alias alphabetical.
-    result.sort((a, b) => a.accountName.localeCompare(b.accountName));
-    return result;
+    // Dashboard + /api/accounts order: gateway.json dashboard.accountOrder, then alphabetical.
+    return sortByAccountOrder(result, getGatewayConfig().dashboard.accountOrder);
   }
 
   invalidate(accountName: string): void {

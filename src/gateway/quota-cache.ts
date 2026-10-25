@@ -52,20 +52,97 @@ function labelFromUsageText(text: string): string {
   return '';
 }
 
+/**
+ * A transient usage-fetch failure (429, 5xx, network): the cache keeps the
+ * last good quotas and backs off instead of clearing them. Adapters return []
+ * for "no credential / no data" and throw this for "try again later".
+ */
+export class QuotaFetchError extends Error {
+  constructor(message: string, readonly status = 0, readonly retryAfterMs?: number) {
+    super(message);
+  }
+}
+
+/** Retry-After header (seconds or an HTTP date) → ms, or undefined. */
+export function parseRetryAfter(v: string | null | undefined, now = Date.now()): number | undefined {
+  if (!v) return undefined;
+  const secs = Number(v);
+  if (Number.isFinite(secs) && secs >= 0) return secs * 1000;
+  const at = Date.parse(v);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+}
+
+/** Backoff after consecutive failures: Retry-After when given, else 1, 2, 4 … 30 min. */
+export function backoffMs(failures: number, retryAfterMs?: number): number {
+  if (retryAfterMs != null) return Math.min(60 * 60_000, Math.max(30_000, retryAfterMs));
+  return Math.min(30 * 60_000, 60_000 * 2 ** Math.max(0, failures - 1));
+}
+
+export interface QuotaState {
+  /** The quotas shown are from before a failed refresh. */
+  stale: boolean;
+  /** No provider call for this account before this time (ms epoch). */
+  backoffUntil?: number;
+  lastError?: string;
+}
+
 export type UsageFetchFn = (account: { accountName: string; provider: string }) => Promise<string>;
 export type QuotaFetchFn = (account: { accountName: string; provider: string }) => Promise<QuotaWindow[]>;
 
+interface Entry {
+  at: number;
+  quotas: QuotaWindow[];
+  stale?: boolean;
+  failures?: number;
+  backoffUntil?: number;
+  lastError?: string;
+}
+
 export class UsageQuotaCache {
-  private entries = new Map<string, { at: number; quotas: QuotaWindow[] }>();
+  private entries = new Map<string, Entry>();
+  // One provider call per account at a time: concurrent readers share it.
+  private inflight = new Map<string, Promise<QuotaWindow[]>>();
 
   constructor(
     private ttlMs = USAGE_CACHE_TTL_MS,
     private now: () => number = () => Date.now(),
   ) {}
 
+  /** Expire cached quotas (next read refetches); an active backoff survives. */
   invalidate(accountName?: string): void {
-    if (!accountName) this.entries.clear();
-    else this.entries.delete(accountName);
+    for (const [k, e] of this.entries) {
+      if (accountName && k !== accountName) continue;
+      if (e.backoffUntil != null && this.now() < e.backoffUntil) e.at = 0;
+      else this.entries.delete(k);
+    }
+  }
+
+  state(accountName: string): QuotaState {
+    const e = this.entries.get(accountName);
+    const backingOff = e?.backoffUntil != null && this.now() < e.backoffUntil;
+    return { stale: !!e?.stale, backoffUntil: backingOff ? e!.backoffUntil : undefined, lastError: e?.lastError };
+  }
+
+  /** In backoff after a failure: callers must not contact the provider yet. */
+  backingOff(accountName: string): boolean {
+    const until = this.entries.get(accountName)?.backoffUntil;
+    return until != null && this.now() < until;
+  }
+
+  /** Record a failure seen outside quotaFor* (e.g. the CLI's text fetch through the gateway). */
+  noteFailure(accountName: string, err: QuotaFetchError | Error): void {
+    const t = this.now();
+    const prev = this.entries.get(accountName);
+    const failures = (prev?.failures ?? 0) + 1;
+    const retryAfter = err instanceof QuotaFetchError ? err.retryAfterMs : undefined;
+    this.entries.set(accountName, {
+      at: prev?.at ?? 0,
+      quotas: prev?.quotas ?? [],
+      stale: !!prev?.quotas?.length,
+      failures,
+      backoffUntil: t + backoffMs(failures, retryAfter),
+      lastError: err.message,
+    });
   }
 
   peek(accountName: string): QuotaWindow[] | undefined {
@@ -80,7 +157,9 @@ export class UsageQuotaCache {
     const t = this.now();
     let min = Infinity;
     for (const e of this.entries.values()) {
-      min = Math.min(min, e.at + this.ttlMs - t);
+      // A failed entry refetches when its backoff ends, not at its old TTL.
+      const due = e.backoffUntil != null && e.backoffUntil > t ? e.backoffUntil : e.at + this.ttlMs;
+      min = Math.min(min, due - t);
     }
     return Number.isFinite(min) ? Math.max(0, min) : 0;
   }
@@ -90,20 +169,10 @@ export class UsageQuotaCache {
     fetchFn: UsageFetchFn,
     force = false,
   ): Promise<QuotaWindow[]> {
-    const key = account.accountName;
-    const hit = this.entries.get(key);
-    const t = this.now();
-    if (!force && hit && t - hit.at < this.ttlMs) return hit.quotas;
-    let quotas: QuotaWindow[] = [];
-    try {
-      const text = await fetchFn(account);
-      const q = parseQuotaFromUsageText(text, t);
-      quotas = q ? [q] : [];
-    } catch {
-      quotas = hit?.quotas ?? [];
-    }
-    this.entries.set(key, { at: t, quotas });
-    return quotas;
+    return this.load(account, async (acc) => {
+      const q = parseQuotaFromUsageText(await fetchFn(acc), this.now());
+      return q ? [q] : [];
+    }, force);
   }
 
   // Structured variant for adapters with getQuotas(): same TTL semantics,
@@ -113,18 +182,37 @@ export class UsageQuotaCache {
     fetchFn: QuotaFetchFn,
     force = false,
   ): Promise<QuotaWindow[]> {
+    return this.load(account, async (acc) => (await fetchFn(acc)) || [], force);
+  }
+
+  private load(
+    account: { accountName: string; provider: string },
+    fetchFn: QuotaFetchFn,
+    force: boolean,
+  ): Promise<QuotaWindow[]> {
     const key = account.accountName;
     const hit = this.entries.get(key);
     const t = this.now();
-    if (!force && hit && t - hit.at < this.ttlMs) return hit.quotas;
-    let quotas: QuotaWindow[] = [];
-    try {
-      quotas = (await fetchFn(account)) || [];
-    } catch {
-      quotas = hit?.quotas ?? [];
-    }
-    this.entries.set(key, { at: t, quotas });
-    return quotas;
+    if (!force && hit && t - hit.at < this.ttlMs) return Promise.resolve(hit.quotas);
+    // Even a forced refresh waits out a backoff: that is what the provider asked for.
+    if (hit?.backoffUntil != null && t < hit.backoffUntil) return Promise.resolve(hit.quotas);
+    const running = this.inflight.get(key);
+    if (running) return running;
+    const p = (async () => {
+      try {
+        const quotas = await fetchFn(account);
+        this.entries.set(key, { at: this.now(), quotas });
+        return quotas;
+      } catch (e: any) {
+        // Transient failure: keep the last good quotas (marked stale) and back off.
+        this.noteFailure(key, e instanceof Error ? e : new Error(String(e)));
+        return this.entries.get(key)!.quotas;
+      } finally {
+        this.inflight.delete(key);
+      }
+    })();
+    this.inflight.set(key, p);
+    return p;
   }
 }
 

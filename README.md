@@ -78,7 +78,7 @@ ASX includes a native macOS menubar app (`desktop/asx-menubar`) and an embedded 
 The icon shows one horizontal bar per registered account (up to six; Settings can limit it to picked accounts), each filled to its remaining quota in the provider's color — Claude terracotta, Codex/OpenAI emerald, Grok sky blue, Cursor lavender, Devin blue, Z.AI gold, Pi pink, Antigravity indigo — on a translucent gray track. An in-flight request loops its account's remaining block across the line and back around; a failed account flashes red for eight seconds, and an exhausted account stays solid red. With no accounts configured (or every account hidden in Settings) the icon becomes a circled asterisk; offline dims the bars with a minus badge. Hover for per-account quota and status. Animations respect macOS Reduce Motion.
 
 - **Gateway status**: Online/offline pill, request/account/model counters, and one-click reload.
-- **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times.
+- **Accounts**: One usage bar per quota window (used fill, level colors, dim pace estimate, bright over-pace segment) plus reset times. Drag a card to reorder the list; the order is saved to `gateway.json` (`dashboard.accountOrder`) and the menubar icon bars follow it (with more than six accounts the icon puts active and exhausted ones first). It is display only — routing still follows `accounts.json`. Accounts not in the order follow alphabetically.
 - **Models** (virtual models, `GET /v1/models`): Short labels (`$profile $name`) for Claude Code, Codex, Cursor Agent Local, and other tools. Model cards have an enable toggle; catalog entries older than six months default off.
 - **Settings**: Gateway target for this Mac (menubar app only: local Docker vault or a remote URL + keys, with a connection test). Pick the accounts the menubar icon shows, and edit the scalar `gateway.json` options (routing strategy, unknown-model status, session affinity, retry, cooldown, streaming) through `GET`/`PUT /api/settings`. `apiKeys`, `aliases`, `excludedModels`, `payload` and `routing.weights` stay file-only.
 - **Admin page** (`/dashboard/admin`, admin or manager key): a full-width web page with usage per API key, endpoint, model, account and harness (daily chart, errors, latency), one row per `asx <harness>` session (harness, profile, host, directory, requests, tokens, state, revoke), recent requests filterable by key, endpoint, status and session, and API key management for admins: create (the key is shown once), rename, change role, revoke. It refuses changes that would leave no admin key, or no key at all on an exposed gateway. Requests are attributed to the inbound key and endpoint from this version on; older rows show as "No key / not tracked".
@@ -107,7 +107,8 @@ Optional settings live in `~/Library/Application Support/asx/gateway.json`. The 
   "aliases": { "fast": ["gpt-5.5", "claude-sonnet-5"] },
   "excludedModels": { "*": ["*-preview"] },
   "payload": { "override": [{ "models": [{ "name": "claude-*" }], "params": { "max_tokens": 32000 } }] },
-  "menubar": { "accounts": ["ed.claude", "pg"] } // icon bars; unset = every account
+  "menubar": { "accounts": ["ed.claude", "pg"] }, // icon bars; unset = every account
+  "dashboard": { "accountOrder": ["pg", "ed.claude"] } // account list order (dashboard drag); unset = alphabetical
 }
 ```
 

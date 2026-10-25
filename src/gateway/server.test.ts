@@ -132,6 +132,42 @@ describe('Central Gateway Server', () => {
     expect(Array.isArray(stats)).toBe(true);
   });
 
+  it('serves per-account token rollups for 5h/daily/weekly', async () => {
+    const res = await fetch(`${gateway.url}/api/stats/tokens`);
+    expect(res.status).toBe(200);
+    const j: any = await res.json();
+    expect(j.now).toBeGreaterThan(0);
+    for (const w of ['5h', 'daily', 'weekly']) {
+      expect(typeof j.windows[w]).toBe('object');
+      for (const v of Object.values<any>(j.windows[w])) {
+        expect(v).toMatchObject({
+          requests: expect.any(Number),
+          input: expect.any(Number),
+          output: expect.any(Number),
+          cached: expect.any(Number),
+        });
+      }
+    }
+  });
+
+  it('drains in-flight requests before stop resolves', async () => {
+    const g2 = await startGatewayServer({ port: 0, host: '127.0.0.1' });
+    const url = `http://127.0.0.1:${(g2 as any).server.address().port}`;
+    try {
+      // A request that streams slowly: stop() must not cut it off.
+      const slow = fetch(`${url}/healthz`).then((r) => r.status);
+      await new Promise((r) => setTimeout(r, 50));
+      const stopping = g2.stop();
+      const status = await slow;
+      expect([200, 503]).toContain(status);
+      await stopping;
+      // After drain the port is closed.
+      await expect(fetch(`${url}/healthz`)).rejects.toThrow();
+    } finally {
+      await g2.stop().catch(() => {});
+    }
+  });
+
   it('serves a cached usage read without a refresh query', async () => {
     const res = await fetch(`${gateway.url}/api/usage?cached=1`);
     expect(res.status).toBe(200);

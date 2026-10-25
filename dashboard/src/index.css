@@ -85,4 +85,17 @@ input, textarea {
   border: 1px solid #2a2a2a;
   border-radius: 5px;
   padding: 8px 10px;
+  transition: border-color 150ms;
+}
+
+/* Accounts with a request in flight breathe in their provider color. */
+@keyframes active-breath {
+  0%, 100% {
+    border-color: color-mix(in srgb, var(--active-color, #2a2a2a) 35%, #2a2a2a);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--active-color, #666) 0%, transparent);
+  }
+  50% {
+    border-color: var(--active-color, #2a2a2a);
+    box-shadow: 0 0 6px 1px color-mix(in srgb, var(--active-color, #666) 55%, transparent);
+  }
 }

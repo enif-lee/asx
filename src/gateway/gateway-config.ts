@@ -86,6 +86,11 @@ export const gatewayConfigSchema = z.object({
   menubar: z.object({
     accounts: z.array(z.string()).optional(),
   }).passthrough().default({}),
+  // Account list display order (dashboard, menubar). Display only: routing
+  // follows accounts.json. Names not listed follow, alphabetically.
+  dashboard: z.object({
+    accountOrder: z.array(z.string()).optional(),
+  }).passthrough().default({}),
 }).passthrough();
 
 export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
@@ -200,6 +205,7 @@ const settingsPatchSchema = z.object({
     bootstrapRetries: z.number().int().nonnegative(),
   }).partial().strict(),
   menubar: z.object({ accounts: z.array(z.string()).nullable() }).partial().strict(),
+  dashboard: z.object({ accountOrder: z.array(z.string()).nullable() }).partial().strict(),
 }).partial().strict();
 
 export interface GatewaySettings {
@@ -208,6 +214,7 @@ export interface GatewaySettings {
   cooldown: GatewayConfig['cooldown'];
   streaming: GatewayConfig['streaming'];
   menubar: { accounts: string[] | null };
+  dashboard: { accountOrder: string[] | null };
 }
 
 export function gatewaySettings(cfg: GatewayConfig = getGatewayConfig()): GatewaySettings {
@@ -218,13 +225,15 @@ export function gatewaySettings(cfg: GatewayConfig = getGatewayConfig()): Gatewa
     cooldown: cfg.cooldown,
     streaming: cfg.streaming,
     menubar: { accounts: cfg.menubar.accounts ?? null },
+    dashboard: { accountOrder: cfg.dashboard.accountOrder ?? null },
   };
 }
 
 /**
  * Merge a dashboard settings patch into gateway.json. Keys outside the patch
  * (apiKeys, aliases, unknown fields) are kept as written. `menubar.accounts:
- * null` removes the list (every account shows). An unreadable file is left alone.
+ * null` removes the list (every account shows); `dashboard.accountOrder: null`
+ * removes the order (alphabetical). An unreadable file is left alone.
  */
 export function saveGatewaySettings(patch: unknown, file = gatewayConfigPath()): GatewaySettings {
   const parsed = settingsPatchSchema.safeParse(patch ?? {});
@@ -243,6 +252,10 @@ export function saveGatewaySettings(patch: unknown, file = gatewayConfigPath()):
   if (p.menubar && 'accounts' in p.menubar) {
     const { accounts: _old, ...rest } = section('menubar');
     raw.menubar = p.menubar.accounts == null ? rest : { ...rest, accounts: p.menubar.accounts };
+  }
+  if (p.dashboard && 'accountOrder' in p.dashboard) {
+    const { accountOrder: _old, ...rest } = section('dashboard');
+    raw.dashboard = p.dashboard.accountOrder == null ? rest : { ...rest, accountOrder: p.dashboard.accountOrder };
   }
   const cfg = parseGatewayConfig(raw);
   writeRawConfig(file, raw, mode);

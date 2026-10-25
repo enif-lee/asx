@@ -103,6 +103,13 @@ export function geminiContentsFromCommon(messages: CommonMessage[], opts: { pres
     if (m.role === "tool") {
       let responseObj: any = { output: m.content };
       try { responseObj = JSON.parse(m.content); } catch {}
+      // functionResponse.response must be a protobuf Struct (object). Tool
+      // output can parse to a scalar/array ("5", "0", "[...]") — wrap those,
+      // else Gemini rejects the request with "Invalid value at
+      // ... function_response.response ... google.protobuf.Struct".
+      if (responseObj === null || typeof responseObj !== 'object' || Array.isArray(responseObj)) {
+        responseObj = { output: responseObj };
+      }
       appendUserParts([{
         functionResponse: {
           name: m.toolName || m.toolCallId || "tool",
@@ -263,6 +270,10 @@ export function sanitizeGeminiSchema(node: any): any {
   // A node that lost every key (e.g. only $ref/additionalProperties) must still
   // be a valid Schema — fall back to a generic object.
   if (!Object.keys(out).length) out.type = 'object';
+  // The proto Schema requires `items` on every array type — a bare
+  // {type:'array'} (e.g. tuple arrays that only carried prefixItems, which the
+  // proto cannot express) is rejected with "items: missing field".
+  if (out.type === 'array' && !out.items) out.items = { type: 'string' };
   return out;
 }
 

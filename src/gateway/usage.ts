@@ -29,6 +29,10 @@ export interface UsageRow {
   totalTokens: number;
   windows: UsageWindowView[];
   na: boolean;
+  /** The last refresh failed (rate limit, server, network): windows are from before it. */
+  stale?: boolean;
+  /** No provider call before this time (ms epoch) — backing off after a failure. */
+  retryAt?: number;
 }
 
 /**

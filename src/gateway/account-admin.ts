@@ -7,6 +7,8 @@ import { readVaultCredential, writeVaultCredential } from '../docker/credentials
 import { ensureVaultUser, vaultUsernameForAccount } from '../docker/users.js';
 import { getAdapter } from '../providers/index.js';
 import { resolveVaultLoginPlan } from '../docker/vault-login.js';
+import { getGatewayConfig, saveGatewaySettings } from './gateway-config.js';
+import { dlog } from '../utils/log.js';
 
 const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -66,6 +68,14 @@ export function renameAccountByName(from: string, to: string): void {
   if (!NAME_RE.test(to)) throw new Error(`invalid account name: ${to}`);
   if (!getAccountByName(from)) throw new Error(`account ${from} not found`);
   renameAccount(from, to);
+  // Keep the renamed account's place in the display order. The rename already
+  // happened, so a gateway.json that can't be written must not fail it.
+  const order = getGatewayConfig().dashboard.accountOrder;
+  try {
+    if (order?.includes(from)) saveGatewaySettings({ dashboard: { accountOrder: order.map((n) => (n === from ? to : n)) } });
+  } catch (err: any) {
+    dlog(`[asx-gateway] rename ${from} → ${to}: account order not updated: ${err?.message || err}`);
+  }
 }
 
 export function removeAccountByName(name: string): boolean {

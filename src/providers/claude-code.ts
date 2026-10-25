@@ -3,6 +3,7 @@ import { writeVaultCredential } from '../docker/credentials.js';
 import type { ProviderAdapter } from './base.js';
 import { renderUsageBar, formatReset, elapsedFromEndAndWindow, toMs } from '../utils/bar.js';
 import { readVaultAccountCredential } from './vault-credential.js';
+import { parseRetryAfter, QuotaFetchError } from '../gateway/quota-cache.js';
 
 
 
@@ -54,8 +55,33 @@ function parseClaudeOAuth(raw: string): any | null {
   }
 }
 
-async function fetchOAuthUsage(token: string): Promise<{ status: number; data: any | null; retryAfter?: string | null }> {
-  return fetchAnthropicJson('/api/oauth/usage', token);
+type OAuthUsageResult = { status: number; data: any | null; retryAfter?: string | null };
+// /api/oauth/usage rate-limits hard. The text view (getUsage) and the quota
+// windows (getQuotas) both read it, so share one call per token and remember
+// a 429 until its Retry-After (else 60s) instead of asking again.
+const oauthUsageInflight = new Map<string, Promise<OAuthUsageResult>>();
+const oauthUsageRateLimited = new Map<string, number>();
+
+/** Tests: forget remembered rate limits and in-flight calls. */
+export function resetOAuthUsageState(): void {
+  oauthUsageInflight.clear();
+  oauthUsageRateLimited.clear();
+}
+
+async function fetchOAuthUsage(token: string): Promise<OAuthUsageResult> {
+  const until = oauthUsageRateLimited.get(token);
+  if (until != null && Date.now() < until) {
+    return { status: 429, data: null, retryAfter: String(Math.ceil((until - Date.now()) / 1000)) };
+  }
+  const running = oauthUsageInflight.get(token);
+  if (running) return running;
+  const p = fetchAnthropicJson('/api/oauth/usage', token).then((r) => {
+    if (r.status === 429) oauthUsageRateLimited.set(token, Date.now() + (parseRetryAfter(r.retryAfter) ?? 60_000));
+    else oauthUsageRateLimited.delete(token);
+    return r;
+  }).finally(() => oauthUsageInflight.delete(token));
+  oauthUsageInflight.set(token, p);
+  return p;
 }
 
 async function fetchAnthropicJson(path: string, token: string): Promise<{ status: number; data: any | null; retryAfter?: string | null }> {
@@ -71,7 +97,7 @@ async function fetchAnthropicJson(path: string, token: string): Promise<{ status
     'User-Agent': 'claude-code/2.1.69',
   };
   try {
-    const res = await fetch(`https://api.anthropic.com${path}`, { headers });
+    const res = await fetch(`https://api.anthropic.com${path}`, { headers, signal: AbortSignal.timeout(15_000) });
     if (!res.ok) return { status: res.status, data: null, retryAfter: res.headers.get('retry-after') };
     return { status: res.status, data: await res.json(), retryAfter: res.headers.get('retry-after') };
   } catch {
@@ -343,13 +369,12 @@ export const claudeCodeAdapter: ProviderAdapter = {
     if (!raw) return [];
     const token = getClaudeCodeOAuthToken(raw);
     if (!token) return [];
-    let usage: any = null;
-    try {
-      const res = await fetchOAuthUsage(token);
-      usage = res.data;
-    } catch {
-      return [];
+    const res = await fetchOAuthUsage(token);
+    // Transient (rate limit, server, network): the gateway keeps the last quotas and backs off.
+    if (res.status === 429 || res.status === 0 || res.status >= 500) {
+      throw new QuotaFetchError(`claude usage HTTP ${res.status || 'network error'}`, res.status, parseRetryAfter(res.retryAfter));
     }
+    const usage = res.data;
     if (!usage) return [];
     // Same order as the text view: 5h, 7d, Sonnet, scoped models, Extra spend.
     return parseClaudeOauthUsage(usage).map((w) => ({

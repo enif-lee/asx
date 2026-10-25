@@ -217,6 +217,7 @@ export interface StreamCtx {
   customTools?: Set<string>; // tool names declared as codex custom/freeform — emit custom_tool_call
   webSearches?: number;      // web_search result blocks already emitted (Anthropic agent)
   safeguardResults?: unknown; // Anthropic auto-mode verdicts to put on the final message_delta
+  usageAcc?: CommonUsage;    // merged token usage from backend `usage` events (agents put it on the final frame)
 }
 
 export interface ProxyStartOptions {

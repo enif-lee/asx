@@ -4,13 +4,15 @@ import { Button } from '@/components/ui/button';
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { AccountCard } from '@/components/AccountCard';
+import { AccountList } from '@/components/AccountList';
 import { FamiliesPanel } from '@/components/FamiliesPanel';
 import { ModelCard } from '@/components/ModelCard';
 import { SettingsPanel, mergeSettings, type SettingsPatch } from '@/components/SettingsPanel';
 import { GatewayConnection } from '@/components/GatewayConnection';
 import { Sparkline } from '@/components/Sparkline';
 import {
+  fetchAccountTokens,
+  fetchActiveAccounts,
   fetchHealth,
   fetchModelGroups,
   fetchSettings,
@@ -23,14 +25,17 @@ import {
   type GatewaySettings,
   type RoutePriorityPolicy,
   type StatsSummary,
+  type TokenWindow,
   type UsageRow,
 } from '@/lib/api';
 import { setModelEnabled, toggleModelBackend } from '@/lib/priority';
+import { sortByAccountOrder } from '../../src/gateway/account-order.js';
 import { loadSnapshot, saveSnapshot, type DashboardSnapshot } from '@/lib/snapshot';
 import { filterModelGroups } from '@/lib/search';
 import { useUsagePoll } from '@/lib/useUsagePoll';
 import { formatCompactCount } from '@/lib/utils';
 
+const ACTIVE_ACCOUNTS_POLL_MS = 2_000;
 const emptyPolicy: RoutePriorityPolicy = { enabled: true, families: {}, models: {}, catalog: {} };
 
 export function App() {
@@ -46,8 +51,12 @@ export function App() {
   const [familiesOpen, setFamiliesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [booting, setBooting] = useState(!cached);
+  // The server's own next-refresh time (epoch ms); every countdown follows it.
   const [usageRefreshAt, setUsageRefreshAt] = useState<number | null>(null);
+  const [usageUpdating, setUsageUpdating] = useState(false);
   const [, setTick] = useState(0);
+  const [activeAccounts, setActiveAccounts] = useState<Set<string>>(() => new Set());
+  const [accountTokens, setAccountTokens] = useState<Record<string, { '5h'?: TokenWindow; daily?: TokenWindow; weekly?: TokenWindow }> | null>(null);
   const [settings, setSettings] = useState<GatewaySettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const snapRef = useRef<DashboardSnapshot>({
@@ -56,6 +65,8 @@ export function App() {
     policy: cached?.policy ?? emptyPolicy,
     familyLabels: cached?.familyLabels ?? {},
   });
+  // Account reorder saves in flight, and when the last one settled (ms epoch).
+  const reorder = useRef({ pending: 0, settledAt: 0 });
 
   const remember = useCallback((patch: Partial<DashboardSnapshot>) => {
     snapRef.current = { ...snapRef.current, ...patch };
@@ -71,17 +82,56 @@ export function App() {
       return;
     }
     setError(null);
+    setUsageUpdating(true);
+    const startedAt = Date.now();
     try {
       const usage = await fetchUsage(force);
-      setRows(usage.rows);
-      if (usage.usageRefreshInMs != null) setUsageRefreshAt(Date.now() + usage.usageRefreshInMs);
-      remember({ rows: usage.rows });
+      // A poll that started before a drag returns the old order; keep the dragged one.
+      const next = reorder.current.pending > 0 || reorder.current.settledAt >= startedAt
+        ? sortByAccountOrder(usage.rows, snapRef.current.rows.map((r) => r.accountName))
+        : usage.rows;
+      setRows(next);
+      setUsageRefreshAt(usage.usageRefreshAt);
+      remember({ rows: next });
     } catch (e) {
       console.error(e);
     } finally {
+      setUsageUpdating(false);
       setBooting(false);
     }
   }, [remember]);
+
+  // In-flight requests last seconds, so this polls far faster than usage.
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      if (document.hidden) return;
+      const next = await fetchActiveAccounts();
+      if (!alive) return;
+      setActiveAccounts((prev) => (prev.size === next.size && [...next].every((a) => prev.has(a)) ? prev : next));
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), ACTIVE_ACCOUNTS_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+
+  // Token rollups (cache hit, in/out) per account; slow-moving, 30s is plenty.
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      if (document.hidden) return;
+      const t = await fetchAccountTokens();
+      if (!alive || !t) return;
+      setAccountTokens((prev) => {
+        const next = { '5h': t.windows['5h'], daily: t.windows.daily, weekly: t.windows.weekly };
+        if (prev && JSON.stringify(prev) === JSON.stringify(next)) return prev;
+        return next;
+      });
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), 30_000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
 
   const refreshModels = useCallback(async () => {
     const ok = await fetchHealth();
@@ -121,11 +171,12 @@ export function App() {
 
   // Saves run one at a time; the UI updates first so quick toggles build on each other.
   const settingsQueue = useRef<Promise<unknown>>(Promise.resolve());
-  function onSettingsChange(patch: SettingsPatch) {
+  function onSettingsChange(patch: SettingsPatch): Promise<unknown> {
     setSettings((prev) => (prev ? mergeSettings(prev, patch) : prev));
     settingsQueue.current = settingsQueue.current.then(() => saveSettings(patch)
       .then((s) => { setSettings(s); setSettingsError(null); })
       .catch((e) => { setSettingsError(String(e?.message || e)); void loadSettings(); }));
+    return settingsQueue.current;
   }
 
   useEffect(() => {
@@ -185,9 +236,13 @@ export function App() {
     };
   }, [summary, rows, groups]);
 
-  const refreshRemaining = usagePoll.phase === 'idle'
-    ? Math.max(0, usagePoll.nextAt - Date.now())
-    : (usageRefreshAt != null ? Math.max(0, usageRefreshAt - Date.now()) : null);
+  // The countdown follows the server's clock — the same value the CLI (usage
+  // live) shows. Until the server reports one (fresh gateway, failed first
+  // poll — e.g. right after `asx restart`), fall back to when this dashboard
+  // will next poll, which is when it will learn the server time.
+  const refreshRemaining = usageRefreshAt != null
+    ? Math.max(0, usageRefreshAt - Date.now())
+    : Math.max(0, usagePoll.nextAt - Date.now());
 
   async function persistPolicy(next: RoutePriorityPolicy) {
     const saved = await saveRoutePriority(next);
@@ -207,6 +262,17 @@ export function App() {
     setPolicy(models.policy);
     setFamilyLabels(models.families);
     remember({ groups: models.groups, policy: models.policy, familyLabels: models.families });
+  }
+
+  function onReorderAccounts(names: string[]) {
+    const next = sortByAccountOrder(rows, names);
+    setRows(next);
+    remember({ rows: next });
+    reorder.current.pending += 1;
+    void onSettingsChange({ dashboard: { accountOrder: names } }).finally(() => {
+      reorder.current.pending -= 1;
+      reorder.current.settledAt = Date.now();
+    });
   }
 
   function onToggle(modelId: string, provider: string, family?: string) {
@@ -315,7 +381,7 @@ export function App() {
                 </EmptyHeader>
               </Empty>
             ) : (
-              rows.map((row) => <AccountCard key={row.accountName} row={row} />)
+              <AccountList rows={rows} activeAccounts={activeAccounts} tokens={accountTokens} onReorder={onReorderAccounts} />
             )}
           </TabsContent>
           <TabsContent value="models" className="mt-0 flex flex-col gap-1.5">
@@ -363,10 +429,11 @@ export function App() {
           type="button"
           className="cursor-pointer tabular-nums transition-colors hover:text-foreground"
           data-testid="usage-refresh-in"
+          data-updating={usageUpdating ? 'true' : 'false'}
           title="Refresh usage now"
           onClick={() => usagePoll.pollNow(true)}
         >
-          {refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
+          {usageUpdating ? 'updating usage…' : refreshRemaining != null ? `usage refresh in ${formatRefreshIn(refreshRemaining)}` : 'refresh usage'}
         </button>
       </footer>
     </div>

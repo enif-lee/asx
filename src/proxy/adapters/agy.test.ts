@@ -8,6 +8,7 @@ import {
   geminiContentsFromCommon,
   geminiToolsToCommon,
   geminiToolsFromCommon,
+  sanitizeGeminiSchema,
 } from './agy.js';
 import { recordAgyCallSignature } from '../agy-codeassist.js';
 import type { StreamCtx, CommonEvent, CommonMessage } from '../types.js';
@@ -87,6 +88,28 @@ describe('Gemini content converters', () => {
     expect(gemini[2].role).toBe('user');
     expect(gemini[2].parts[0].functionResponse.name).toBe('grep');
     expect(gemini[2].parts[0].functionResponse.response).toEqual({ matches: [] });
+  });
+
+  it('wraps non-object tool results — functionResponse.response must be a Struct', () => {
+    const scalar = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'count', content: '5' },
+    ]);
+    expect(scalar[0].parts[0].functionResponse.response).toEqual({ output: 5 });
+
+    const arr = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'ls', content: '[1,2]' },
+    ]);
+    expect(arr[0].parts[0].functionResponse.response).toEqual({ output: [1, 2] });
+
+    const nullish = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'noop', content: 'null' },
+    ]);
+    expect(nullish[0].parts[0].functionResponse.response).toEqual({ output: null });
+
+    const nonJson = geminiContentsFromCommon([
+      { role: 'tool', toolName: 'sh', content: 'line1\nline2' },
+    ]);
+    expect(nonJson[0].parts[0].functionResponse.response).toEqual({ output: 'line1\nline2' });
   });
 
   it('round-trips thoughtSignature on parts and functionCalls when preserving', () => {
@@ -243,6 +266,38 @@ describe('Gemini tool converters', () => {
     const fn = geminiToolsFromCommon(common)![0].functionDeclarations[0];
     expect(fn.parameters.properties.ext).toEqual({ type: 'object' });
     expect(fn.parameters.properties.bare).toEqual({ type: 'object' });
+  });
+
+  it('adds items to a bare array type — proto Schema requires it', () => {
+    // Tuple arrays that only carried prefixItems (dropped — proto has no
+    // equivalent) sanitize to {type:'array'} with no items, which the API
+    // rejects with "items.items: missing field".
+    const common = [
+      {
+        name: 'tuple_tool',
+        parameters: {
+          type: 'object',
+          properties: {
+            where: {
+              type: 'array',
+              items: { type: 'array', prefixItems: [{ type: 'string' }, { type: 'string' }], items: false, minItems: 2, maxItems: 2 },
+            },
+          },
+        },
+      },
+    ];
+    const fn = geminiToolsFromCommon(common)![0].functionDeclarations[0];
+    const where = fn.parameters.properties.where;
+    expect(where.type).toBe('array');
+    // items:false becomes the generic-object fallback, but it IS present —
+    // the API only requires the field to exist.
+    expect(where.items.items).toEqual({ type: 'object' });
+    // bare array with no items field at all gets default { type: 'string' }
+    const bare = sanitizeGeminiSchema({ type: 'array', prefixItems: [{ type: 'number' }] });
+    expect(bare).toEqual({ type: 'array', items: { type: 'string' } });
+    // arrays that already declare items are untouched
+    const kept = sanitizeGeminiSchema({ type: 'array', items: { type: 'number' } });
+    expect(kept).toEqual({ type: 'array', items: { type: 'number' } });
   });
 });
 

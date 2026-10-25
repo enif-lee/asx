@@ -66,15 +66,25 @@ export async function fetchHealth(): Promise<boolean> {
   }
 }
 
+/** Accounts with a request in flight right now (the menubar icon's source). */
+export async function fetchActiveAccounts(): Promise<Set<string>> {
+  try {
+    const j = await (await fetch('/healthz')).json();
+    return new Set((j?.activity?.activeAccounts || []).map((a: { account: string }) => a.account));
+  } catch {
+    return new Set();
+  }
+}
+
 export interface UsageResponse {
   rows: UsageRow[];
-  /** Ms until the gateway's quota cache next refreshes (null when unknown). */
-  usageRefreshInMs: number | null;
+  /** Absolute epoch ms of the gateway's next quota refresh (null when unknown). */
+  usageRefreshAt: number | null;
 }
 
 export async function fetchUsage(force = false): Promise<UsageResponse> {
   const r = await apiFetch(force ? '/api/usage?refresh=1' : '/api/usage');
-  const refreshIn = Number(r.headers.get('x-usage-refresh-in'));
+  const refreshAt = Number(r.headers.get('x-usage-next-refresh-at'));
   const j = await r.json();
   let rows: UsageRow[] = Array.isArray(j) ? j : (j.rows || []);
   if (rows.length && !rows.every((row) => typeof row.totalTokens === 'number')) {
@@ -82,7 +92,7 @@ export async function fetchUsage(force = false): Promise<UsageResponse> {
     const tokens = new Map(stats.map((s) => [s.accountName, s.totalTokens || 0]));
     rows = rows.map((row) => ({ ...row, totalTokens: tokens.get(row.accountName) ?? 0 }));
   }
-  return { rows, usageRefreshInMs: Number.isFinite(refreshIn) && refreshIn > 0 ? refreshIn : null };
+  return { rows, usageRefreshAt: Number.isFinite(refreshAt) && refreshAt > 0 ? refreshAt : null };
 }
 
 export interface StatsSummaryDay {
@@ -120,6 +130,28 @@ export async function fetchStats(): Promise<StatsAccountRow[]> {
   const r = await apiFetch('/api/stats');
   const j = await r.json();
   return Array.isArray(j) ? j : [];
+}
+
+export interface TokenWindow {
+  requests: number;
+  input: number;
+  output: number;
+  cached: number;
+}
+
+export interface AccountTokens {
+  now: number;
+  windows: { '5h': Record<string, TokenWindow>; daily: Record<string, TokenWindow>; weekly: Record<string, TokenWindow> };
+}
+
+export async function fetchAccountTokens(): Promise<AccountTokens | null> {
+  try {
+    const r = await apiFetch('/api/stats/tokens');
+    const j = await r.json();
+    return j && j.windows ? j : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchModelGroups(force = false): Promise<ModelGroupsResponse> {

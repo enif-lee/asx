@@ -43,7 +43,9 @@ import {
   makeLongLivedTokenCredential,
   normalizeClaudeCodeOAuthToken,
   parseClaudeOauthUsage,
+  resetOAuthUsageState,
 } from './claude-code.js';
+import { QuotaFetchError } from '../gateway/quota-cache.js';
 
 describe('claude long-lived token credentials', () => {
   afterEach(() => {
@@ -52,6 +54,7 @@ describe('claude long-lived token credentials', () => {
     vaultCreds.read = null;
     vaultCreds.written.length = 0;
     vi.unstubAllGlobals();
+    resetOAuthUsageState();
   });
 
   it('parses long-lived token credentials', () => {
@@ -137,6 +140,29 @@ describe('claude long-lived token credentials', () => {
     ]);
   });
 
+  it('shares one usage call between the text view and quotas, and remembers a 429', async () => {
+    vaultCreds.read = JSON.stringify({ type: 'claude-code-oauth-token', token: 'long-token' });
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response('{}', { status: 429, headers: { 'retry-after': '120' } });
+    }));
+    const [text, quotas] = await Promise.allSettled([
+      claudeCodeAdapter.getUsage!('acct.claude'),
+      claudeCodeAdapter.getQuotas!('acct.claude'),
+    ]);
+    expect(calls).toBe(1);
+    expect(text.status === 'fulfilled' && text.value).toContain('rate limited (HTTP 429)');
+    expect(quotas.status).toBe('rejected');
+    const err = (quotas as PromiseRejectedResult).reason;
+    expect(err).toBeInstanceOf(QuotaFetchError);
+    expect(err.retryAfterMs).toBe(120_000);
+    // Still limited: no second call until Retry-After passes.
+    await expect(claudeCodeAdapter.getQuotas!('acct.claude')).rejects.toBeInstanceOf(QuotaFetchError);
+    expect(calls).toBe(1);
+  });
+
   it('returns empty quotas when usage is unauthorized', async () => {
     vaultCreds.read = JSON.stringify({ type: 'claude-code-oauth-token', token: 'long-token' });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })));
@@ -208,6 +234,7 @@ describe('vault-account credential resolution', () => {
     vaultCreds.read = null;
     vaultCreds.written.length = 0;
     vi.unstubAllGlobals();
+    resetOAuthUsageState();
   });
 
   it('reads usage from the container credential', async () => {
