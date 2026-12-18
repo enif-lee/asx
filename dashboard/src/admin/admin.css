@@ -1,0 +1,9 @@
+/* The menubar dashboard fixes the viewport; the admin page scrolls and selects. */
+html.asx-admin, html.asx-admin body, html.asx-admin #root {
+  overflow: auto;
+}
+html.asx-admin body {
+  user-select: text;
+}
+html.asx-admin ::-webkit-scrollbar { width: 8px; height: 8px; }
+html.asx-admin ::-webkit-scrollbar-thumb { background: var(--faint); border-radius: 4px; }

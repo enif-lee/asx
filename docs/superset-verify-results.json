@@ -1,0 +1,226 @@
+{
+  "noauth": {
+    "at": "2026-09-24T17:18:16.617Z",
+    "gateway": "http://127.0.0.1:8080",
+    "auth": false,
+    "results": [
+      {
+        "id": "claude×claude",
+        "ok": true,
+        "ms": 5647,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "codex×codex",
+        "ok": true,
+        "ms": 4528,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "grok×grok",
+        "ok": true,
+        "ms": 5188,
+        "code": 0,
+        "detail": "file ok; upstream demo-grok/grok-4.7-build-fast,demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "agy×agy",
+        "ok": true,
+        "ms": 75950,
+        "code": 0,
+        "detail": "file ok; upstream demo-agy/gemini-3.6-flash,demo-grok/grok-4.7-build-fast"
+      },
+      {
+        "id": "cursor×cursor",
+        "ok": true,
+        "ms": 9187,
+        "code": 0,
+        "detail": "file ok; upstream demo-cursor/composer-2.5,demo-agy/gemini-3.6-flash"
+      },
+      {
+        "id": "devin×devin",
+        "ok": true,
+        "ms": 5272,
+        "code": 0,
+        "detail": "file ok; upstream demo-devin/swe-1-6-fast,demo-cursor/composer-2.5"
+      },
+      {
+        "id": "claude×codex",
+        "ok": true,
+        "ms": 5020,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5,demo-devin/swe-1-6-fast"
+      },
+      {
+        "id": "codex×claude",
+        "ok": true,
+        "ms": 3026,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5,demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "grok×zai",
+        "ok": true,
+        "ms": 5053,
+        "code": 0,
+        "detail": "file ok; upstream demo-zai/glm-5.3,sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "agy×codex",
+        "ok": true,
+        "ms": 7855,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5,demo-zai/glm-5.3"
+      },
+      {
+        "id": "cursor×claude",
+        "ok": true,
+        "ms": 6556,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "devin×codex",
+        "ok": true,
+        "ms": 5188,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5,sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "claude:suffix(low)",
+        "ok": true,
+        "ms": 4044,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5,demo-devin/swe-1-6-fast,demo2.codex/gpt-5.5; model claude-sonnet-5"
+      },
+      {
+        "id": "codex:suffix(high)",
+        "ok": true,
+        "ms": 6568,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "codex:websocket",
+        "ok": true,
+        "ms": 5551,
+        "code": 0,
+        "detail": "file ok; ws turns +2; upstream demo2.codex/gpt-5.5"
+      }
+    ]
+  },
+  "auth": {
+    "at": "2026-09-24T17:20:55.564Z",
+    "gateway": "http://127.0.0.1:8080",
+    "auth": true,
+    "results": [
+      {
+        "id": "claude×claude",
+        "ok": true,
+        "ms": 3550,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "codex×codex",
+        "ok": true,
+        "ms": 4790,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "grok×grok",
+        "ok": true,
+        "ms": 4759,
+        "code": 0,
+        "detail": "file ok; upstream demo-grok/grok-4.7-build-fast,demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "agy×agy",
+        "ok": true,
+        "ms": 68787,
+        "code": 0,
+        "detail": "file ok; upstream demo-agy/gemini-3.6-flash,demo-grok/grok-4.7-build-fast"
+      },
+      {
+        "id": "cursor×cursor",
+        "ok": true,
+        "ms": 10287,
+        "code": 0,
+        "detail": "file ok; upstream demo-cursor/composer-2.5"
+      },
+      {
+        "id": "devin×devin",
+        "ok": true,
+        "ms": 5769,
+        "code": 0,
+        "detail": "file ok; upstream demo-devin/swe-1-6-fast,demo-cursor/composer-2.5"
+      },
+      {
+        "id": "claude×codex",
+        "ok": true,
+        "ms": 7501,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5,demo-devin/swe-1-6-fast"
+      },
+      {
+        "id": "codex×claude",
+        "ok": true,
+        "ms": 5455,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5,demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "grok×zai",
+        "ok": true,
+        "ms": 4838,
+        "code": 0,
+        "detail": "file ok; upstream demo-zai/glm-5.3,sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "agy×codex",
+        "ok": true,
+        "ms": 7029,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5,demo-zai/glm-5.3"
+      },
+      {
+        "id": "cursor×claude",
+        "ok": true,
+        "ms": 7050,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "devin×codex",
+        "ok": true,
+        "ms": 8888,
+        "code": 0,
+        "detail": "file ok; upstream demo-devin/swe-1-6-fast,demo2.codex/gpt-5.5,sample.claude/claude-sonnet-5"
+      },
+      {
+        "id": "claude:suffix(low)",
+        "ok": true,
+        "ms": 5562,
+        "code": 0,
+        "detail": "file ok; upstream sample.claude/claude-sonnet-5,demo-devin/swe-1-6-fast,demo2.codex/gpt-5.5; model claude-sonnet-5"
+      },
+      {
+        "id": "codex:suffix(high)",
+        "ok": true,
+        "ms": 7093,
+        "code": 0,
+        "detail": "file ok; upstream demo2.codex/gpt-5.5"
+      },
+      {
+        "id": "codex:websocket",
+        "ok": true,
+        "ms": 5150,
+        "code": 0,
+        "detail": "file ok; ws turns +2; upstream demo2.codex/gpt-5.5"
+      }
+    ]
+  }
+}

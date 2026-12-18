@@ -1,0 +1,192 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-ok: var(--usage-ok);
+  --color-warn: var(--usage-warn-text);
+  --color-danger: var(--usage-danger);
+  --color-control: var(--control);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+}
+
+/* macOS semantic colors (label, secondary/tertiary label, separator, system
+ * accents). Foreground and secondary labels use higher contrast so text reads
+ * crisply on both opaque cards and the menubar popover material. */
+:root {
+  --background: #f2f2f7;
+  --foreground: rgba(0, 0, 0, 0.92);
+  --card: #ffffff;
+  --card-foreground: rgba(0, 0, 0, 0.92);
+  --popover: #ffffff;
+  --popover-foreground: rgba(0, 0, 0, 0.92);
+  --primary: #007aff;
+  --primary-foreground: #ffffff;
+  --secondary: rgba(0, 0, 0, 0.06);
+  --secondary-foreground: rgba(0, 0, 0, 0.9);
+  --muted: rgba(0, 0, 0, 0.06);
+  --muted-foreground: rgba(0, 0, 0, 0.68);
+  --faint: rgba(0, 0, 0, 0.45);
+  --accent: rgba(0, 122, 255, 0.14);
+  --accent-foreground: #005ec4;
+  --destructive: #ff3b30;
+  --control: #ffffff;
+  --border: rgba(0, 0, 0, 0.12);
+  --input: rgba(0, 0, 0, 0.16);
+  --ring: rgba(0, 122, 255, 0.45);
+  --track: rgba(0, 0, 0, 0.09);
+  --track-elapsed: rgba(0, 0, 0, 0.2);
+  --usage-ok: #1f7a35;
+  --usage-warn: #eab900;
+  --usage-warn-text: #785b00;
+  --usage-orange: #a84b00;
+  --usage-orange-bg: rgba(255, 149, 0, 0.14);
+  --usage-unknown: #8a8e95;
+  --usage-danger: #c90014;
+  --chart-requests: #34c759;
+  --chart-tokens: #ff9500;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1c1c1e;
+    --foreground: rgba(255, 255, 255, 0.95);
+    --card: #2c2c2e;
+    --card-foreground: rgba(255, 255, 255, 0.95);
+    --popover: #2c2c2e;
+    --popover-foreground: rgba(255, 255, 255, 0.95);
+    --primary: #0a84ff;
+    --secondary: rgba(255, 255, 255, 0.1);
+    --secondary-foreground: rgba(255, 255, 255, 0.92);
+    --muted: rgba(255, 255, 255, 0.1);
+    --muted-foreground: rgba(255, 255, 255, 0.74);
+    --faint: rgba(255, 255, 255, 0.48);
+    --accent: rgba(10, 132, 255, 0.22);
+    --accent-foreground: #5cb0ff;
+    --destructive: #ff453a;
+    --control: rgba(255, 255, 255, 0.14);
+    --border: rgba(255, 255, 255, 0.13);
+    --input: rgba(255, 255, 255, 0.2);
+    --ring: rgba(10, 132, 255, 0.5);
+    --track: rgba(255, 255, 255, 0.12);
+    --track-elapsed: rgba(255, 255, 255, 0.24);
+    --usage-ok: #32d74b;
+    --usage-warn: #ffd60a;
+    --usage-warn-text: #ffd60a;
+    --usage-orange: #ff9f0a;
+    --usage-orange-bg: rgba(255, 159, 10, 0.16);
+    --usage-danger: #ff453a;
+    --chart-requests: #32d74b;
+    --chart-tokens: #ff9f0a;
+  }
+}
+
+/* Inside the menubar app (class set by desktop/main.swift) the page is
+ * transparent so the popover's native material shows through. */
+html.asx-menubar {
+  --background: transparent;
+  --card: rgba(255, 255, 255, 0.72);
+  --popover: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  html.asx-menubar {
+    --card: rgba(255, 255, 255, 0.08);
+    --popover: #323234;
+  }
+}
+
+html {
+  color-scheme: light dark;
+  background: var(--background);
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--background);
+}
+
+body {
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input, textarea {
+  user-select: text;
+}
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--faint); border-radius: 2px; }
+
+/* Components layer, so utility classes on the same element can override. */
+@layer components {
+/* Grouped box, as in macOS Settings forms. */
+.compact-row {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.04);
+  transition: border-color 150ms, box-shadow 150ms;
+}
+
+/* Text field, select and number input: macOS bordered control. */
+.mac-field {
+  height: 22px;
+  border: 1px solid var(--input);
+  border-radius: 5px;
+  background: var(--control);
+  color: var(--foreground);
+  padding: 0 6px;
+  font-size: 11px;
+  outline: none;
+  box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.05);
+  transition: box-shadow 120ms, border-color 120ms;
+}
+.mac-field::placeholder { color: var(--faint); }
+.mac-field:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--ring); }
+}
+
+/* Accounts with a request in flight breathe in their provider color. */
+@keyframes active-breath {
+  0%, 100% {
+    border-color: color-mix(in srgb, var(--active-color, gray) 35%, transparent);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--active-color, gray) 0%, transparent);
+  }
+  50% {
+    border-color: var(--active-color, gray);
+    box-shadow: 0 0 6px 1px color-mix(in srgb, var(--active-color, gray) 45%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compact-row[data-active] { animation: none !important; }
+}

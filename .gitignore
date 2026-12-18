@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.log
+.env*
+.DS_Store
+as-*.tgz
+asx-*.tgz
+release/
+coverage/
+.vitest/
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+desktop/asx-menubar
+.build/
+.claude/
+reports/
+research_notes/
