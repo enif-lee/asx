@@ -8,12 +8,7 @@ import { transcriptFileHash } from '../daemon/transcript-indexer.js';
 import { launchModes, runHarness, type LaunchMode } from '../launcher/run.js';
 import { listLaunchCandidates } from '../launcher/select.js';
 import { convertsNatively, deleteSession, resumeSession, transferTargets } from '../sessions/transfer.js';
-import {
-  getOsServiceStatus,
-  installOsService,
-  startOsService,
-  stopOsService,
-} from '../platform/os-service.js';
+import { getOsServiceStatus, manageOsService } from '../platform/os-service.js';
 import { getLiveProfilePids, getRunningAgyPids } from '../platform/process.js';
 import { switchAgyAccount } from '../providers/agy.js';
 import { addEnvKeyAccount } from '../providers/env-provider.js';
@@ -33,7 +28,7 @@ import {
   updateAccount,
 } from '../store/accounts.js';
 import { withDirLock } from '../store/lock.js';
-import { getLocksDir, getProfileDir, getSqlitePath } from '../store/paths.js';
+import { getAsxHome, getLocksDir, getProfileDir, getSqlitePath } from '../store/paths.js';
 import { deleteAccountFromSettings, renameAccountInSettings } from '../store/settings.js';
 import { StatsDb } from '../store/sqlite.js';
 import { padDisplay, truncateAnsi } from './usage-live.js';
@@ -1003,22 +998,21 @@ async function interactiveUsageLiveFlow(): Promise<void> {
 }
 
 async function interactiveServiceFlow(): Promise<void> {
-  const st = getOsServiceStatus();
-  const action = await selectMenu<'install' | 'start' | 'stop'>(
+  const st = await getOsServiceStatus();
+  const action = await selectMenu<'install' | 'start' | 'restart' | 'stop' | 'uninstall'>(
     'Background OS Service',
     [
-      { label: 'Install / Reinstall OS service', hint: st.configPath, value: 'install' },
-      { label: 'Start / Restart service', value: 'start' },
+      { label: 'Install / start background service', hint: st.manager.includes('unavailable') ? 'Start directly when systemd is unavailable' : st.configPath, value: 'install' },
+      { label: 'Start service', value: 'start' },
+      { label: 'Restart service', value: 'restart' },
       { label: 'Stop service', value: 'stop' },
+      { label: 'Uninstall service', value: 'uninstall' },
     ],
-    `Installed: ${st.installed ? 'yes' : 'no'} · Running: ${st.running ? 'yes' : 'no'}`,
+    `Manager: ${st.manager} · Installed: ${st.installed === null ? 'unknown' : st.installed ? 'yes' : 'no'} · Running: ${st.running ? 'yes' : 'no'}`,
   );
   if (!action) return;
   try {
-    if (action === 'install') installOsService();
-    else if (action === 'start') startOsService();
-    else stopOsService();
-    console.log(chalk.green(`✓ Service ${action} completed.`));
+    console.log(chalk.green(await manageOsService(action)));
   } catch (err: any) {
     console.error(chalk.red(err?.message ?? String(err)));
   }
@@ -1028,8 +1022,8 @@ async function interactiveServiceFlow(): Promise<void> {
 export async function runInteractiveShell(): Promise<void> {
   while (true) {
     const accounts = listAccounts();
-    const svc = getOsServiceStatus();
-    const subtitle = `~/.asx · ${accounts.length} account(s) · daemon ${svc.running ? 'running' : 'stopped'}`;
+    const svc = await getOsServiceStatus();
+    const subtitle = `${getAsxHome()} · ${accounts.length} account(s) · daemon ${svc.running ? 'running' : 'stopped'}`;
 
     const choice = await selectMenu<string>(
       'ASX v2 — Interactive Shell',

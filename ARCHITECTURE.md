@@ -15,7 +15,9 @@ ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with
 2. **Platform Primitives (`src/platform/`)**
    - `macos-keychain.ts`: `/usr/bin/security` wrapper (`-i` stdin + `-X` hex, 4096B fallback, 5s timeout, `rc=44` miss vs error, 60s failure backoff, NFC-hashed Claude service names).
    - `process.ts`: Active CLI PID detection per profile (`.asx-pids/*.pid`, Claude `sessions/*.json`, `pgrep -x agy`).
-   - `os-service.ts`: macOS `launchd` (`~/Library/LaunchAgents/dev.asx.daemon.plist`, `Aqua` session) and Linux `systemd --user` unit management.
+   - `os-service.ts`: macOS `launchd` (`~/Library/LaunchAgents/dev.asx.daemon.plist`, `Aqua` session) and Linux `systemd --user` unit management. Linux checks the user manager before writing a unit and restores the previous unit if registration fails.
+   - `linux-process.ts` starts a detached Bun daemon when no user unit or manager is available. Service operations share a directory lock per ASX home. Linux verifies the process command line and home in `/proc` before sending SIGTERM.
+   - `daemon-health.ts` matches a live PID from `daemon.pid` with the service identity and PID returned by `/healthz` for status and usage refresh.
 
 3. **Providers (`src/providers/`)**
    - `claude.ts`, `codex.ts`, `agy.ts`, `other-native.ts` (`grok`, `devin`, `pi`), `env-provider.ts` (`zai` + generic `env_key`).
@@ -37,4 +39,5 @@ ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with
 
 6. **Desktop & Dashboard (`desktop/`, `dashboard/`)**
    - `desktop/main.swift`: Native macOS menu bar app reading `~/.asx/settings.json` and polling `http://127.0.0.1:<port>`.
+   - `desktop/asx-tray.py` uses optional PyGObject, GTK 3 and Ayatana AppIndicator bindings on Linux. `src/platform/linux-tray.ts` manages the indicator separately from the daemon.
    - `dashboard/`: React + Tailwind local dashboard (Accounts with quota and token stats, Sessions FTS5 Search, Settings).

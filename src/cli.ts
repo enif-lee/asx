@@ -10,13 +10,8 @@ import { TranscriptIndexer } from './daemon/transcript-indexer.js';
 import { launchDesktop } from './launcher/desktop.js';
 import { launchModes, runHarness, type LaunchMode } from './launcher/run.js';
 import { listLaunchCandidates, primaryQuota } from './launcher/select.js';
-import {
-  getOsServiceStatus,
-  installOsService,
-  startOsService,
-  stopOsService,
-  uninstallOsService,
-} from './platform/os-service.js';
+import { startTray, stopTray, trayPid } from './platform/linux-tray.js';
+import { getOsServiceStatus, manageOsService } from './platform/os-service.js';
 import { getLiveProfilePids, getRunningAgyPids } from './platform/process.js';
 import { getAdapterForAccount, listProviderIds } from './providers/index.js';
 import {
@@ -26,7 +21,6 @@ import {
 } from './store/accounts.js';
 import { resumeSession } from './sessions/transfer.js';
 import { getAsxHome, getProfileDir } from './store/paths.js';
-import { loadSettings } from './store/settings.js';
 import { StatsDb } from './store/sqlite.js';
 import { complete, registerCompletion } from './ui/completion.js';
 import {
@@ -533,108 +527,63 @@ program
 program.commandsGroup('Background:');
 // --- OS Background Service & Menubar ---
 
-const serviceCmd = program.command('service').alias('svc').description('Manage OS background service (launchd / systemd --user)');
+const serviceCmd = program.command('service').alias('svc').description('Manage the background daemon (launchd / systemd --user / direct process)');
 
-serviceCmd.commandsGroup('Installation:');
-serviceCmd
-  .command('install')
-  .description('Install and start the OS background service')
-  .action(() => {
-    try {
-      const res = installOsService();
-      console.log(chalk.green(`Installed and started OS service (${res.platform}): ${res.configPath}`));
-    } catch (err: any) {
-      console.error(chalk.red(err?.message ?? String(err)));
-      process.exit(1);
-    }
+for (const [action, description] of [
+  ['install', 'Install and start the service, or run directly without systemd'],
+  ['uninstall', 'Stop and remove the background service'],
+  ['start', 'Start the daemon'],
+  ['stop', 'Stop the daemon'],
+  ['restart', 'Restart the daemon'],
+] as const) {
+  serviceCmd.command(action).description(description).action(async () => {
+    console.log(chalk.green(await manageOsService(action)));
   });
+}
 
-serviceCmd
-  .command('uninstall')
-  .description('Stop and remove the OS background service')
-  .action(() => {
-    uninstallOsService();
-    console.log(chalk.green('Uninstalled OS background service.'));
-  });
+async function showServiceStatus() {
+  const st = await getOsServiceStatus();
+  const registration = st.installed === null ? 'unknown' : st.installed ? 'installed' : 'not installed';
+  console.log(`Home:      ${getAsxHome()}`);
+  console.log(`Manager:   ${st.manager}`);
+  console.log(`Service:   ${registration} (${st.configPath})`);
+  console.log(`State:     ${st.running ? chalk.green('running') : chalk.yellow('stopped')}${st.pid ? ` (PID ${st.pid})` : ''}`);
+  console.log(`HTTP API:  ${st.healthy ? chalk.green(`${st.url} (healthy)`) : chalk.red('unreachable or mismatched')}`);
+}
 
-serviceCmd.commandsGroup('Advanced (daemon only):');
-serviceCmd
-  .command('start')
-  .description('Start the OS background service')
-  .action(() => {
-    startOsService();
-    console.log(chalk.green('Started OS background service.'));
-  });
+serviceCmd.command('status').description('Show OS background service status').action(showServiceStatus);
 
-serviceCmd
-  .command('stop')
-  .description('Stop the OS background service')
-  .action(() => {
-    stopOsService();
-    console.log(chalk.green('Stopped OS background service.'));
-  });
-
-serviceCmd
-  .command('status')
-  .description('Show OS background service status')
-  .action(async () => {
-    const st = getOsServiceStatus();
-    const port = loadSettings().daemonPort;
-    let healthy = false;
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1500) });
-      healthy = res.ok;
-    } catch {
-      healthy = false;
-    }
-    console.log(`Home:      ${getAsxHome()}`);
-    console.log(`Service:   ${st.installed ? 'installed' : 'not installed'} (${st.configPath})`);
-    console.log(`State:     ${st.running ? chalk.green('running') : chalk.yellow('stopped')}`);
-    console.log(`HTTP API:  ${healthy ? chalk.green(`http://127.0.0.1:${port} (healthy)`) : chalk.red('unreachable')}`);
-  });
-
-program
-  .command('start')
-  .description('Start OS background service and macOS menubar app')
-  .action(() => {
-    startOsService();
-    const mb = startMenubar();
-    console.log(chalk.green(`ASX background service started${mb ? ' (+ menubar)' : ''}.`));
-  });
-
-program
-  .command('stop')
-  .description('Stop OS background service and macOS menubar app')
-  .action(() => {
-    stopMenubar();
-    stopOsService();
-    console.log(chalk.green('ASX background service stopped.'));
-  });
-
-program
-  .command('restart')
-  .description('Restart the background service and macOS menu bar')
-  .action(async () => {
-    stopMenubar();
-    stopOsService();
-    startOsService();
-    if (process.platform === 'darwin') {
-      const deadline = Date.now() + 3000;
-      while (menubarRunning()) {
-        if (Date.now() >= deadline) throw new Error('Service restarted but the previous menu bar did not exit');
-        await Bun.sleep(100);
+for (const action of ['start', 'stop', 'restart'] as const) {
+  program.command(action)
+    .description(`${action[0].toUpperCase() + action.slice(1)} the background daemon and desktop indicator`)
+    .action(async () => {
+      if (action !== 'start') {
+        if (process.platform === 'linux') await stopTray();
+        else stopMenubar();
       }
-    }
-    const mb = startMenubar();
-    console.log(chalk.green(`ASX background service restarted${mb ? ' (+ menubar)' : ''}.`));
-  });
+      console.log(chalk.green(await manageOsService(action)));
+      if (action === 'stop') return;
+      if (process.platform === 'darwin' && action === 'restart') {
+        const deadline = Date.now() + 3000;
+        while (menubarRunning()) {
+          if (Date.now() >= deadline) throw new Error('Service restarted but the previous menu bar did not exit');
+          await Bun.sleep(100);
+        }
+      }
+      if (process.platform === 'linux') await startTray();
+      else if (startMenubar()) console.log(chalk.green('Menu bar started.'));
+    });
+}
 
 program
   .command('status')
   .alias('st')
   .description('Show ASX status')
   .action(async () => {
-    await serviceCmd.parseAsync(['node', 'service', 'status']);
+    await showServiceStatus();
+    if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY || trayPid())) {
+      console.log('Tray:      ' + (trayPid() ? chalk.green('running') : chalk.yellow('stopped')));
+    }
     if (process.platform === 'darwin') {
       console.log('Menu bar:  ' + (menubarRunning() ? chalk.green('running') : chalk.yellow('stopped')));
     }

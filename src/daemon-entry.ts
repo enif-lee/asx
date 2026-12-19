@@ -38,7 +38,9 @@ function shutdown(signal: string): void {
   server.stop(true);
   db.close();
   try {
-    fs.unlinkSync(getDaemonPidPath());
+    if (fs.readFileSync(getDaemonPidPath(), 'utf8').trim() === String(process.pid)) {
+      fs.unlinkSync(getDaemonPidPath());
+    }
   } catch {
     // ignore
   }
