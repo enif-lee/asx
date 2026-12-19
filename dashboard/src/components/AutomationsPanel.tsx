@@ -560,7 +560,7 @@ export function AutomationsPanel({
     const primary = cals.find((c) => c.primary) ?? cals[0];
     const nextRule: CalendarRule = {
       id: makeRuleId(),
-      enabled: true,
+      enabled: false,
       asxAccount: '*',
       googleAccountId: firstGoogle,
       calendarId: primary?.id ?? 'primary',
@@ -1230,6 +1230,7 @@ export function AutomationsPanel({
                           onChange={(e) => {
                             const nextAcct = e.target.value;
                             updateCalendarRule(rule.id, {
+                              enabled: false,
                               googleAccountId: nextAcct,
                               calendarId: 'primary',
                               calendarSummary: undefined,
@@ -1291,12 +1292,13 @@ export function AutomationsPanel({
 
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] text-muted-foreground">
-                        Syncs active reset coupon expiry dates
+                        {rule.enabled ? 'Syncs active reset coupon expiry dates' : 'Select accounts and calendar, then enable this rule.'}
                       </span>
 
                       <div className="flex items-center gap-2">
                         <Switch
                           aria-label={`Enable rule ${rule.asxAccount}`}
+                          disabled={!rule.enabled && (!hasGoogleAccount || !hasAsxAccount || !rule.calendarId)}
                           checked={rule.enabled}
                           onCheckedChange={(checked) => updateCalendarRule(rule.id, { enabled: checked })}
                         />

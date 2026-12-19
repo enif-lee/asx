@@ -18,6 +18,7 @@ poller.setOnQuotasUpdated(() => automations.scheduleCalendarSync());
 
 const server = startDaemonServer({
   port: settings.daemonPort,
+  scheduleCalendarSync: () => automations.scheduleCalendarSync(),
   db,
   poller,
   indexer,

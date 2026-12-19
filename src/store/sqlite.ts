@@ -887,15 +887,7 @@ export class StatsDb {
     tx();
   }
 
-  listFutureCalendarEventsForRuleAccount(
-    ruleId: string,
-    accountName: string,
-    nowMs: number,
-    target?: { googleAccountId: string; calendarId: string },
-  ): CalendarEventRow[] {
-    const extraWhere = target ? 'AND google_account_id = ? AND calendar_id = ?' : '';
-    const params: (string | number)[] = [ruleId, accountName, nowMs];
-    if (target) params.push(target.googleAccountId, target.calendarId);
+  listFutureCouponEvents(nowMs: number): CalendarEventRow[] {
     return this.db
       .query(
         `SELECT rule_id as ruleId, account_name as accountName, window_label as windowLabel,
@@ -903,9 +895,10 @@ export class StatsDb {
                 calendar_id as calendarId, event_id as eventId, synced_at as syncedAt,
                 fingerprint
          FROM calendar_events
-         WHERE rule_id = ? AND account_name = ? AND resets_at_ms > ? ${extraWhere}`,
+         WHERE resets_at_ms > ? AND window_label LIKE 'coupon:%'
+         ORDER BY synced_at DESC`,
       )
-      .all(...params) as CalendarEventRow[];
+      .all(nowMs) as CalendarEventRow[];
   }
 
   deleteCalendarEventRow(ruleId: string, accountName: string, windowLabel: string, resetsAtMs: number): void {

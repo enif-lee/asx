@@ -12,7 +12,7 @@ import {
   loadSettings,
   type CalendarRule,
 } from '../store/settings.js';
-import type { StatsDb } from '../store/sqlite.js';
+import type { CalendarEventRow, StatsDb } from '../store/sqlite.js';
 
 export const GOOGLE_CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/calendar.events',
@@ -384,7 +384,6 @@ function buildCouponExpiryEventBody(params: {
 async function findRemoteDuplicateCouponEvent(
   googleAccountId: string,
   calendarId: string,
-  ruleId: string,
   accountName: string,
   couponLabel: string,
   expiresAtMs: number,
@@ -392,32 +391,28 @@ async function findRemoteDuplicateCouponEvent(
 ): Promise<{ id: string; startMs: number | null; summary: string | null } | null> {
   const url = new URL(`${GOOGLE_CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`);
   url.searchParams.set('singleEvents', 'true');
-  url.searchParams.set('maxResults', '5');
   url.searchParams.set('timeMin', new Date(expiresAtMs - RESET_JITTER_TOLERANCE_MS).toISOString());
-  url.searchParams.set('timeMax', new Date(expiresAtMs + RESET_JITTER_TOLERANCE_MS).toISOString());
-  url.searchParams.append('privateExtendedProperty', `asxKind=reset_coupon`);
-  url.searchParams.append('privateExtendedProperty', `asxRuleId=${ruleId}`);
-  url.searchParams.append('privateExtendedProperty', `asxAccount=${accountName}`);
-  url.searchParams.append('privateExtendedProperty', `asxCouponLabel=${couponLabel}`);
-
-  const res = await googleApiFetch(googleAccountId, url.toString(), { method: 'GET' }, fetchImpl);
-  if (!res.ok) {
-    const errJson = (await res.json().catch(() => ({}))) as Record<string, any>;
-    throw new Error(errJson?.error?.message || `Failed to query existing events (HTTP ${res.status})`);
-  }
-  const json = (await res.json().catch(() => ({}))) as Record<string, any>;
-  const items = Array.isArray(json.items) ? json.items : [];
-  for (const ev of items) {
-    if (!ev?.id || ev?.status === 'cancelled') continue;
-    const startRaw = ev.start?.dateTime ?? ev.start?.date;
-    const startMs = typeof startRaw === 'string' && Number.isFinite(Date.parse(startRaw)) ? Date.parse(startRaw) : null;
-    if (startMs != null && Math.abs(startMs - expiresAtMs) > RESET_JITTER_TOLERANCE_MS) continue;
-    return {
-      id: String(ev.id),
-      startMs,
-      summary: typeof ev.summary === 'string' ? ev.summary : null,
-    };
-  }
+  url.searchParams.set('timeMax', new Date(expiresAtMs + RESET_JITTER_TOLERANCE_MS + 1000).toISOString());
+  url.searchParams.set('privateExtendedProperty', 'asxKind=reset_coupon');
+  do {
+    const res = await googleApiFetch(googleAccountId, url.toString(), { method: 'GET' }, fetchImpl);
+    if (!res.ok) {
+      const errJson = (await res.json().catch(() => ({}))) as Record<string, any>;
+      throw new Error(errJson?.error?.message || `Failed to query existing events (HTTP ${res.status})`);
+    }
+    const json = (await res.json()) as Record<string, any>;
+    for (const ev of json.items ?? []) {
+      const props = ev?.extendedProperties?.private;
+      if (!ev?.id || ev.status === 'cancelled' || props?.asxManaged !== '1' ||
+          props.asxKind !== 'reset_coupon' || props.asxAccount !== accountName ||
+          props.asxCouponLabel !== couponLabel) continue;
+      const startMs = Date.parse(ev.start?.dateTime);
+      if (!Number.isFinite(startMs) || Math.abs(startMs - expiresAtMs) > RESET_JITTER_TOLERANCE_MS) continue;
+      return { id: String(ev.id), startMs, summary: ev.summary ?? null };
+    }
+    if (!json.nextPageToken) break;
+    url.searchParams.set('pageToken', json.nextPageToken);
+  } while (true);
   return null;
 }
 
@@ -461,106 +456,214 @@ async function runCalendarSyncInternal(
     return out;
   }
 
-  const enabledRules = settings.rules.filter((r) => r.enabled);
-  if (enabledRules.length === 0) {
-    return out;
+  // A forced sync may run with missing/invalid settings (which load as disabled defaults).
+  if (!settings.enabled && settings.rules.length === 0) return out;
+
+  // A primary calendar can be stored as either "primary" or the connected email.
+  const destination = (r: CalendarRule | CalendarEventRow) =>
+    r.calendarId === 'primary' ? r.googleAccountId : r.calendarId;
+  const targetKey = (r: CalendarRule | CalendarEventRow, name: string) =>
+    JSON.stringify([destination(r), name]);
+  const targets = new Map<string, { rule: CalendarRule; account: AccountRecord }>();
+  const accounts = listAccounts().filter((a) => !a.disabled);
+  const connected = new Set(loadIntegrations().google.accounts.map((a) => a.id));
+  for (const rule of settings.rules) {
+    if (!rule.enabled) continue;
+    for (const account of accounts) {
+      if (options.accountName && options.accountName !== account.name) continue;
+      if (rule.asxAccount !== '*' && rule.asxAccount !== account.name) continue;
+      const key = targetKey(rule, account.name);
+      const current = targets.get(key);
+      if (!current || (!connected.has(current.rule.googleAccountId) && connected.has(rule.googleAccountId))) {
+        targets.set(key, { rule, account });
+      }
+    }
   }
 
-  const allAccounts = listAccounts().filter((a) => !a.disabled);
-  const accountsByName = new Map(allAccounts.map((a) => [a.name, a]));
-
-  for (const rule of enabledRules) {
-    let targetAccounts =
-      rule.asxAccount === '*'
-        ? allAccounts
-        : accountsByName.has(rule.asxAccount)
-          ? [accountsByName.get(rule.asxAccount)!]
-          : [];
-    if (options.accountName) {
-      targetAccounts = targetAccounts.filter((a) => a.name === options.accountName);
+  async function removeEvent(row: CalendarEventRow) {
+    const url = `${GOOGLE_CALENDAR_API}/calendars/${encodeURIComponent(row.calendarId)}/events/${encodeURIComponent(row.eventId)}`;
+    const res = await googleApiFetch(row.googleAccountId, url, { method: 'DELETE' }, fetchImpl);
+    if (!res.ok && res.status !== 404 && res.status !== 410) {
+      throw new Error(`DELETE HTTP ${res.status}`);
     }
-    if (targetAccounts.length === 0) continue;
+    db.deleteCalendarEventRow(row.ruleId, row.accountName, row.windowLabel, row.resetsAtMs);
+    out.deleted++;
+  }
 
+  // Reconcile old destinations before writing new rows: the primary key omits calendar_id.
+  const tracked = new Map<string, CalendarEventRow[]>();
+  const blocked = new Set<string>();
+  const ruleKey = (ruleId: string, accountName: string) => JSON.stringify([ruleId, accountName]);
+  const moves: { row: CalendarEventRow; rule: CalendarRule }[] = [];
+  for (const row of db.listFutureCouponEvents(now)) {
+    if (options.accountName && options.accountName !== row.accountName) continue;
+    const key = targetKey(row, row.accountName);
+    const owner = targets.get(key)?.rule;
+    // Preserve paused rules and temporarily unavailable accounts.
+    if (!owner && settings.rules.some((r) => r.id === row.ruleId && destination(r) === destination(row) &&
+        (r.asxAccount === '*' || r.asxAccount === row.accountName))) continue;
+    const rows = tracked.get(key) ?? [];
+    if (rows.some((r) => r.eventId === row.eventId)) {
+      db.deleteCalendarEventRow(row.ruleId, row.accountName, row.windowLabel, row.resetsAtMs);
+      continue;
+    }
+    if (!owner || rows.some((r) => r.windowLabel === row.windowLabel && r.resetsAtMs === row.resetsAtMs)) {
+      try {
+        await removeEvent(row);
+      } catch (err: any) {
+        // Retry on the next sync without overwriting the old event ID.
+        blocked.add(ruleKey(row.ruleId, row.accountName));
+        out.ok = false;
+        out.errors.push(`${row.accountName} (${row.windowLabel}): ${err.message}`);
+      }
+      continue;
+    }
+    rows.push(row);
+    tracked.set(key, rows);
+    if (row.ruleId !== owner.id || row.googleAccountId !== owner.googleAccountId || row.calendarId !== owner.calendarId) {
+      moves.push({ row, rule: owner });
+    }
+  }
+  // A failed delete reserves its old rule/account key. Defer transfers into that
+  // key (and their dependents) without stopping independent calendars.
+  if (moves.length) {
+    let previousSize;
+    do {
+      previousSize = blocked.size;
+      for (const { row, rule } of moves) {
+        if (blocked.has(ruleKey(rule.id, row.accountName))) blocked.add(ruleKey(row.ruleId, row.accountName));
+      }
+    } while (blocked.size !== previousSize);
+    const ready = moves.filter(({ row, rule }) => !blocked.has(ruleKey(rule.id, row.accountName)));
+    // Remove old keys first so two rules can swap calendars.
+    db.db.transaction(() => {
+      for (const { row } of ready) db.deleteCalendarEventRow(row.ruleId, row.accountName, row.windowLabel, row.resetsAtMs);
+      for (const { row, rule } of ready) {
+        row.ruleId = rule.id;
+        row.googleAccountId = rule.googleAccountId;
+        row.calendarId = rule.calendarId;
+        db.upsertCalendarEvent(row);
+      }
+    })();
+  }
+
+  for (const [key, { rule, account }] of targets) {
+    if (blocked.has(ruleKey(rule.id, account.name))) continue;
     const calEnc = encodeURIComponent(rule.calendarId);
     const target = { googleAccountId: rule.googleAccountId, calendarId: rule.calendarId };
+    const poll = db.getPollState(account.name);
+    if (!poll) continue;
+    // Preserve previously synced events during transient poll errors when resets are unavailable
+    if (poll.resets == null && poll.lastError != null) continue;
 
-    for (const account of targetAccounts) {
-      const poll = db.getPollState(account.name);
-      if (!poll) continue;
-      // Preserve previously synced events during transient poll errors when resets are unavailable
-      if (poll.resets == null && poll.lastError != null) continue;
+    // Aggregate active future reset coupons by (label, roundedMinute)
+    const activeByKey = new Map<string, { label: string; remaining: number; expiresAtMs: number; storageKey: string }>();
+    for (const coupon of poll.resets ?? []) {
+      if (coupon.remaining <= 0 || !coupon.expiresAt || /\(paused\)/i.test(coupon.label)) continue;
+      const rawMs = Date.parse(coupon.expiresAt);
+      if (!Number.isFinite(rawMs) || rawMs <= now) continue;
+      const expiresAtMs = Math.round(rawMs / 60_000) * 60_000;
+      const label = coupon.label.trim() || 'reset';
+      const storageKey = couponStorageKey(label);
+      const dedupKey = `${storageKey}\0${expiresAtMs}`;
+      const prev = activeByKey.get(dedupKey);
+      if (prev) prev.remaining += coupon.remaining;
+      else activeByKey.set(dedupKey, { label, remaining: coupon.remaining, expiresAtMs, storageKey });
+    }
 
-      // Aggregate active future reset coupons by (label, roundedMinute)
-      const activeByKey = new Map<string, { label: string; remaining: number; expiresAtMs: number; storageKey: string }>();
-      for (const coupon of poll.resets ?? []) {
-        if (coupon.remaining <= 0 || !coupon.expiresAt || /\(paused\)/i.test(coupon.label)) continue;
-        const rawMs = Date.parse(coupon.expiresAt);
-        if (!Number.isFinite(rawMs) || rawMs <= now) continue;
-        const expiresAtMs = Math.round(rawMs / 60_000) * 60_000;
-        const label = coupon.label.trim() || 'reset';
-        const storageKey = couponStorageKey(label);
-        const dedupKey = `${storageKey}\0${expiresAtMs}`;
-        const prev = activeByKey.get(dedupKey);
-        if (prev) prev.remaining += coupon.remaining;
-        else activeByKey.set(dedupKey, { label, remaining: coupon.remaining, expiresAtMs, storageKey });
+    const activeEntries = [...activeByKey.values()];
+
+    // Remove future synced coupon events that are no longer active (e.g. coupons used up)
+    for (const stale of tracked.get(key) ?? []) {
+      const stillActive = activeEntries.some(
+        (a) => a.storageKey === stale.windowLabel && Math.abs(a.expiresAtMs - stale.resetsAtMs) <= RESET_JITTER_TOLERANCE_MS,
+      );
+      if (stillActive) continue;
+      try {
+        await removeEvent(stale);
+      } catch (err: any) {
+        out.ok = false;
+        out.errors.push(`${account.name} (${stale.windowLabel}): ${err?.message ?? String(err)}`);
       }
+    }
 
-      const activeEntries = [...activeByKey.values()];
+    // Create or update active coupon expiration events
+    for (const entry of activeEntries) {
+      try {
+        const { body, fingerprint } = buildCouponExpiryEventBody({
+          rule,
+          account,
+          label: entry.label,
+          remaining: entry.remaining,
+          expiresAtMs: entry.expiresAtMs,
+          durationMinutes: settings.durationMinutes,
+          titleTemplate: settings.titleTemplate,
+        });
 
-      // Remove future synced coupon events that are no longer active (e.g. coupons used up)
-      const trackedFuture = db
-        .listFutureCalendarEventsForRuleAccount(rule.id, account.name, now, target)
-        .filter((row) => row.windowLabel.startsWith('coupon:'));
-      for (const stale of trackedFuture) {
-        const stillActive = activeEntries.some(
-          (a) => a.storageKey === stale.windowLabel && Math.abs(a.expiresAtMs - stale.resetsAtMs) <= RESET_JITTER_TOLERANCE_MS,
+        const existing = db.findNearbyCalendarEvent(
+          rule.id,
+          account.name,
+          entry.storageKey,
+          entry.expiresAtMs,
+          RESET_JITTER_TOLERANCE_MS,
+          target,
         );
-        if (stillActive) continue;
-        try {
-          const delUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events/${encodeURIComponent(stale.eventId)}`;
-          const delRes = await googleApiFetch(rule.googleAccountId, delUrl, { method: 'DELETE' }, fetchImpl);
-          if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
-            db.deleteCalendarEventRow(rule.id, account.name, stale.windowLabel, stale.resetsAtMs);
-            out.deleted++;
-          } else {
-            const errJson = (await delRes.json().catch(() => ({}))) as any;
-            throw new Error(errJson?.error?.message || `DELETE HTTP ${delRes.status}`);
-          }
-        } catch (err: any) {
-          out.ok = false;
-          out.errors.push(`${account.name} (${stale.windowLabel}): ${err?.message ?? String(err)}`);
+
+        if (existing && existing.resetsAtMs === entry.expiresAtMs && existing.fingerprint === fingerprint) {
+          out.skipped++;
+          continue;
         }
-      }
 
-      // Create or update active coupon expiration events
-      for (const entry of activeEntries) {
-        try {
-          const { body, fingerprint } = buildCouponExpiryEventBody({
-            rule,
-            account,
-            label: entry.label,
-            remaining: entry.remaining,
-            expiresAtMs: entry.expiresAtMs,
-            durationMinutes: settings.durationMinutes,
-            titleTemplate: settings.titleTemplate,
-          });
-
-          const existing = db.findNearbyCalendarEvent(
-            rule.id,
-            account.name,
-            entry.storageKey,
-            entry.expiresAtMs,
-            RESET_JITTER_TOLERANCE_MS,
-            target,
+        if (existing) {
+          const patchUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events/${encodeURIComponent(existing.eventId)}`;
+          const patchRes = await googleApiFetch(
+            rule.googleAccountId,
+            patchUrl,
+            {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            },
+            fetchImpl,
           );
-
-          if (existing && existing.resetsAtMs === entry.expiresAtMs && existing.fingerprint === fingerprint) {
-            out.skipped++;
+          if (patchRes.ok) {
+            db.upsertCalendarEvent(
+              {
+                ruleId: rule.id,
+                accountName: account.name,
+                windowLabel: entry.storageKey,
+                resetsAtMs: entry.expiresAtMs,
+                googleAccountId: rule.googleAccountId,
+                calendarId: rule.calendarId,
+                eventId: existing.eventId,
+                syncedAt: now,
+                fingerprint,
+              },
+              existing.resetsAtMs,
+            );
+            out.updated++;
             continue;
           }
+          if (patchRes.status !== 404 && patchRes.status !== 410) {
+            const errJson = (await patchRes.json().catch(() => ({}))) as any;
+            throw new Error(errJson?.error?.message || `PATCH HTTP ${patchRes.status}`);
+          }
+          db.deleteCalendarEventRow(rule.id, account.name, entry.storageKey, existing.resetsAtMs);
+        }
 
-          if (existing) {
-            const patchUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events/${encodeURIComponent(existing.eventId)}`;
+        const remote = await findRemoteDuplicateCouponEvent(
+          rule.googleAccountId,
+          rule.calendarId,
+          account.name,
+          entry.label,
+          entry.expiresAtMs,
+          fetchImpl,
+        );
+        if (remote) {
+          const remoteRounded =
+            remote.startMs != null ? Math.round(remote.startMs / 60_000) * 60_000 : null;
+          if (remoteRounded !== entry.expiresAtMs || remote.summary !== body.summary) {
+            const patchUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events/${encodeURIComponent(remote.id)}`;
             const patchRes = await googleApiFetch(
               rule.googleAccountId,
               patchUrl,
@@ -572,74 +675,6 @@ async function runCalendarSyncInternal(
               fetchImpl,
             );
             if (patchRes.ok) {
-              db.upsertCalendarEvent(
-                {
-                  ruleId: rule.id,
-                  accountName: account.name,
-                  windowLabel: entry.storageKey,
-                  resetsAtMs: entry.expiresAtMs,
-                  googleAccountId: rule.googleAccountId,
-                  calendarId: rule.calendarId,
-                  eventId: existing.eventId,
-                  syncedAt: now,
-                  fingerprint,
-                },
-                existing.resetsAtMs,
-              );
-              out.updated++;
-              continue;
-            }
-            if (patchRes.status !== 404 && patchRes.status !== 410) {
-              const errJson = (await patchRes.json().catch(() => ({}))) as any;
-              throw new Error(errJson?.error?.message || `PATCH HTTP ${patchRes.status}`);
-            }
-            db.deleteCalendarEventRow(rule.id, account.name, entry.storageKey, existing.resetsAtMs);
-          }
-
-          const remote = await findRemoteDuplicateCouponEvent(
-            rule.googleAccountId,
-            rule.calendarId,
-            rule.id,
-            account.name,
-            entry.label,
-            entry.expiresAtMs,
-            fetchImpl,
-          );
-          if (remote) {
-            const remoteRounded =
-              remote.startMs != null ? Math.round(remote.startMs / 60_000) * 60_000 : null;
-            if (remoteRounded !== entry.expiresAtMs || remote.summary !== body.summary) {
-              const patchUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events/${encodeURIComponent(remote.id)}`;
-              const patchRes = await googleApiFetch(
-                rule.googleAccountId,
-                patchUrl,
-                {
-                  method: 'PATCH',
-                  headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify(body),
-                },
-                fetchImpl,
-              );
-              if (patchRes.ok) {
-                db.upsertCalendarEvent({
-                  ruleId: rule.id,
-                  accountName: account.name,
-                  windowLabel: entry.storageKey,
-                  resetsAtMs: entry.expiresAtMs,
-                  googleAccountId: rule.googleAccountId,
-                  calendarId: rule.calendarId,
-                  eventId: remote.id,
-                  syncedAt: now,
-                  fingerprint,
-                });
-                out.updated++;
-                continue;
-              }
-              if (patchRes.status !== 404 && patchRes.status !== 410) {
-                const errJson = (await patchRes.json().catch(() => ({}))) as any;
-                throw new Error(errJson?.error?.message || `PATCH HTTP ${patchRes.status}`);
-              }
-            } else {
               db.upsertCalendarEvent({
                 ruleId: rule.id,
                 accountName: account.name,
@@ -651,43 +686,61 @@ async function runCalendarSyncInternal(
                 syncedAt: now,
                 fingerprint,
               });
-              out.skipped++;
+              out.updated++;
               continue;
             }
+            if (patchRes.status !== 404 && patchRes.status !== 410) {
+              const errJson = (await patchRes.json().catch(() => ({}))) as any;
+              throw new Error(errJson?.error?.message || `PATCH HTTP ${patchRes.status}`);
+            }
+          } else {
+            db.upsertCalendarEvent({
+              ruleId: rule.id,
+              accountName: account.name,
+              windowLabel: entry.storageKey,
+              resetsAtMs: entry.expiresAtMs,
+              googleAccountId: rule.googleAccountId,
+              calendarId: rule.calendarId,
+              eventId: remote.id,
+              syncedAt: now,
+              fingerprint,
+            });
+            out.skipped++;
+            continue;
           }
-
-          const createUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events`;
-          const createRes = await googleApiFetch(
-            rule.googleAccountId,
-            createUrl,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(body),
-            },
-            fetchImpl,
-          );
-          const createdJson = (await createRes.json().catch(() => ({}))) as Record<string, any>;
-          if (!createRes.ok || typeof createdJson.id !== 'string') {
-            const msg = createdJson?.error?.message || `POST HTTP ${createRes.status}`;
-            throw new Error(msg);
-          }
-          db.upsertCalendarEvent({
-            ruleId: rule.id,
-            accountName: account.name,
-            windowLabel: entry.storageKey,
-            resetsAtMs: entry.expiresAtMs,
-            googleAccountId: rule.googleAccountId,
-            calendarId: rule.calendarId,
-            eventId: createdJson.id,
-            syncedAt: now,
-            fingerprint,
-          });
-          out.created++;
-        } catch (err: any) {
-          out.ok = false;
-          out.errors.push(`${account.name} (${entry.label}): ${err?.message ?? String(err)}`);
         }
+
+        const createUrl = `${GOOGLE_CALENDAR_API}/calendars/${calEnc}/events`;
+        const createRes = await googleApiFetch(
+          rule.googleAccountId,
+          createUrl,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+          fetchImpl,
+        );
+        const createdJson = (await createRes.json().catch(() => ({}))) as Record<string, any>;
+        if (!createRes.ok || typeof createdJson.id !== 'string') {
+          const msg = createdJson?.error?.message || `POST HTTP ${createRes.status}`;
+          throw new Error(msg);
+        }
+        db.upsertCalendarEvent({
+          ruleId: rule.id,
+          accountName: account.name,
+          windowLabel: entry.storageKey,
+          resetsAtMs: entry.expiresAtMs,
+          googleAccountId: rule.googleAccountId,
+          calendarId: rule.calendarId,
+          eventId: createdJson.id,
+          syncedAt: now,
+          fingerprint,
+        });
+        out.created++;
+      } catch (err: any) {
+        out.ok = false;
+        out.errors.push(`${account.name} (${entry.label}): ${err?.message ?? String(err)}`);
       }
     }
   }
