@@ -17,13 +17,17 @@ import { extractOAuthErrorCode, isTerminalRefreshError } from './types.js';
 
 let tmpHome: string;
 const origAsxHome = process.env.ASX_HOME;
+const originalHome = process.env.HOME;
 
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-v2-prov-'));
   process.env.ASX_HOME = tmpHome;
+  process.env.HOME = tmpHome;
 });
 
 afterEach(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
   if (origAsxHome === undefined) delete process.env.ASX_HOME;
   else process.env.ASX_HOME = origAsxHome;
   fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -385,6 +389,35 @@ describe('OAuth token refresh (idle accounts)', () => {
       });
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('recovers an agy rotation after a concurrent snapshot change without reusing the consumed token', async () => {
+    upsertAccount({ name: 'live', provider: 'agy', kind: 'single_slot' });
+    const profileDir = getProfileDir('agy', 'idle');
+    const account = upsertAccount({ name: 'idle', provider: 'agy', kind: 'single_slot', profileDir });
+    const old = JSON.stringify({ access_token: 'one', refresh_token: 'original' });
+    writeAgySnapshot(profileDir, old);
+    const originalSecret = process.env.ASX_AGY_OAUTH_CLIENT_SECRET;
+    const originalFetch = globalThis.fetch;
+    let requests = 0;
+    try {
+      process.env.ASX_AGY_OAUTH_CLIENT_SECRET = 'fixture';
+      globalThis.fetch = (async () => {
+        requests++;
+        writeAgySnapshot(profileDir, JSON.stringify({ access_token: 'other', refresh_token: 'different' }));
+        return Response.json({ access_token: 'two', refresh_token: 'rotated' });
+      }) as unknown as typeof fetch;
+      expect(await agyProvider.refreshIfIdle(account, { force: true })).toMatchObject({ ok: false });
+      expect(parseAgyToken(readAgySnapshot(profileDir))?.refreshToken).toBe('different');
+      writeAgySnapshot(profileDir, old);
+      expect(await agyProvider.refreshIfIdle(account, { force: true })).toEqual({ ok: true, refreshed: true });
+      expect(parseAgyToken(readAgySnapshot(profileDir))?.refreshToken).toBe('rotated');
+      expect(requests).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalSecret === undefined) delete process.env.ASX_AGY_OAUTH_CLIENT_SECRET;
+      else process.env.ASX_AGY_OAUTH_CLIENT_SECRET = originalSecret;
     }
   });
 

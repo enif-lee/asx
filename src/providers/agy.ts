@@ -1,24 +1,30 @@
-import { spawnSync } from 'node:child_process';
+import { commitFiles, loginEnv, readOptional, replaceFile, runLogin } from './login.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  deleteKeychainPassword,
   isMacOS,
   readKeychainPassword,
   writeKeychainPassword,
 } from '../platform/macos-keychain.js';
 import { getRunningAgyPids } from '../platform/process.js';
 import {
+  checkIdentity,
   getAccount,
+  registrationLock,
+  registrationProfile,
+  validateRegistration,
   getActiveAccountName,
   setActiveAccount,
   upsertAccount,
   type AccountRecord,
 } from '../store/accounts.js';
-import { atomicWriteText, ensureDir } from '../store/fsutil.js';
-import { withDirLock } from '../store/lock.js';
-import { getDefaultAgyTokenPath, getLocksDir, getProfileDir } from '../store/paths.js';
+import { withDirLock, withDirLockSync } from '../store/lock.js';
+import { findStashedSuccessor, retireStashedSuccessor, sha256Hex, stashSuccessor } from '../store/unclaimed.js';
+import { getAgySlotLock, getDefaultAgyTokenPath, getLocksDir, getProfileDir, getUnclaimedDir } from '../store/paths.js';
 import {
   computeWindowStart,
+  decodeJwtPayload,
   extractOAuthErrorCode,
   isTerminalRefreshError,
   REFRESH_EXPIRY_BUFFER_MS,
@@ -212,98 +218,73 @@ async function resolveAgyProject(accessToken: string, signal?: AbortSignal): Pro
   return AGY_DEFAULT_PROJECT;
 }
 
-function snapshotPath(profileDir: string): string {
-  return path.join(profileDir, 'token.json');
+interface AgySlot {
+  file: string | null;
+  keychain: string | null;
 }
 
-function keychainSnapshotPath(profileDir: string): string {
-  return path.join(profileDir, 'keychain.raw');
+function readSlot(): AgySlot {
+  return {
+    file: readOptional(getDefaultAgyTokenPath()),
+    keychain: isMacOS() ? readKeychainPassword(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT) : null,
+  };
+}
+
+function slotToken(slot: AgySlot): string | null {
+  const file = parseAgyToken(slot.file);
+  const keychain = parseAgyToken(slot.keychain);
+  if (slot.file && slot.keychain && (!file?.accessToken || file.accessToken !== keychain?.accessToken ||
+      (file.email && keychain.email && file.email !== keychain.email) ||
+      (file.refreshToken && keychain.refreshToken && file.refreshToken !== keychain.refreshToken))) {
+    throw new Error('agy token file and Keychain disagree. Sign in to agy again before capturing credentials.');
+  }
+  return file?.accessToken ? slot.file : keychain?.accessToken ? slot.keychain : null;
 }
 
 export function readLiveAgyToken(): string | null {
-  const filePath = getDefaultAgyTokenPath();
-  try {
-    if (fs.existsSync(filePath)) {
-      const text = fs.readFileSync(filePath, 'utf8');
-      if (text.trim() && parseAgyToken(text)?.accessToken) return text;
-    }
-  } catch {
-    // fall through to keychain
-  }
-  if (isMacOS()) {
-    try {
-      const kc = readKeychainPassword(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
-      if (kc && kc.trim() && parseAgyToken(kc)?.accessToken) return kc;
-    } catch {
-      // ignore
-    }
-  }
-  return null;
+  return slotToken(readSlot());
 }
 
-function readLiveAgyKeychainRaw(): string | null {
-  if (!isMacOS()) return null;
-  try {
-    const kc = readKeychainPassword(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT);
-    return kc && kc.trim() ? kc : null;
-  } catch {
-    return null;
+function writeSlot(slot: AgySlot): void {
+  replaceFile(getDefaultAgyTokenPath(), slot.file);
+  if (!isMacOS()) return;
+  if (slot.keychain !== null) {
+    writeKeychainPassword(AGY_KEYCHAIN_SERVICE, slot.keychain, AGY_KEYCHAIN_ACCOUNT);
+  } else if (!deleteKeychainPassword(AGY_KEYCHAIN_SERVICE, AGY_KEYCHAIN_ACCOUNT)) {
+    throw new Error('Cannot clear the agy Keychain slot');
   }
 }
 
-export function writeLiveAgyToken(raw: string, keychainRaw?: string | null): void {
-  const prevFile = readLiveAgyToken();
-  const prevKc = isMacOS() && keychainRaw ? readLiveAgyKeychainRaw() : null;
+function switchSlot<T>(before: AgySlot, after: AgySlot, commit: () => T): T {
+  slotToken(after);
   try {
-    atomicWriteText(getDefaultAgyTokenPath(), raw, 0o600);
-    if (isMacOS() && keychainRaw) {
-      writeKeychainPassword(AGY_KEYCHAIN_SERVICE, keychainRaw, AGY_KEYCHAIN_ACCOUNT);
-    }
+    writeSlot(after);
+    return commit();
   } catch (err) {
-    // Rollback on partial failure
-    try {
-      if (prevFile) atomicWriteText(getDefaultAgyTokenPath(), prevFile, 0o600);
-      if (isMacOS() && prevKc) writeKeychainPassword(AGY_KEYCHAIN_SERVICE, prevKc, AGY_KEYCHAIN_ACCOUNT);
-    } catch {
-      // best-effort rollback
-    }
+    writeSlot(before);
     throw err;
   }
 }
 
 export function readAgySnapshot(profileDir: string): string | null {
-  try {
-    const p = snapshotPath(profileDir);
-    if (fs.existsSync(p)) {
-      const raw = fs.readFileSync(p, 'utf8');
-      return raw.trim() ? raw : null;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+  return readOptional(path.join(profileDir, 'token.json'));
 }
 
-function readAgyKeychainSnapshot(profileDir: string): string | null {
-  try {
-    const p = keychainSnapshotPath(profileDir);
-    if (fs.existsSync(p)) {
-      const raw = fs.readFileSync(p, 'utf8');
-      return raw.trim() ? raw : null;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+function readSnapshot(profileDir: string): AgySlot {
+  return {
+    file: readAgySnapshot(profileDir),
+    keychain: isMacOS() ? readOptional(path.join(profileDir, 'keychain.raw')) : null,
+  };
 }
 
-export function writeAgySnapshot(profileDir: string, raw: string, captureLiveKeychain = false): void {
-  ensureDir(profileDir, 0o700);
-  atomicWriteText(snapshotPath(profileDir), raw, 0o600);
-  if (captureLiveKeychain) {
-    const kc = readLiveAgyKeychainRaw();
-    if (kc) atomicWriteText(keychainSnapshotPath(profileDir), kc, 0o600);
-  }
+function saveSnapshot<T>(dir: string, slot: AgySlot, commit: () => T): T {
+  const raw = slotToken(slot);
+  if (!raw) throw new Error('No usable agy OAuth token found');
+  return commitFiles(dir, { 'token.json': raw, 'keychain.raw': slot.keychain }, commit);
+}
+
+export function writeAgySnapshot(profileDir: string, raw: string): void {
+  saveSnapshot(profileDir, { file: raw, keychain: null }, () => {});
 }
 
 export function parseAgyToken(raw: string | null): {
@@ -319,6 +300,8 @@ export function parseAgyToken(raw: string | null): {
     const tok = d.token && typeof d.token === 'object' ? d.token : d;
     const accessToken = tok.access_token ?? tok.accessToken ?? d.access_token ?? d.accessToken;
     const refreshToken = tok.refresh_token ?? tok.refreshToken ?? d.refresh_token ?? d.refreshToken;
+    const idToken = d.id_token ?? tok.id_token;
+    const claims = typeof idToken === 'string' ? decodeJwtPayload(idToken) : null;
     const email =
       typeof d.id_token_email === 'string'
         ? d.id_token_email
@@ -326,7 +309,7 @@ export function parseAgyToken(raw: string | null): {
           ? d.email
           : typeof tok.email === 'string'
             ? tok.email
-            : undefined;
+            : typeof claims?.email === 'string' ? claims.email : undefined;
     const rawExpiry = tok.expiry_date ?? tok.expiry ?? d.expiry_date ?? d.expiry;
     let expiry: number | undefined;
     if (typeof rawExpiry === 'number' && Number.isFinite(rawExpiry)) {
@@ -336,7 +319,8 @@ export function parseAgyToken(raw: string | null): {
       const ms = Date.parse(normalized);
       if (Number.isFinite(ms)) expiry = ms;
     }
-    return { accessToken, refreshToken, email, expiry };
+    if (typeof accessToken !== 'string' || !accessToken.trim()) return null;
+    return { accessToken, refreshToken: typeof refreshToken === 'string' ? refreshToken : undefined, email, expiry };
   } catch {
     return null;
   }
@@ -391,36 +375,109 @@ async function handleRunningAgyBeforeMutate(
   await killPidsGracefully(running);
 }
 
-/**
- * Single-slot switch for `agy`:
- * 1) Prompts to force-kill if another `agy` process is running (or refuses in non-TTY)
- * 2) Captures current live token back into the outgoing active account snapshot
- * 3) Writes target snapshot into OS Keychain (`gemini`/`antigravity`) + token file
- */
-export async function switchAgyAccount(targetName: string, options: { force?: boolean } = {}): Promise<void> {
-  const target = getAccount(targetName, 'agy');
-  if (!target) throw new Error(`Agy account "${targetName}" not found`);
+function agyDir(account: AccountRecord): string {
+  return account.profileDir ?? getProfileDir('agy', account.name);
+}
 
+// An active name is local to ASX_HOME. A different home or a direct agy login
+// may already own the machine-wide live slot.
+function ownsSlot(account: AccountRecord, raw: string | null): boolean {
+  const live = parseAgyToken(raw);
+  if (!live) return false;
+  const saved = parseAgyToken(readAgySnapshot(agyDir(account)));
+  const email = account.identity?.email ?? saved?.email;
+  if (email && live.email) return email.toLowerCase() === live.email.toLowerCase();
+  return live.accessToken === saved?.accessToken ||
+    Boolean(live.refreshToken && live.refreshToken === saved?.refreshToken);
+}
+
+function accountToken(account: AccountRecord): string | null {
+  if (getActiveAccountName('agy') === account.name) {
+    const raw = readLiveAgyToken();
+    if (ownsSlot(account, raw)) return raw;
+  }
+  return readAgySnapshot(agyDir(account));
+}
+
+// Called under the host slot lock both for a fresh response and when adopting a
+// successor that could not be committed while an interactive login held the slot.
+function persistRefresh(account: AccountRecord, consumed: string, updated: string): void {
+  const dir = agyDir(account);
+  const current = getAccount(account.name, 'agy');
+  if (!current || current.credentialId !== account.credentialId || !fs.existsSync(dir)) {
+    throw new Error('agy account changed during refresh');
+  }
+  const active = getActiveAccountName('agy') === account.name;
+  if (active && getRunningAgyPids().length) throw new Error('agy became active during refresh');
+  const slot = active ? readSlot() : null;
+  const owned = slot && ownsSlot(account, slotToken(slot));
+  const previous = owned ? slot : readSnapshot(dir);
+  if (parseAgyToken(slotToken(previous))?.refreshToken !== consumed) {
+    throw new Error('agy token changed during refresh');
+  }
+  const after = { file: updated, keychain: previous.keychain ? updated : null };
+  const persist = () => saveSnapshot(dir, after, () => {});
+  if (owned) switchSlot(slot, after, persist);
+  else persist();
+}
+
+function backupActive(slot: AgySlot): void {
+  const name = getActiveAccountName('agy');
+  const active = name && getAccount(name, 'agy');
+  const raw = slotToken(slot);
+  if (!raw) {
+    if (slot.file || slot.keychain) throw new Error('Cannot replace an unreadable agy credential');
+    return;
+  }
+  if (active && ownsSlot(active, raw)) {
+    saveSnapshot(agyDir(active), slot, () => {});
+    return;
+  }
+  // A direct login or another ASX home may have rotated this token. Keep it
+  // recoverable without associating it with an unrelated local account.
+  const dir = path.join(getUnclaimedDir(), 'agy-' + sha256Hex(raw).slice(0, 16));
+  saveSnapshot(dir, slot, () => {});
+  console.warn(`Saved the unrecognized agy login in ${dir}`);
+}
+
+function registerSlot(name: string, slot: AgySlot, label?: string): AccountRecord {
+  const existing = validateRegistration('agy', name, 'single_slot');
+  const profileDir = registrationProfile('agy', name, existing);
+  const parsed = parseAgyToken(slotToken(slot));
+  if (!parsed) throw new Error('No live agy OAuth token found. Complete sign-in before exiting agy.');
+  const identity = { email: parsed.email };
+  checkIdentity(existing, identity);
+  return saveSnapshot(profileDir, slot, () => upsertAccount(
+    { name, provider: 'agy', kind: 'single_slot', label, profileDir, identity },
+    { setActive: true },
+  ));
+}
+
+export function importAgySlot(name: string, expected: string, label?: string): AccountRecord {
+  return withDirLockSync(getAgySlotLock(), () => {
+    const slot = readSlot();
+    if (slotToken(slot) !== expected) throw new Error('agy credentials changed during import. Retry import.');
+    return registerSlot(name, slot, label);
+  }, 0, 15_000);
+}
+
+export async function switchAgyAccount(
+  targetName: string,
+  options: { force?: boolean; onSwitched?: (account: AccountRecord) => void } = {},
+): Promise<void> {
+  if (!getAccount(targetName, 'agy')) throw new Error(`Agy account "${targetName}" not found`);
   await handleRunningAgyBeforeMutate('switch agy account', options);
-
-  const lockDir = path.join(getLocksDir(), 'agy-slot.lock');
-  await withDirLock(lockDir, () => {
-    const prevName = getActiveAccountName('agy');
-    if (prevName && prevName !== targetName) {
-      const prevAcct = getAccount(prevName, 'agy');
-      const live = readLiveAgyToken();
-      if (prevAcct && live) {
-        writeAgySnapshot(prevAcct.profileDir ?? getProfileDir('agy', prevName), live, true);
-      }
-    }
-
-    const targetDir = target.profileDir ?? getProfileDir('agy', targetName);
-    const snap = readAgySnapshot(targetDir);
-    if (!snap) {
-      throw new Error(`No saved snapshot for agy account "${targetName}". Run: asx login agy ${targetName}`);
-    }
-    writeLiveAgyToken(snap, readAgyKeychainSnapshot(targetDir));
-    setActiveAccount('agy', targetName);
+  await withDirLock(getAgySlotLock(), () => {
+    if (getRunningAgyPids().length) throw new Error('agy is still running');
+    const target = getAccount(targetName, 'agy');
+    if (!target) throw new Error(`Agy account "${targetName}" not found`);
+    const before = readSlot();
+    backupActive(before);
+    const after = readSnapshot(agyDir(target));
+    const raw = slotToken(after);
+    if (!raw || !ownsSlot(target, raw)) throw new Error(`Missing or mismatched agy snapshot for "${targetName}"`);
+    switchSlot(before, after, () => setActiveAccount('agy', targetName));
+    options.onSwitched?.(target);
   });
 }
 
@@ -430,54 +487,27 @@ export const agyProvider: ProviderAdapter = {
   binary: 'agy',
 
   async login(accountName: string, options: LoginOptions = {}): Promise<AccountRecord> {
-    if (!options.fromLive) {
-      await handleRunningAgyBeforeMutate('run agy login');
-    }
-
-    const profileDir = getProfileDir('agy', accountName);
-    ensureDir(profileDir, 0o700);
-
-    const slotLock = path.join(getLocksDir(), 'agy-slot.lock');
-    return withDirLock(
-      slotLock,
-      () => {
-        // Backup outgoing active account before running `agy login`
-        const prevName = getActiveAccountName('agy');
-        if (prevName && prevName !== accountName) {
-          const prevAcct = getAccount(prevName, 'agy');
-          const liveBefore = readLiveAgyToken();
-          if (prevAcct && liveBefore) {
-            writeAgySnapshot(prevAcct.profileDir ?? getProfileDir('agy', prevName), liveBefore, true);
-          }
+    validateRegistration('agy', accountName, 'single_slot');
+    return withDirLock(registrationLock(accountName), async () => {
+      if (!options.fromLive) await handleRunningAgyBeforeMutate('run agy login');
+      return withDirLock(getAgySlotLock(), async () => {
+        validateRegistration('agy', accountName, 'single_slot');
+        const before = readSlot();
+        if (options.fromLive) return registerSlot(accountName, before, options.label);
+        if (getRunningAgyPids().length) throw new Error('agy is still running');
+        backupActive(before);
+        try {
+          // agy has no login subcommand. Start the unauthenticated TUI.
+          if (before.file !== null || before.keychain !== null) writeSlot({ file: null, keychain: null });
+          console.log('Sign in inside agy, then exit.');
+          await runLogin('agy', [], loginEnv());
+          return registerSlot(accountName, readSlot(), options.label);
+        } catch (err) {
+          writeSlot(before);
+          throw err;
         }
-
-        if (!options.fromLive) {
-          const res = spawnSync('agy', ['login'], { stdio: 'inherit' });
-          if (res.error) throw new Error(`Failed to execute 'agy': ${res.error.message}`);
-          if (res.status !== 0) throw new Error(`agy login exited with code ${res.status ?? 1}`);
-        }
-
-        const live = readLiveAgyToken();
-        const parsed = parseAgyToken(live);
-        if (!live || !parsed?.accessToken) {
-          throw new Error('No live agy OAuth token found in Keychain or ~/.gemini/antigravity-cli/antigravity-oauth-token');
-        }
-
-        writeAgySnapshot(profileDir, live, true);
-        return upsertAccount(
-          {
-            name: accountName,
-            provider: 'agy',
-            kind: 'single_slot',
-            label: options.label ?? parsed.email,
-            profileDir,
-            identity: { email: parsed.email },
-          },
-          { setActive: true },
-        );
-      },
-      { timeoutMs: 10_000, stalenessMs: 300_000 },
-    );
+      });
+    });
   },
 
   hasCredential(account: AccountRecord): boolean {
@@ -486,9 +516,7 @@ export const agyProvider: ProviderAdapter = {
   },
 
   async fetchUsage(account: AccountRecord, signal?: AbortSignal): Promise<UsageResult> {
-    const profileDir = account.profileDir ?? getProfileDir('agy', account.name);
-    const isActive = getActiveAccountName('agy') === account.name;
-    const raw = (isActive ? readLiveAgyToken() : null) ?? readAgySnapshot(profileDir);
+    const raw = accountToken(account);
     const parsed = parseAgyToken(raw);
     if (!parsed?.accessToken) {
       return { ok: false, windows: [], error: 'No agy OAuth token stored' };
@@ -556,15 +584,13 @@ export const agyProvider: ProviderAdapter = {
   ): Promise<RefreshResult> {
     const clientSecret = process.env.ASX_AGY_OAUTH_CLIENT_SECRET?.trim();
     if (!clientSecret) return { ok: true, refreshed: false };
-    const profileDir = account.profileDir ?? getProfileDir('agy', account.name);
     if (getActiveAccountName('agy') === account.name && getRunningAgyPids().length > 0) {
       return { ok: false, skippedBusy: true, error: 'Active agy process is running; refresh skipped' };
     }
 
     // Fast path before acquiring locks on proactive checks when the token is still fresh
     if (!options.force) {
-      const isActive = getActiveAccountName('agy') === account.name;
-      const quickRaw = (isActive ? readLiveAgyToken() : null) ?? readAgySnapshot(profileDir);
+      const quickRaw = accountToken(account);
       const quickParsed = parseAgyToken(quickRaw);
       if (
         !quickParsed ||
@@ -577,7 +603,7 @@ export const agyProvider: ProviderAdapter = {
     }
 
     const consumeLock = path.join(getLocksDir(), `consume-${account.name}.lock`);
-    const slotLock = path.join(getLocksDir(), 'agy-slot.lock');
+    const slotLock = getAgySlotLock();
 
     try {
       return await withDirLock(
@@ -585,6 +611,7 @@ export const agyProvider: ProviderAdapter = {
         async () => {
           let raw: string | null = null;
           let busy = false;
+          let adopted = false;
 
           await withDirLock(slotLock, () => {
             const isActive = getActiveAccountName('agy') === account.name;
@@ -592,8 +619,18 @@ export const agyProvider: ProviderAdapter = {
               busy = true;
               return;
             }
-            raw = (isActive ? readLiveAgyToken() : null) ?? readAgySnapshot(profileDir);
+            raw = accountToken(account);
+            const refreshToken = parseAgyToken(raw)?.refreshToken;
+            if (!refreshToken) return;
+            const saved = findStashedSuccessor(account.name, 'agy', `rt:${sha256Hex(refreshToken)}`);
+            if (saved) {
+              persistRefresh(account, refreshToken, saved.credentials);
+              retireStashedSuccessor(saved.id);
+              adopted = true;
+            }
           }, { signal: options.signal });
+
+          if (adopted) return { ok: true, refreshed: true };
 
           if (busy) {
             return { ok: false, skippedBusy: true, error: 'Active agy process is running; refresh skipped' };
@@ -654,48 +691,12 @@ export const agyProvider: ProviderAdapter = {
             }
             const updated = JSON.stringify(root);
 
-            if (!fs.existsSync(profileDir)) {
-              return { ok: false, error: 'Profile removed during refresh' };
-            }
-
-            let skippedConcurrent = false;
-            await withDirLock(slotLock, () => {
-              if (!fs.existsSync(profileDir)) {
-                skippedConcurrent = true;
-                return;
-              }
-              const isActive = getActiveAccountName('agy') === account.name;
-              if (isActive && getRunningAgyPids().length > 0) {
-                skippedConcurrent = true;
-                return;
-              }
-              const latest = (isActive ? readLiveAgyToken() : null) ?? readAgySnapshot(profileDir);
-              const latestRt = parseAgyToken(latest)?.refreshToken;
-              if (latestRt && latestRt !== parsed.refreshToken) {
-                skippedConcurrent = true;
-                return;
-              }
-
-              writeAgySnapshot(profileDir, updated);
-              // Keep JSON keychain.raw in sync for both active and inactive snapshots (skip non-JSON raw blobs)
-              const existingKcSnap = readAgyKeychainSnapshot(profileDir);
-              const kcSnapIsJson = Boolean(existingKcSnap && parseAgyToken(existingKcSnap)?.accessToken);
-              if (kcSnapIsJson) {
-                atomicWriteText(keychainSnapshotPath(profileDir), updated, 0o600);
-              }
-              if (isActive) {
-                writeLiveAgyToken(updated);
-                if (isMacOS() && kcSnapIsJson) {
-                  try {
-                    writeKeychainPassword(AGY_KEYCHAIN_SERVICE, updated, AGY_KEYCHAIN_ACCOUNT);
-                  } catch {
-                    // locked/unavailable Keychain: live token file already holds the refreshed token
-                  }
-                }
-              }
-            });
-            if (skippedConcurrent) {
-              return { ok: false, error: 'Agy token modified or became active during refresh' };
+            const consumed = parsed.refreshToken;
+            try {
+              await withDirLock(slotLock, () => persistRefresh(account, consumed, updated));
+            } catch (err) {
+              stashSuccessor(account.name, 'agy', `rt:${sha256Hex(consumed)}`, updated, 'persist-failed');
+              throw err;
             }
             return { ok: true, refreshed: true };
           } catch (err: any) {

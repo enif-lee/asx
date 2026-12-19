@@ -2,7 +2,7 @@ import path from 'node:path';
 import { withDirLock } from '../store/lock.js';
 import { getLocksDir } from '../store/paths.js';
 import { getAdapterForAccount } from '../providers/index.js';
-import { getAccount, listAccounts, normalizeProvider, type AccountRecord } from '../store/accounts.js';
+import { getAccount, listAccounts, normalizeProvider, registrationInProgress, type AccountRecord } from '../store/accounts.js';
 import { loadSettings } from '../store/settings.js';
 import type { RefreshResult, UsageResult } from '../providers/types.js';
 import type { StatsDb } from '../store/sqlite.js';
@@ -105,6 +105,7 @@ export class UsagePoller {
   }
 
   private pollAccount(account: AccountRecord, force: boolean, signal?: AbortSignal): Promise<PollOutcome | null> {
+    if (registrationInProgress(account.name)) return Promise.resolve(null);
     const current = this.pending.get(account.name);
     if (current) return current;
     const before = this.db.getPollState(account.name);
@@ -115,13 +116,14 @@ export class UsagePoller {
     const task = withDirLock(lock, async () => {
       // Another standalone CLI may have refreshed this account while we waited.
       const state = this.db.getPollState(account.name);
-      if (signal?.aborted || state?.nextPollAt !== before?.nextPollAt) return null;
+      if (signal?.aborted || state?.nextPollAt !== before?.nextPollAt ||
+          getAccount(account.name)?.credentialId !== account.credentialId) return null;
       const { result, refreshed, deferred, needsRelogin } = await this.fetchAccount(account, signal);
       if (signal?.aborted) return null;
       // Serialize the identity check and writes against rename/delete transactions.
       const outcome = this.db.db.transaction(() => {
         const current = getAccount(account.name, account.provider);
-        if (!current || current.disabled || current.addedAt !== account.addedAt) return null;
+        if (!current || current.disabled || current.addedAt !== account.addedAt || current.credentialId !== account.credentialId) return null;
         if (!result.ok) {
           const error = result.error ?? 'Unknown usage error';
           this.recordFailure(
@@ -198,6 +200,9 @@ export class UsagePoller {
           return failure(preTransientError);
         }
         if (!refreshed) {
+          // A different CLI may have completed login while the usage request was in flight.
+          if (getAccount(account.name)?.credentialId !== account.credentialId ||
+              registrationInProgress(account.name)) return failure('Login changed', { deferred: true });
           const ref = await adapter.refreshIfIdle(account, { force: true, signal }).catch((err): RefreshResult => ({
             ok: false,
             error: err instanceof Error ? err.message : String(err),

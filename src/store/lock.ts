@@ -152,20 +152,13 @@ export function withDirLockSync<T>(
       if (err?.code !== 'EEXIST') throw err;
     }
 
-    if (Date.now() - start >= timeoutMs) {
-      throw new LockTimeoutError(lockDir);
-    }
-
     try {
       const st = fs.statSync(lockDir);
-      if (Date.now() - st.mtimeMs > stalenessMs) {
-        tryRemoveIfStale(lockDir, stalenessMs);
-        continue;
-      }
+      if (Date.now() - st.mtimeMs > stalenessMs && tryRemoveIfStale(lockDir, stalenessMs)) continue;
     } catch {
       // retry
     }
-
+    if (Date.now() - start >= timeoutMs) throw new LockTimeoutError(lockDir);
     Bun.sleepSync(25 + Math.floor(Math.random() * 25));
   }
 

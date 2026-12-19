@@ -1,10 +1,11 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { loginEnv, nativeLogin, runLogin } from './login.js';
 import { promisify } from 'node:util';
 import { getLiveProfilePids } from '../platform/process.js';
-import { upsertAccount, type AccountRecord } from '../store/accounts.js';
-import { atomicWriteText, ensureDir, readJsonSafe } from '../store/fsutil.js';
+import { type AccountRecord } from '../store/accounts.js';
+import { atomicWriteText, readJsonSafe } from '../store/fsutil.js';
 import { withDirLock } from '../store/lock.js';
 import { getLocksDir, getProfileDir } from '../store/paths.js';
 import {
@@ -36,6 +37,7 @@ const CODEX_OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 const CODEX_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token';
 
 interface CodexAuth {
+  apiKey?: boolean;
   accessToken?: string;
   refreshToken?: string;
   accountId?: string;
@@ -43,7 +45,7 @@ interface CodexAuth {
   expiresAtMs?: number | null;
 }
 
-function parseCodexAuthJson(data: any): CodexAuth | null {
+export function parseCodexAuthJson(data: any): CodexAuth | null {
   if (!data || typeof data !== 'object') return null;
 
   const tokens = data.tokens && typeof data.tokens === 'object' ? data.tokens : data;
@@ -65,8 +67,8 @@ function parseCodexAuthJson(data: any): CodexAuth | null {
         : undefined;
   const email = typeof claims?.email === 'string' ? claims.email : undefined;
 
-  if (!accessToken) return null;
-  return { accessToken, refreshToken, accountId, email, expiresAtMs: jwtExpiryMs(accessToken) };
+  if (!accessToken?.trim()) return null;
+  return { apiKey: typeof tokens.access_token !== 'string', accessToken, refreshToken, accountId, email, expiresAtMs: jwtExpiryMs(accessToken) };
 }
 
 export function readCodexAuth(profileDir: string): CodexAuth | null {
@@ -214,39 +216,19 @@ export const codexProvider: ProviderAdapter = {
   envHomeKey: 'CODEX_HOME',
 
   async login(accountName: string, options: LoginOptions = {}): Promise<AccountRecord> {
-    const profileDir = getProfileDir('codex', accountName);
-    ensureDir(profileDir, 0o700);
-
-    const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: profileDir };
-    delete env.OPENAI_API_KEY;
-
-    const res = spawnSync('codex', ['login'], {
-      stdio: 'inherit',
-      env,
-      cwd: profileDir,
+    return nativeLogin('codex', accountName, options, async (dir) => {
+      const args = ['login'];
+      if (options.deviceAuth) args.push('--device-auth');
+      if (options.withApiKey) args.push('--with-api-key');
+      if (options.withAccessToken) args.push('--with-access-token');
+      await runLogin('codex', args, { ...loginEnv(), CODEX_HOME: dir }, dir);
+      const auth = readCodexAuth(dir);
+      if (!auth?.accessToken?.trim()) throw new Error('Codex login did not save a usable token in auth.json');
+      return {
+        files: { 'auth.json': fs.readFileSync(path.join(dir, 'auth.json'), 'utf8') },
+        identity: { email: auth.email, accountUuid: auth.accountId },
+      };
     });
-    if (res.error) throw new Error(`Failed to execute 'codex': ${res.error.message}`);
-    if (res.status !== 0) throw new Error(`codex login exited with code ${res.status ?? 1}`);
-
-    const auth = readCodexAuth(profileDir);
-    if (!auth?.accessToken) {
-      throw new Error(`codex login completed, but no auth.json token was found in ${profileDir}`);
-    }
-
-    return upsertAccount(
-      {
-        name: accountName,
-        provider: 'codex',
-        kind: 'native_profile',
-        label: options.label ?? auth.email,
-        profileDir,
-        identity: {
-          email: auth.email,
-          accountUuid: auth.accountId,
-        },
-      },
-      { setActive: true },
-    );
   },
 
   hasCredential(account: AccountRecord): boolean {
@@ -261,6 +243,7 @@ export const codexProvider: ProviderAdapter = {
       return { ok: false, windows: [], error: 'No Codex credential stored' };
     }
 
+    if (auth.apiKey) return { ok: true, windows: [] };
     const headers: Record<string, string> = {
       Authorization: `Bearer ${auth.accessToken}`,
       Accept: 'application/json',
@@ -429,8 +412,7 @@ export const codexProvider: ProviderAdapter = {
           if (!options.force) {
             return { ok: true, refreshed: false };
           }
-          const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: profileDir };
-          delete env.OPENAI_API_KEY;
+          const env = { ...loginEnv(), CODEX_HOME: profileDir };
           try {
             await execFileAsync('codex', ['doctor', '--summary'], {
               env,

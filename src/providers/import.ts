@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import {
   claudeKeychainService,
@@ -9,23 +10,26 @@ import {
 } from '../platform/macos-keychain.js';
 import { getLiveProfilePids } from '../platform/process.js';
 import {
-  AccountRecordSchema,
+  registrationProfile,
+  withRegistrationGuard,
   getAccount,
   listAccounts,
   normalizeProvider,
   upsertAccount,
   type AccountRecord,
 } from '../store/accounts.js';
-import { atomicWriteJson, atomicWriteText, ensureDir, readJsonSafe } from '../store/fsutil.js';
+import { atomicWriteJson, readJsonSafe } from '../store/fsutil.js';
 import {
   getDefaultAgyTokenPath,
   getDefaultClaudeHome,
   getDefaultCodexHome,
   getProfileDir,
 } from '../store/paths.js';
-import { parseAgyToken, readLiveAgyToken, writeAgySnapshot } from './agy.js';
-import { extractClaudeOAuth, writeClaudeProfileCredential } from './claude.js';
-import { readCodexAuth } from './codex.js';
+import { importAgySlot, parseAgyToken, readLiveAgyToken } from './agy.js';
+import { extractClaudeOAuth } from './claude.js';
+import { commitFiles, readOptional } from './login.js';
+import { parseDevinCredentials, validPiAuth } from './other-native.js';
+import { parseCodexAuthJson } from './codex.js';
 import { decodeJwtPayload } from './types.js';
 
 export interface DiscoveredHostAccount {
@@ -82,10 +86,20 @@ function findExistingMatch(
     if (byUuid) return byUuid.name;
   }
   if (email) {
-    const byEmail = accounts.find((a) => a.identity?.email?.toLowerCase() === email.toLowerCase());
+    const byEmail = accounts.find((a) => (!accountUuid || !a.identity?.accountUuid) &&
+      a.identity?.email?.toLowerCase() === email.toLowerCase());
     if (byEmail) return byEmail.name;
   }
   return undefined;
+}
+
+function parseCredential(raw: string | null): any {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -108,7 +122,7 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
     if (isMacOS()) {
       try {
         const kc = readKeychainPassword(claudeKeychainService(null));
-        if (kc && extractClaudeOAuth(kc)?.accessToken) {
+        if (kc && extractClaudeOAuth(kc)?.accessToken?.trim()) {
           rawCred = kc;
           sourceKeychainService = claudeKeychainService(null);
           sourceDesc = 'macOS Keychain (Claude Code-credentials)';
@@ -119,11 +133,11 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
     }
     const credFile = path.join(getDefaultClaudeHome(), '.credentials.json');
     if (fs.existsSync(credFile)) {
-      sourceFile = credFile;
+      if (!rawCred || readOptional(credFile) === rawCred) sourceFile = credFile;
       if (!rawCred) {
         try {
           const text = fs.readFileSync(credFile, 'utf8');
-          if (extractClaudeOAuth(text)?.accessToken) {
+          if (extractClaudeOAuth(text)?.accessToken?.trim()) {
             rawCred = text;
             sourceDesc = credFile;
           }
@@ -166,7 +180,7 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
           oauthAccount,
           sourceFile,
           sourceKeychainService,
-          claudeConfigPath: oauthAccount ? claudeJsonPath : undefined,
+          claudeConfigPath: oauthAccount && (!fs.existsSync(credFile) || sourceFile) ? claudeJsonPath : undefined,
         },
       });
     }
@@ -176,8 +190,9 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
   if (want('codex')) {
     const codexHome = getDefaultCodexHome();
     const authFile = path.join(codexHome, 'auth.json');
-    const auth = readCodexAuth(codexHome);
-    if (auth?.accessToken && fs.existsSync(authFile)) {
+    const raw = readOptional(authFile);
+    const auth = parseCodexAuthJson(parseCredential(raw));
+    if (raw && auth?.accessToken) {
       found.push({
         provider: 'codex',
         suggestedName: uniqueSuggestedName(auth.email ?? 'default', 'codex'),
@@ -186,7 +201,7 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
         sourceDesc: authFile,
         alreadyRegisteredAs: findExistingMatch('codex', auth.email, auth.accountId),
         _payload: {
-          rawCredential: fs.readFileSync(authFile, 'utf8'),
+          rawCredential: raw,
           sourceFile: authFile,
           targetRelFile: 'auth.json',
         },
@@ -216,13 +231,13 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
       const candidate = path.join(home, '.grok', name);
       if (!fs.existsSync(candidate)) continue;
       const raw = fs.readFileSync(candidate, 'utf8');
-      const data = readJsonSafe<any>(candidate);
+      const data = parseCredential(raw);
       if (data && typeof data === 'object') {
         const key =
           typeof data.key === 'string'
             ? data.key
             : (Object.values(data).find((v: any) => v && typeof v === 'object' && typeof v.key === 'string') as any)?.key;
-        if (key) {
+        if (key?.trim()) {
           const claims = decodeJwtPayload(key);
           const email = typeof claims?.email === 'string' ? claims.email : undefined;
           found.push({
@@ -249,37 +264,37 @@ export function discoverHostAccounts(filterProvider?: string): DiscoveredHostAcc
     const candidate = path.join(xdgData, 'devin', 'credentials.toml');
     if (fs.existsSync(candidate)) {
       const raw = fs.readFileSync(candidate, 'utf8');
-      const emailMatch = raw.match(/(?:user_)?email\s*=\s*"([^"]+)"/);
-      const email = emailMatch?.[1];
-      found.push({
-        provider: 'devin',
-        suggestedName: uniqueSuggestedName(email ?? 'default', 'devin'),
-        email,
-        sourceDesc: candidate,
-        alreadyRegisteredAs: findExistingMatch('devin', email),
-        _payload: {
-          rawCredential: raw,
-          sourceFile: candidate,
-          targetRelFile: path.join('data', 'devin', 'credentials.toml'),
-        },
-      });
+      const creds = parseDevinCredentials(raw);
+      if (creds) {
+        const email = creds.email ?? creds.user_email;
+        found.push({
+          provider: 'devin',
+          suggestedName: uniqueSuggestedName(email ?? 'default', 'devin'),
+          email,
+          sourceDesc: candidate,
+          alreadyRegisteredAs: findExistingMatch('devin', email),
+          _payload: { rawCredential: raw, sourceFile: candidate, targetRelFile: 'data/devin/credentials.toml' },
+        });
+      }
     }
   }
 
-  // 6. Pi (`~/.pi/agent/auth.json`)
+  // 6. Pi uses a map of provider credentials, not a single user identity.
   if (want('pi')) {
     const candidate = path.join(home, '.pi', 'agent', 'auth.json');
-    if (fs.existsSync(candidate)) {
+    const raw = readOptional(candidate);
+    const data = parseCredential(raw);
+    if (raw && validPiAuth(data)) {
+      const match = listAccounts('pi').find(account => {
+        const dir = account.profileDir ?? getProfileDir('pi', account.name);
+        return isDeepStrictEqual(readJsonSafe(path.join(dir, 'auth.json')), data);
+      });
       found.push({
         provider: 'pi',
         suggestedName: uniqueSuggestedName('default', 'pi'),
         sourceDesc: candidate,
-        alreadyRegisteredAs: listAccounts('pi')[0]?.name,
-        _payload: {
-          rawCredential: fs.readFileSync(candidate, 'utf8'),
-          sourceFile: candidate,
-          targetRelFile: 'auth.json',
-        },
+        alreadyRegisteredAs: match?.name,
+        _payload: { rawCredential: raw, sourceFile: candidate, targetRelFile: 'auth.json' },
       });
     }
   }
@@ -298,140 +313,74 @@ export function importDiscoveredAccount(
   item: DiscoveredHostAccount,
   options: ImportAccountOptions = {},
 ): { record: AccountRecord; moved: boolean; warning?: string } {
-  const move = options.move !== false;
   const accountName = options.accountName?.trim() || item.suggestedName;
-
-  // Validate accountName BEFORE creating any directories or writing files
-  const nameCheck = AccountRecordSchema.shape.name.safeParse(accountName);
-  if (!nameCheck.success) {
-    throw new Error(`Invalid account name "${accountName}": ${nameCheck.error.issues[0]?.message ?? 'invalid format'}`);
-  }
-  const existing = getAccount(accountName);
-  if (existing) {
-    throw new Error(`Account "${accountName}" already exists (provider: ${existing.provider}). Choose a different name.`);
-  }
-
-  const profileDir = getProfileDir(item.provider, accountName);
-  ensureDir(profileDir, 0o700);
-
-  if (item.provider === 'agy') {
-    if (!item._payload.rawCredential) throw new Error('Missing agy token payload');
-    writeAgySnapshot(profileDir, item._payload.rawCredential, true);
-    const record = upsertAccount(
-      {
-        name: accountName,
-        provider: 'agy',
-        kind: 'single_slot',
-        label: options.label ?? item.email,
-        profileDir,
-        identity: { email: item.email },
-      },
-      { setActive: true },
-    );
-    // Agy is single-slot: keep live slot active (snapshot only)
-    return { record, moved: false };
-  }
-
-  if (item.provider === 'claude') {
-    if (!item._payload.rawCredential) throw new Error('Missing Claude credential payload');
-    if (move) {
-      const sourceHome = item._payload.sourceFile
-        ? path.dirname(item._payload.sourceFile)
-        : getDefaultClaudeHome();
-      const livePids = getLiveProfilePids(sourceHome);
-      if (livePids.length > 0) {
-        throw new Error(
-          `Default Claude Code session is currently running (PID: ${livePids.join(', ')}). Exit it first or pass --copy.`,
-        );
-      }
+  return withRegistrationGuard(accountName, () => {
+    if (getAccount(accountName)) throw new Error('Account already exists. Choose a different name.');
+    const { rawCredential, sourceFile, sourceKeychainService, claudeConfigPath, oauthAccount } = item._payload;
+    if (!rawCredential) throw new Error(`Missing credential payload for ${item.provider}`);
+    if (item.provider === 'agy') {
+      return { record: importAgySlot(accountName, rawCredential, options.label), moved: false };
     }
-    // 1. Write to isolated profile first (never delete source before target is safely persisted)
-    writeClaudeProfileCredential(profileDir, item._payload.rawCredential);
-    if (item._payload.oauthAccount) {
-      atomicWriteJson(
-        path.join(profileDir, '.claude.json'),
-        { oauthAccount: item._payload.oauthAccount },
-        0o600,
-      );
+    const move = options.move !== false;
+    if (move && item.provider === 'claude') {
+      const sourceHome = sourceFile ? path.dirname(sourceFile) : getDefaultClaudeHome();
+      if (getLiveProfilePids(sourceHome).length) throw new Error('Exit running Claude sessions or use --copy.');
     }
-
-    const record = upsertAccount(
-      {
-        name: accountName,
-        provider: 'claude',
-        kind: 'native_profile',
-        label: options.label ?? item.email,
-        profileDir,
-        identity: {
-          email: item.email,
-          accountUuid: item.accountUuid,
-          organizationUuid: item.organizationUuid,
-          organizationName: item.organizationName,
-        },
-      },
-      { setActive: true },
-    );
-
-    // 2. Clean host default credential when moving (prevents one-time refresh token collision)
-    let moved = false;
-    let warn: string | undefined;
-    if (move) {
-      let allCleared = true;
-      if (item._payload.sourceKeychainService && isMacOS()) {
-        if (!deleteKeychainPassword(item._payload.sourceKeychainService)) {
-          allCleared = false;
-          warn = 'Could not delete host macOS Keychain item (locked?); credential was copied instead of moved.';
-        }
-      }
-      if (item._payload.sourceFile && fs.existsSync(item._payload.sourceFile)) {
-        try {
-          fs.unlinkSync(item._payload.sourceFile);
-        } catch {
-          allCleared = false;
-          warn = warn ?? `Could not remove ${item._payload.sourceFile}`;
-        }
-      }
-      if (allCleared && item._payload.claudeConfigPath && fs.existsSync(item._payload.claudeConfigPath)) {
-        const cfg = readJsonSafe<Record<string, unknown>>(item._payload.claudeConfigPath);
-        if (cfg && 'oauthAccount' in cfg) {
-          delete cfg.oauthAccount;
-          atomicWriteJson(item._payload.claudeConfigPath, cfg, 0o600);
-        }
-      }
-      moved = allCleared;
+    if (item.provider === 'devin' && !parseDevinCredentials(rawCredential)) {
+      throw new Error('Invalid Devin credential');
     }
-    return { record, moved, warning: warn };
-  }
+    if (item.provider === 'pi' && !validPiAuth(parseCredential(rawCredential))) {
+      throw new Error('Invalid Pi credential');
+    }
+    const unchanged = () =>
+      (!sourceFile || readOptional(sourceFile) === rawCredential) &&
+      (!sourceKeychainService || readKeychainPassword(sourceKeychainService) === rawCredential);
+    if (!unchanged()) throw new Error('Host login changed during import. Retry import.');
 
-  // Generic file-based native profiles: codex, grok, devin, pi
-  const rel = item._payload.targetRelFile ?? 'auth.json';
-  const targetPath = path.join(profileDir, rel);
-  if (!item._payload.rawCredential) throw new Error(`Missing credential payload for ${item.provider}`);
-  atomicWriteText(targetPath, item._payload.rawCredential, 0o600);
-
-  const record = upsertAccount(
-    {
-      name: accountName,
-      provider: item.provider,
-      kind: 'native_profile',
+    const profileDir = registrationProfile(item.provider, accountName);
+    const files: Record<string, string> = {};
+    if (item.provider === 'claude') {
+      if (isMacOS() && readKeychainPassword(claudeKeychainService(profileDir))) {
+        throw new Error('Target profile already has a Keychain credential. Choose a different name.');
+      }
+      files['.credentials.json'] = rawCredential;
+      if (oauthAccount) files['.claude.json'] = JSON.stringify({ oauthAccount });
+    } else {
+      const file = item.provider === 'devin' ? 'data/devin/credentials.toml' :
+        item.provider === 'grok' && item._payload.targetRelFile === 'credentials.json' ? 'credentials.json' : 'auth.json';
+      files[file] = rawCredential;
+    }
+    const record = commitFiles(profileDir, files, () => upsertAccount({
+      name: accountName, provider: item.provider, kind: 'native_profile', profileDir,
       label: options.label ?? item.email,
-      profileDir,
       identity: {
-        email: item.email,
-        accountUuid: item.accountUuid,
+        email: item.email, accountUuid: item.accountUuid,
+        organizationUuid: item.organizationUuid, organizationName: item.organizationName,
       },
-    },
-    { setActive: true },
-  );
+    }, { setActive: true }));
 
-  let moved = false;
-  if (move && item._payload.sourceFile && fs.existsSync(item._payload.sourceFile)) {
+    if (!move) return { record, moved: false };
+    // Only remove the exact credentials that were persisted, never a concurrent
+    // rotation, another file shadowed by Keychain, or a different OAuth account.
     try {
-      fs.unlinkSync(item._payload.sourceFile);
-      moved = true;
-    } catch {
-      // keep moved=false if unlink failed
+      if (!unchanged()) throw new Error('Host credential changed');
+      if (sourceKeychainService && !deleteKeychainPassword(sourceKeychainService)) {
+        throw new Error('Could not remove the host Keychain item');
+      }
+      if (sourceFile) {
+        if (readOptional(sourceFile) !== rawCredential) throw new Error('Host credential changed');
+        fs.unlinkSync(sourceFile);
+      }
+      if (claudeConfigPath) {
+        const cfg = readJsonSafe<Record<string, unknown>>(claudeConfigPath);
+        if (cfg && isDeepStrictEqual(cfg.oauthAccount, oauthAccount)) {
+          delete cfg.oauthAccount;
+          atomicWriteJson(claudeConfigPath, cfg);
+        }
+      }
+      return { record, moved: Boolean(sourceFile || sourceKeychainService) };
+    } catch (error: any) {
+      return { record, moved: false, warning: `Profile saved. Host cleanup incomplete: ${error.message}` };
     }
-  }
-  return { record, moved };
+  });
 }

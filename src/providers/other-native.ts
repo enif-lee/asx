@@ -1,9 +1,10 @@
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { loginEnv, nativeLogin, runLogin } from './login.js';
 import { promisify } from 'node:util';
 import { getLiveProfilePids } from '../platform/process.js';
-import { upsertAccount, type AccountRecord } from '../store/accounts.js';
+import { type AccountRecord } from '../store/accounts.js';
 import { atomicWriteText, ensureDir, readJsonSafe } from '../store/fsutil.js';
 import { withDirLock } from '../store/lock.js';
 import { getLocksDir, getProfileDir } from '../store/paths.js';
@@ -23,7 +24,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const GROK_USAGE_TTL_MS = 30 * 60 * 1000;
-const grokUsageCache = new Map<string, { at: number; windows: QuotaWindow[] }>();
+const grokUsageCache = new Map<string, { credentialId?: string; at: number; windows: QuotaWindow[] }>();
 const AUTH_ERROR_RE = /\b401\b|unauthoriz|unauthenticat|token.{0,20}expir|expir.{0,20}token|not logged in|invalid[_ ]token|invalid[_ ]grant/i;
 
 function grokExpiryMs(entry: any): number | null {
@@ -52,9 +53,9 @@ function readGrokEntry(profileDir: string): { filePath: string; root: any; entry
   if (!filePath) return null;
   const root = readJsonSafe<any>(filePath);
   if (!root || typeof root !== 'object') return null;
-  if (typeof root.key === 'string') return { filePath, root, entry: root };
+  if (typeof root.key === 'string' && root.key.trim()) return { filePath, root, entry: root };
   for (const [k, v] of Object.entries<any>(root)) {
-    if (v && typeof v === 'object' && typeof v.key === 'string') {
+    if (v && typeof v === 'object' && typeof v.key === 'string' && v.key.trim()) {
       return { filePath, root, entry: v, entryKey: k };
     }
   }
@@ -91,32 +92,22 @@ export const grokProvider: ProviderAdapter = {
   envHomeKey: 'GROK_HOME',
 
   async login(accountName: string, options: LoginOptions = {}): Promise<AccountRecord> {
-    const profileDir = getProfileDir('grok', accountName);
-    ensureDir(profileDir, 0o700);
-    const res = spawnSync('grok', ['login'], {
-      stdio: 'inherit',
-      env: { ...process.env, GROK_HOME: profileDir },
-      cwd: profileDir,
+    return nativeLogin('grok', accountName, options, async (dir) => {
+      const args = ['login'];
+      if (options.deviceAuth) args.push('--device-auth');
+      if (options.oauth) args.push('--oauth');
+      await runLogin('grok', args, { ...loginEnv(), GROK_HOME: dir }, dir);
+      const parsed = readGrokEntry(dir);
+      if (!parsed) throw new Error('Grok login did not save a usable key');
+      const claims = decodeJwtPayload(parsed.entry.key);
+      return {
+        files: {
+          'auth.json': null, 'credentials.json': null,
+          [path.basename(parsed.filePath)]: fs.readFileSync(parsed.filePath, 'utf8'),
+        },
+        identity: { email: claims?.email, accountUuid: claims?.sub },
+      };
     });
-    if (res.error) throw new Error(`Failed to execute 'grok': ${res.error.message}`);
-    if (res.status !== 0) throw new Error(`grok login exited with code ${res.status ?? 1}`);
-
-    const parsed = readGrokEntry(profileDir);
-    if (!parsed) {
-      throw new Error(`grok login completed, but no auth.json/credentials.json was found in ${profileDir}`);
-    }
-    const claims = decodeJwtPayload(parsed.entry.key);
-    return upsertAccount(
-      {
-        name: accountName,
-        provider: 'grok',
-        kind: 'native_profile',
-        label: options.label ?? claims?.email,
-        profileDir,
-        identity: { email: claims?.email },
-      },
-      { setActive: true },
-    );
   },
 
   hasCredential(account: AccountRecord): boolean {
@@ -132,10 +123,10 @@ export const grokProvider: ProviderAdapter = {
     // grok's background service and appends to the profile's logs, and the allowance is monthly,
     // so a long-lived process (the daemon) reuses a result for 30 minutes.
     const cached = grokUsageCache.get(account.name);
-    if (cached && Date.now() - cached.at < GROK_USAGE_TTL_MS) return { ok: true, windows: cached.windows };
+    if (cached && cached.credentialId === account.credentialId && Date.now() - cached.at < GROK_USAGE_TTL_MS) return { ok: true, windows: cached.windows };
     try {
       const { stdout } = await execFileAsync('grok', ['usage', '--json'], {
-        env: { ...process.env, GROK_HOME: profileDir },
+        env: { ...loginEnv(), GROK_HOME: profileDir },
         signal,
         timeout: 30_000,
       });
@@ -151,7 +142,7 @@ export const grokProvider: ProviderAdapter = {
           error: msg ? `grok usage failed: ${msg}` : 'grok usage returned no plan allowance',
         };
       }
-      grokUsageCache.set(account.name, { at: Date.now(), windows });
+      grokUsageCache.set(account.name, { credentialId: account.credentialId, at: Date.now(), windows });
       return { ok: true, windows };
     } catch (err: any) {
       const detail = [err?.stderr, err?.stdout, err?.message].filter(Boolean).join(' ');
@@ -283,17 +274,21 @@ export const grokProvider: ProviderAdapter = {
 
 // --- Devin (`XDG_DATA_HOME` / `XDG_CONFIG_HOME`) ---
 
-function readDevinToml(profileDir: string): Record<string, string> | null {
-  const p = path.join(profileDir, 'data', 'devin', 'credentials.toml');
+export function parseDevinCredentials(raw: string): Record<string, string> | null {
   try {
-    if (!fs.existsSync(p)) return null;
-    const raw = fs.readFileSync(p, 'utf8');
-    const out: Record<string, string> = {};
-    for (const line of raw.split('\n')) {
-      const m = line.trim().match(/^([a-zA-Z0-9_]+)\s*=\s*"([^"]*)"$/);
-      if (m) out[m[1]!] = m[2]!;
-    }
-    return Object.keys(out).length ? out : null;
+    const data = Bun.TOML.parse(raw) as Record<string, unknown>;
+    const fields = Object.fromEntries(Object.entries(data).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string',
+    ));
+    return fields.windsurf_api_key?.trim() || fields.api_key?.trim() ? fields : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDevinToml(profileDir: string): Record<string, string> | null {
+  try {
+    return parseDevinCredentials(fs.readFileSync(path.join(profileDir, 'data/devin/credentials.toml'), 'utf8'));
   } catch {
     return null;
   }
@@ -305,35 +300,21 @@ export const devinProvider: ProviderAdapter = {
   binary: 'devin',
 
   async login(accountName: string, options: LoginOptions = {}): Promise<AccountRecord> {
-    const profileDir = getProfileDir('devin', accountName);
-    const dataDir = path.join(profileDir, 'data');
-    const configDir = path.join(profileDir, 'config');
-    ensureDir(dataDir, 0o700);
-    ensureDir(configDir, 0o700);
-
-    const res = spawnSync('devin', ['auth', 'login'], {
-      stdio: 'inherit',
-      env: { ...process.env, XDG_DATA_HOME: dataDir, XDG_CONFIG_HOME: configDir },
-      cwd: profileDir,
-    });
-    if (res.error) throw new Error(`Failed to execute 'devin': ${res.error.message}`);
-    if (res.status !== 0) throw new Error(`devin auth login exited with code ${res.status ?? 1}`);
-
-    const creds = readDevinToml(profileDir);
-    if (!creds) {
-      throw new Error(`devin auth login completed, but no credentials.toml was found in ${dataDir}/devin`);
-    }
-    return upsertAccount(
-      {
-        name: accountName,
-        provider: 'devin',
-        kind: 'native_profile',
-        label: options.label ?? creds.email ?? creds.user_email,
-        profileDir,
+    return nativeLogin('devin', accountName, options, async (dir) => {
+      const data = path.join(dir, 'data');
+      const config = path.join(dir, 'config');
+      ensureDir(data);
+      ensureDir(config);
+      const args = ['auth', 'login'];
+      if (options.forceManualTokenFlow) args.push('--force-manual-token-flow');
+      await runLogin('devin', args, { ...loginEnv(), XDG_DATA_HOME: data, XDG_CONFIG_HOME: config }, dir);
+      const creds = readDevinToml(dir);
+      if (!creds) throw new Error('Devin login did not save a usable API key in credentials.toml');
+      return {
+        files: { 'data/devin/credentials.toml': fs.readFileSync(path.join(data, 'devin/credentials.toml'), 'utf8') },
         identity: { email: creds.email ?? creds.user_email },
-      },
-      { setActive: true },
-    );
+      };
+    });
   },
 
   hasCredential(account: AccountRecord): boolean {
@@ -370,7 +351,7 @@ export const devinProvider: ProviderAdapter = {
           const configDir = path.join(profileDir, 'config');
           try {
             await execFileAsync('devin', ['auth', 'status'], {
-              env: { ...process.env, XDG_DATA_HOME: dataDir, XDG_CONFIG_HOME: configDir },
+              env: { ...loginEnv(), XDG_DATA_HOME: dataDir, XDG_CONFIG_HOME: configDir },
               signal: options.signal,
               timeout: 20_000,
             });
@@ -401,6 +382,16 @@ export const devinProvider: ProviderAdapter = {
 
 // --- Pi (`PI_CODING_AGENT_DIR`) ---
 
+export function validPiAuth(data: unknown): boolean {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const entries = Object.values(data);
+  return entries.length > 0 && entries.every(entry => {
+    if (!entry || typeof entry !== 'object') return false;
+    const key = entry.type === 'api_key' ? entry.key : entry.type === 'oauth' ? entry.access : null;
+    return typeof key === 'string' && key.trim().length > 0;
+  });
+}
+
 export const piProvider: ProviderAdapter = {
   id: 'pi',
   kind: 'native_profile',
@@ -408,34 +399,28 @@ export const piProvider: ProviderAdapter = {
   envHomeKey: 'PI_CODING_AGENT_DIR',
 
   async login(accountName: string, options: LoginOptions = {}): Promise<AccountRecord> {
-    const profileDir = getProfileDir('pi', accountName);
-    ensureDir(profileDir, 0o700);
-    console.log(`Starting pi in isolated profile ${profileDir}. Run /login inside Pi, then exit.`);
-    const res = spawnSync('pi', [], {
-      stdio: 'inherit',
-      env: { ...process.env, PI_CODING_AGENT_DIR: profileDir },
-      cwd: profileDir,
+    return nativeLogin('pi', accountName, options, async (dir, profileDir) => {
+      const authPath = path.join(dir, 'auth.json');
+      if (process.env.PI_AUTH_JSON) {
+        atomicWriteText(authPath, process.env.PI_AUTH_JSON);
+      } else {
+        console.log('Run /login inside Pi, then exit.');
+        await runLogin('pi', [], { ...loginEnv(), PI_CODING_AGENT_DIR: dir }, dir);
+      }
+      const next = readJsonSafe<Record<string, unknown>>(authPath);
+      if (!validPiAuth(next)) throw new Error('Pi login did not save usable credentials in auth.json');
+      const old = path.join(profileDir, 'auth.json');
+      const previous = readJsonSafe<Record<string, unknown>>(old);
+      if (fs.existsSync(old) && (!previous || typeof previous !== 'object' || Array.isArray(previous))) {
+        throw new Error('Cannot safely update invalid Pi auth.json');
+      }
+      return { files: { 'auth.json': JSON.stringify({ ...previous, ...next }) } };
     });
-    if (res.error) throw new Error(`Failed to execute 'pi': ${res.error.message}`);
-    const authPath = path.join(profileDir, 'auth.json');
-    if (!fs.existsSync(authPath)) {
-      throw new Error(`No auth.json found in ${profileDir} after exiting pi`);
-    }
-    return upsertAccount(
-      {
-        name: accountName,
-        provider: 'pi',
-        kind: 'native_profile',
-        label: options.label ?? 'auth.json',
-        profileDir,
-      },
-      { setActive: true },
-    );
   },
 
   hasCredential(account: AccountRecord): boolean {
     const profileDir = account.profileDir ?? getProfileDir('pi', account.name);
-    return fs.existsSync(path.join(profileDir, 'auth.json'));
+    return validPiAuth(readJsonSafe(path.join(profileDir, 'auth.json')));
   },
 
   async fetchUsage(account: AccountRecord): Promise<UsageResult> {

@@ -21,6 +21,8 @@ ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with
 
 3. **Providers (`src/providers/`)**
    - `claude.ts`, `codex.ts`, `agy.ts`, `other-native.ts` (`grok`, `devin`, `pi`), `env-provider.ts` (`zai` + generic `env_key`).
+   - `login.ts` coordinates native login with launch and refresh. Re-login runs in a temporary directory and commits validated credentials to the registered profile. Registration changes `credentialId` so a late quota response cannot restore an old authentication error.
+   - The agy slot lock lives alongside the user-wide token file in `~/.gemini/antigravity-cli/` so separate ASX homes serialize slot changes. A live token must match the local account before it can replace that account's snapshot.
 
 4. **Launcher (`src/launcher/`)**
    - `share.ts`: Symlinks non-secret user settings/skills into isolated profiles (never shares session history).

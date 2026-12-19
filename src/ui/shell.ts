@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { promptSecret } from './secret.js';
 import readline from 'node:readline';
 import chalk from 'chalk';
 import { runUsage } from './usage.js';
@@ -11,7 +11,7 @@ import { convertsNatively, deleteSession, resumeSession, transferTargets } from 
 import { getOsServiceStatus, manageOsService } from '../platform/os-service.js';
 import { getLiveProfilePids, getRunningAgyPids } from '../platform/process.js';
 import { switchAgyAccount } from '../providers/agy.js';
-import { addEnvKeyAccount } from '../providers/env-provider.js';
+import { addEnvKeyAccount, validateEnvProvider, verifyZaiKey } from '../providers/env-provider.js';
 import {
   discoverHostAccounts,
   importDiscoveredAccount,
@@ -19,7 +19,10 @@ import {
 } from '../providers/import.js';
 import { getAdapterForAccount, getProviderAdapter, listProviderIds } from '../providers/index.js';
 import {
+  getAccount,
   getActiveAccountName,
+  normalizeProvider,
+  type AccountRecord,
   loadAccountsFile,
   listAccounts,
   removeAccount,
@@ -27,8 +30,9 @@ import {
   setActiveAccount,
   updateAccount,
 } from '../store/accounts.js';
-import { withDirLock } from '../store/lock.js';
-import { getAsxHome, getLocksDir, getProfileDir, getSqlitePath } from '../store/paths.js';
+import { validateLoginOptions } from '../providers/login.js';
+import type { LoginOptions } from '../providers/types.js';
+import { getAsxHome, getProfileDir, getSqlitePath } from '../store/paths.js';
 import { deleteAccountFromSettings, renameAccountInSettings } from '../store/settings.js';
 import { StatsDb } from '../store/sqlite.js';
 import { padDisplay, truncateAnsi } from './usage-live.js';
@@ -347,6 +351,9 @@ export async function runInteractiveImport(options: {
   dryRun?: boolean;
   yes?: boolean;
 } = {}): Promise<void> {
+  if (!process.stdin.isTTY && !options.yes && !options.dryRun) {
+    throw new Error('Non-interactive import requires --yes. Use --dry-run to preview or --copy to retain host logins.');
+  }
   const discovered = discoverHostAccounts(options.provider);
   if (discovered.length === 0) {
     console.log(chalk.yellow('No logged-in host providers found to import.'));
@@ -365,7 +372,7 @@ export async function runInteractiveImport(options: {
   }
 
   let chosen: DiscoveredHostAccount[];
-  if (options.yes || !process.stdin.isTTY) {
+  if (options.yes) {
     chosen = discovered.filter((d) => !d.alreadyRegisteredAs);
     if (chosen.length === 0) {
       console.log(chalk.dim('All discovered host accounts are already registered.'));
@@ -415,6 +422,7 @@ export async function runInteractiveImport(options: {
   }
 
   console.log('');
+  let failures = 0;
   for (const item of chosen) {
     let targetName = item.suggestedName;
     if (!options.yes && process.stdin.isTTY) {
@@ -423,6 +431,7 @@ export async function runInteractiveImport(options: {
     }
     try {
       const { record, moved, warning } = importDiscoveredAccount(item, { accountName: targetName, move });
+      resetUsageAfterRegistration(record);
       const modeTag =
         item.provider === 'agy'
           ? 'snapshot (single-slot)'
@@ -432,9 +441,11 @@ export async function runInteractiveImport(options: {
       console.log(chalk.green(`✓ Imported ${record.provider}/${record.name} [${modeTag}]`));
       if (warning) console.log(chalk.yellow(`  warning: ${warning}`));
     } catch (err: any) {
+      failures++;
       console.error(chalk.red(`✗ Failed to import ${item.provider}/${targetName}: ${err?.message ?? err}`));
     }
   }
+  if (failures) throw new Error('One or more account imports failed.');
 }
 
 async function interactiveLaunchFlow(): Promise<void> {
@@ -478,10 +489,29 @@ async function interactiveLaunchFlow(): Promise<void> {
   }
 }
 
+function resetUsageAfterRegistration(rec: AccountRecord): void {
+  if (!fs.existsSync(getSqlitePath())) return;
+  try {
+    const db = new StatsDb();
+    try {
+      // Pollers compare credentialId inside the same SQLite write transaction.
+      db.db.transaction(() => {
+        if (getAccount(rec.name)?.credentialId !== rec.credentialId) return;
+        db.db.query('DELETE FROM poll_state WHERE account_name = ?').run(rec.name);
+        db.db.query('DELETE FROM quotas WHERE account_name = ?').run(rec.name);
+      }).immediate();
+    } finally {
+      db.close();
+    }
+  } catch (err: any) {
+    console.warn(`Account saved, but usage cache reset failed: ${err?.message ?? err}`);
+  }
+}
+
 export async function interactiveLogin(
   providerArg?: string,
   nameArg?: string,
-  options: { label?: string; openBrowser?: boolean; email?: string; sso?: boolean; fromLive?: boolean } = {},
+  options: LoginOptions = {},
 ): Promise<void> {
   let prov = providerArg;
   if (!prov) {
@@ -504,32 +534,24 @@ export async function interactiveLogin(
     throw new Error(`Unknown provider "${prov}". Supported: ${listProviderIds().join(', ')}`);
   }
 
+  validateLoginOptions(adapter.id, options);
   let name = nameArg;
   if (!name) {
     name = await promptText(`Account name for ${adapter.id}`, `work.${adapter.id}`);
     if (!name) return;
   }
 
-  const rec = await adapter.login(name, options);
-  if (fs.existsSync(getSqlitePath())) {
-    const resetPollState = () => {
-      const db = new StatsDb();
-      try {
-        db.upsertPollState({
-          accountName: rec.name,
-          nextPollAt: 0,
-          backoffUntil: 0,
-          lastError: null,
-          consecutiveFailures: 0,
-          resets: null,
-        });
-      } finally {
-        db.close();
-      }
-    };
-    const lock = path.join(getLocksDir(), 'usage-' + encodeURIComponent(rec.name) + '.lock');
-    await withDirLock(lock, resetPollState, { timeoutMs: 2_000 }).catch(resetPollState);
+  if (!nameArg && (adapter.id === 'codex' || adapter.id === 'grok') &&
+      !options.deviceAuth && !options.oauth && !options.withApiKey && !options.withAccessToken) {
+    const method = await selectMenu('Login method', [
+      { label: 'CLI default', value: 'default' },
+      { label: 'Device code', hint: 'Sign in from another device', value: 'device' },
+    ]);
+    if (!method) return;
+    options = { ...options, deviceAuth: method === 'device' };
   }
+  const rec = await adapter.login(name, options);
+  resetUsageAfterRegistration(rec);
   console.log(
     chalk.green(`✓ Registered ${rec.provider}/${rec.name}${rec.identity?.email ? ` (${rec.identity.email})` : ''}`),
   );
@@ -564,13 +586,15 @@ export async function interactiveAdd(
     if (!name) return;
   }
 
-  let apiKey = opts.apiKey;
+  prov = normalizeProvider(prov);
+  const existing = validateEnvProvider(prov, name);
+  let apiKey = opts.apiKey ?? (prov === 'zai' ? process.env.ASX_ZAI_API_KEY : undefined);
   if (!apiKey) {
-    apiKey = await promptText(`API key for ${prov}/${name}`, '');
+    apiKey = await promptSecret(`API key for ${prov}/${name}`);
     if (!apiKey) return;
   }
 
-  let harness = opts.harness;
+  let harness = opts.harness ?? existing?.envConfig?.targetHarness;
   if (!harness) {
     const picked = await selectMenu<'claude' | 'codex'>('Target harness for env injection', [
       { label: 'claude', hint: 'ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN', value: 'claude' },
@@ -581,7 +605,7 @@ export async function interactiveAdd(
   }
 
   let baseUrl = opts.baseUrl;
-  if (!baseUrl && prov !== 'zai') {
+  if (!baseUrl && prov !== 'zai' && process.stdin.isTTY) {
     const entered = await promptText('Base URL (optional)', '');
     if (entered) baseUrl = entered;
   }
@@ -592,6 +616,9 @@ export async function interactiveAdd(
     if (entered) model = entered;
   }
 
+  apiKey = apiKey.trim();
+  if (!apiKey) throw new Error('API key is required');
+  if (prov === 'zai') await verifyZaiKey(apiKey);
   const rec = addEnvKeyAccount({
     provider: prov,
     name,
@@ -602,6 +629,7 @@ export async function interactiveAdd(
     label: opts.label,
     extraEnv: opts.extraEnv,
   });
+  resetUsageAfterRegistration(rec);
   console.log(
     chalk.green(`✓ Registered env_key account ${rec.provider}/${rec.name} (harness: ${rec.envConfig?.targetHarness})`),
   );
@@ -955,35 +983,14 @@ async function interactiveManageAccountsFlow(): Promise<void> {
       } else if (action === 'rename') {
         const nextName = await promptText('New account name', picked.name);
         if (nextName && nextName !== picked.name) {
-          renameAccount(picked.name, nextName);
-          const db = new StatsDb();
-          try {
-            db.renameAccountData(picked.name, nextName);
-          } finally {
-            db.close();
-          }
-          console.log(chalk.green(`✓ Renamed "${picked.name}" -> "${nextName}"`));
+          await interactiveRename(picked.name, nextName);
         }
       } else if (action === 'toggle') {
         updateAccount(picked.name, (r) => ({ ...r, disabled: !r.disabled }));
         console.log(chalk.green(`✓ Account "${picked.name}" ${picked.disabled ? 'enabled' : 'disabled'}`));
       } else if (action === 'remove') {
-        const pids =
-          picked.kind === 'single_slot' && picked.provider === 'agy'
-            ? getActiveAccountName('agy') === picked.name ? getRunningAgyPids() : []
-            : getLiveProfilePids(picked.profileDir ?? getProfileDir(picked.provider, picked.name));
-        if (pids.length > 0) {
-          console.error(chalk.red(`Running process(es) detected: ${pids.join(', ')}. Exit first.`));
-        } else if (await confirmPrompt(`Delete "${picked.name}" and its isolated profile?`, false)) {
-          removeAccount(picked.name);
-          getAdapterForAccount(picked).cleanup?.(picked);
-          const db = new StatsDb();
-          try {
-            db.deleteAccountData(picked.name);
-          } finally {
-            db.close();
-          }
-          console.log(chalk.green(`✓ Removed "${picked.name}"`));
+        if (await confirmPrompt(`Delete "${picked.name}" and its isolated profile?`, false)) {
+          await interactiveRemove(picked.name);
         }
       }
     } catch (err: any) {
