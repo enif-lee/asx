@@ -246,8 +246,8 @@ describe('Phase 4 daemon, transcript indexer, FTS5 search, OS service', () => {
     expect(plist).toContain(tmpHome);
 
     const unit = renderLinuxSystemdUnit('/usr/bin/bun', '/opt/asx/dist/asx-daemon.js');
-    expect(unit).toContain('ExecStart=/usr/bin/bun run /opt/asx/dist/asx-daemon.js');
-    expect(unit).toContain(`Environment=ASX_HOME=${tmpHome}`);
+    expect(unit).toContain('ExecStart="/usr/bin/bun" run "/opt/asx/dist/asx-daemon.js"');
+    expect(unit).toContain(`Environment="ASX_HOME=${tmpHome}"`);
   });
 });
 

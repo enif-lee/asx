@@ -8,7 +8,7 @@ Multi-account manager, isolated launcher, background quota daemon, and unified s
 - **Profile Isolation**: `claude` (`CLAUDE_CONFIG_DIR`), `codex` (`CODEX_HOME`), `grok` (`GROK_HOME`), `devin` (`XDG_DATA_HOME`/`XDG_CONFIG_HOME`), and `pi` (`PI_CODING_AGENT_DIR`) run in isolated per-account profiles under `~/.asx/profiles/`.
 - **Single-Slot Switch for `agy`**: Because `agy` uses a machine-wide OS Keyring slot (`gemini`/`antigravity`), `asx` snapshots and atomically switches `agy` credentials with running-process protection.
 - **Harnessless Providers (`zai` etc.)**: Registered with API keys in `~/.asx/accounts.json` (`0600`) and automatically injected via environment variables when launching `claude` or `codex`.
-- **Idle-Only OAuth Refresh**: The OS background service (`launchd` / `systemd --user`) polls quotas and refreshes expired tokens **only when no CLI process is active** on that profile, cooperating with Claude Code's `proper-lockfile` locks.
+- **Idle-Only OAuth Refresh**: The background daemon polls quotas and refreshes expired tokens **only when no CLI process is active** on that profile, cooperating with Claude Code's `proper-lockfile` locks.
 - **Unified Session Search (FTS5)**: Each profile keeps its own isolated session history, while the background indexer incrementally parses `.jsonl` transcripts into `~/.asx/stats.sqlite` (`bun:sqlite` WAL + FTS5) for cross-account search and instant `--resume`.
 - **Session Portability**: A session can be continued with another account or another harness. Claude Code, Codex and Grok sessions are converted natively through a neutral history format (messages, tool calls and results; reasoning is not carried over); other harnesses receive the history as the first prompt. The original session is never modified.
 
@@ -37,7 +37,7 @@ asx desktop work-codex     # macOS ChatGPT.app
 asx desktop work           # macOS Claude.app, separate sign-in per profile
 asx agy google-work
 
-# 3. Install & start OS background service (launchd / systemd --user)
+# 3. Start the daemon and register it with launchd or systemd when available
 asx service install
 asx status
 
@@ -99,9 +99,42 @@ Use the chevron on a menu bar account card to expand or collapse secondary
 limits, token counts and error messages. The web dashboard labels this button
 Details or Less and also shows the numeric estimate.
 
-Use `asx start`, `stop`, `restart`, and `status` for the service and macOS menu bar.
-`asx svc install` and `asx svc uninstall` manage registration. The existing
-`asx svc start|stop|status` commands operate on the daemon alone.
+## Background service
+
+Use `asx start`, `stop`, `restart`, and `status` for the daemon and desktop indicator.
+Use `asx svc start|stop|restart|status` for the daemon alone. The Background Service
+menu in `asx ui` also manages the daemon. The dashboard opens at
+[127.0.0.1:8080/dashboard/](http://127.0.0.1:8080/dashboard/) by default.
+Set `daemonPort` in `$ASX_HOME/settings.json` to change the port and restart ASX.
+
+- **macOS** uses a launchd LaunchAgent. Build the optional menu bar with `bun run build:desktop`.
+- **Linux with a user systemd session** uses `asx svc install` to register and
+  start `asx-daemon.service`. Run `asx svc uninstall` to stop and unregister it.
+  If you already started a direct daemon, run `asx stop` before registering it.
+- **Linux without a user systemd session**, including many containers and WSL
+  installations, runs a detached Bun process. `asx svc install` starts it without
+  registering automatic startup. `asx start` also works before installation.
+  `asx svc uninstall` stops the direct daemon. If a systemd unit already exists,
+  reconnect to the user manager to unregister it. ASX leaves shell startup files
+  unchanged. Replace any old `nohup` hook with `asx svc start` only if you want
+  every new shell to start the daemon again. For container startup use the
+  container's startup script. Direct mode has no automatic crash recovery.
+
+`asx status` reports the manager, registration, running state and API health
+separately. When the systemd user manager is unreachable, an existing unit has
+unknown registration status. The direct daemon writes `daemon.pid` and
+`logs/daemon.log` under `ASX_HOME` (default `~/.asx`). Use distinct ports for
+different homes. Only one home per user can register the systemd unit.
+Other homes can use direct mode with `asx start`. Linux checks the process against the home before stopping it.
+
+### Optional Linux tray
+
+In a graphical session, `asx start` also launches an Ayatana AppIndicator.
+Its menu shows cached quota usage, opens the dashboard and lets you quit the
+tray independently. The desktop must support AppIndicator icons. On Ubuntu,
+install the optional bindings with
+`sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1`.
+The CLI and daemon work without a display or these packages.
 
 ## Shortcuts and shell completion
 

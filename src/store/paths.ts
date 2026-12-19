@@ -1,6 +1,13 @@
 import os from 'node:os';
 import path from 'node:path';
 
+// This module runs under src/store in development and inside dist/cli.js in a release.
+const bundled = path.basename(import.meta.dir) === 'dist';
+export const packageRoot = path.resolve(import.meta.dir, bundled ? '..' : '../..');
+export const daemonSource = path.join(packageRoot, 'src/daemon-entry.ts');
+export const daemonBundle = path.join(packageRoot, 'dist/asx-daemon.js');
+export const daemonEntry = bundled ? daemonBundle : daemonSource;
+
 export function getAsxHome(): string {
   const override = process.env.ASX_HOME?.trim();
   if (override) return path.resolve(override);

@@ -1,13 +1,10 @@
-import fs from 'node:fs';
 import { Database } from 'bun:sqlite';
 import type { Command } from 'commander';
 import { nextRefreshAt, scopeLists, UsagePoller, type UsageScope } from '../daemon/poller.js';
-import { isPidAlive } from '../platform/process.js';
+import { checkDaemon, daemonUrl, readDaemonPid } from '../platform/daemon-health.js';
 import { usageTimeout } from '../providers/types.js';
 import { listProviderIds } from '../providers/index.js';
 import { listAccounts, normalizeProvider } from '../store/accounts.js';
-import { getDaemonPidPath } from '../store/paths.js';
-import { loadSettings } from '../store/settings.js';
 import { readUsageHistory, StatsDb } from '../store/sqlite.js';
 import { amountLabel } from '../usage-pace.js';
 import { providerArg } from './providers.js';
@@ -220,13 +217,10 @@ function resolveScope(targets: string[], opts: Options): ResolvedUsageScope {
 }
 
 async function refreshUsage(poller: UsagePoller, scope: UsageScope, force: boolean, signal?: AbortSignal) {
-  const file = getDaemonPidPath();
-  const pid = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0;
-  if (pid > 0 && isPidAlive(pid)) {
-    const base = `http://127.0.0.1:${loadSettings().daemonPort}`;
-    const health = await fetch(base + '/healthz', { signal: usageTimeout(signal, 2500) });
-    const daemon = await health.json() as { pid?: number; service?: string };
-    if (daemon.service !== 'asx-gateway' || daemon.pid !== pid) {
+  const pid = readDaemonPid();
+  if (pid) {
+    const base = daemonUrl();
+    if (!await checkDaemon(base, pid, usageTimeout(signal, 2500))) {
       throw new Error('ASX daemon mismatch. Check asx status or run asx restart after upgrading.');
     }
     const query = new URLSearchParams();

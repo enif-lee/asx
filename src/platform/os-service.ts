@@ -2,8 +2,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { atomicWriteText, ensureDir } from '../store/fsutil.js';
-import { getAsxHome, getDaemonLogPath } from '../store/paths.js';
+import { atomicWriteText, ensureDir, isSymlink } from '../store/fsutil.js';
+import { withDirLock } from '../store/lock.js';
+import { checkDaemon, daemonUrl, readDaemonPid } from './daemon-health.js';
+import { isDaemonProcess, startDaemonProcess, stopDaemonProcess } from './linux-process.js';
+import { daemonEntry, getAsxHome, getDaemonLogPath, getLocksDir } from '../store/paths.js';
 
 const MACOS_LABEL = 'dev.asx.daemon';
 const LINUX_UNIT = 'asx-daemon.service';
@@ -19,22 +22,7 @@ export function getLinuxUnitPath(): string {
 
 export function resolveBunBinary(): string {
   if (process.execPath && fs.existsSync(process.execPath)) return process.execPath;
-  return '/Users/' + os.userInfo().username + '/.bun/bin/bun';
-}
-
-export function resolveDaemonEntryPath(): string {
-  // Prefer built dist/asx-daemon.js next to cli.js; fall back to src/daemon-entry.ts in dev
-  const here = path.dirname(new URL(import.meta.url).pathname);
-  const candidates = [
-    path.resolve(here, 'asx-daemon.js'),
-    path.resolve(here, '../dist/asx-daemon.js'),
-    path.resolve(here, '../../dist/asx-daemon.js'),
-    path.resolve(here, '../daemon-entry.ts'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return candidates[0]!;
+  return path.join(os.homedir(), '.bun', 'bin', 'bun');
 }
 
 function xmlEscape(s: string): string {
@@ -93,16 +81,21 @@ export function renderMacosPlist(bunBin: string, daemonEntry: string): string {
 `;
 }
 
+// systemd expands % specifiers even inside quotes and $ in ExecStart.
+function quoteUnit(value: string): string {
+  return JSON.stringify(value.replaceAll('%', '%%'));
+}
+
 export function renderLinuxSystemdUnit(bunBin: string, daemonEntry: string): string {
-  const asxHome = getAsxHome();
+  const argument = (value: string) => quoteUnit(value.replaceAll('$', () => '$$'));
   return `[Unit]
 Description=ASX v2 Background Service
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${bunBin} run ${daemonEntry}
-Environment=ASX_HOME=${asxHome}
+ExecStart=${argument(bunBin)} run ${argument(daemonEntry)}
+Environment=${quoteUnit('ASX_HOME=' + getAsxHome())}
 Restart=on-failure
 RestartSec=3
 
@@ -111,134 +104,189 @@ WantedBy=default.target
 `;
 }
 
-export function installOsService(): { platform: string; configPath: string } {
-  const bunBin = resolveBunBinary();
-  const daemonEntry = resolveDaemonEntryPath();
-  ensureDir(path.dirname(getDaemonLogPath()), 0o700);
-
-  if (process.platform === 'darwin') {
-    const plistPath = getMacosPlistPath();
-    ensureDir(path.dirname(plistPath), 0o755);
-    atomicWriteText(plistPath, renderMacosPlist(bunBin, daemonEntry), 0o644);
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
-    try {
-      execFileSync('launchctl', ['bootout', `gui/${uid}`, plistPath], { stdio: 'ignore' });
-    } catch {
-      // not loaded yet
-    }
-    execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'pipe' });
-    return { platform: 'darwin', configPath: plistPath };
-  }
-
-  if (process.platform === 'linux') {
-    const unitPath = getLinuxUnitPath();
-    ensureDir(path.dirname(unitPath), 0o755);
-    atomicWriteText(unitPath, renderLinuxSystemdUnit(bunBin, daemonEntry), 0o644);
-    execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'pipe' });
-    execFileSync('systemctl', ['--user', 'enable', '--now', LINUX_UNIT], { stdio: 'pipe' });
-    return { platform: 'linux', configPath: unitPath };
-  }
-
-  throw new Error(`OS service registration is not supported on platform "${process.platform}"`);
+function systemctl(...args: string[]): string {
+  return execFileSync('systemctl', ['--user', ...args], {
+    encoding: 'utf8', stdio: 'pipe', timeout: 10000,
+  }).trim();
 }
 
-export function uninstallOsService(): void {
-  if (process.platform === 'darwin') {
-    const plistPath = getMacosPlistPath();
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
-    try {
-      execFileSync('launchctl', ['bootout', `gui/${uid}`, plistPath], { stdio: 'ignore' });
-    } catch {
-      // already unloaded
-    }
-    try {
-      fs.unlinkSync(plistPath);
-    } catch {
-      // already removed
-    }
-    return;
-  }
-
-  if (process.platform === 'linux') {
-    try {
-      execFileSync('systemctl', ['--user', 'disable', '--now', LINUX_UNIT], { stdio: 'ignore' });
-    } catch {
-      // ignore
-    }
-    try {
-      fs.unlinkSync(getLinuxUnitPath());
-      execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
-    } catch {
-      // ignore
-    }
+function hasSystemd(): boolean {
+  try {
+    return !!systemctl('show', '--property=Version', '--value');
+  } catch {
+    return false;
   }
 }
 
-export function startOsService(): void {
-  if (process.platform === 'darwin') {
-    const plistPath = getMacosPlistPath();
-    if (!fs.existsSync(plistPath)) {
-      installOsService();
-      return;
+// A user has one unit name across all ASX homes. Recognize the original
+// unquoted Environment line as well as units generated by this version.
+function unitForOtherHome(file: string): boolean {
+  if (!fs.existsSync(file)) return false;
+  const settings = fs.readFileSync(file, 'utf8').split('\n');
+  const assignment = 'ASX_HOME=' + getAsxHome();
+  return settings.some(line => /^Environment="?ASX_HOME=/.test(line) &&
+    line !== 'Environment=' + assignment && line !== 'Environment=' + quoteUnit(assignment));
+}
+
+function unitState() {
+  if (!fs.existsSync(getLinuxUnitPath())) return { active: false, enabled: false };
+  const state = systemctl('show', LINUX_UNIT, '--property=ActiveState,UnitFileState');
+  return {
+    active: /^ActiveState=(active|activating|reloading)$/m.test(state),
+    enabled: /^UnitFileState=enabled(-runtime)?$/m.test(state),
+  };
+}
+
+function installSystemd(): void {
+  const unit = getLinuxUnitPath();
+  const previous = fs.existsSync(unit) ? fs.readFileSync(unit, 'utf8') : undefined;
+  const mode = previous === undefined ? 0o644 : fs.statSync(unit).mode & 0o777;
+  const before = unitState();
+  ensureDir(path.dirname(unit), 0o755);
+  atomicWriteText(unit, renderLinuxSystemdUnit(resolveBunBinary(), daemonEntry), mode);
+  let enabling = false;
+  try {
+    systemctl('daemon-reload');
+    enabling = true;
+    systemctl('enable', '--now', LINUX_UNIT);
+  } catch (error) {
+    // enable --now can create links before starting the unit fails.
+    const failures: string[] = [];
+    function restore(fn: () => void) {
+      try { fn(); } catch (err) { failures.push(String(err)); }
     }
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
-    try {
-      execFileSync('launchctl', ['kickstart', '-k', `gui/${uid}/${MACOS_LABEL}`], { stdio: 'pipe' });
-    } catch {
-      execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'pipe' });
+    if (enabling) {
+      if (!before.active) restore(() => systemctl('stop', LINUX_UNIT));
+      if (!before.enabled) restore(() => systemctl('disable', LINUX_UNIT));
     }
-    return;
-  }
-  if (process.platform === 'linux') {
-    execFileSync('systemctl', ['--user', 'start', LINUX_UNIT], { stdio: 'pipe' });
+    restore(() => {
+      if (previous === undefined) fs.unlinkSync(unit);
+      else atomicWriteText(unit, previous, mode);
+    });
+    restore(() => systemctl('daemon-reload'));
+    if (failures.length) throw new Error(`${error}\nCheck ${unit}. Rollback errors: ${failures.join(', ')}`);
+    throw error;
   }
 }
 
-export function stopOsService(): void {
-  if (process.platform === 'darwin') {
-    const plistPath = getMacosPlistPath();
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+type Action = 'install' | 'uninstall' | 'start' | 'stop' | 'restart';
+
+function manageLaunchd(action: Action): string {
+  const plist = getMacosPlistPath();
+  const domain = `gui/${process.getuid!()}`;
+  if (action === 'restart') {
+    manageLaunchd('stop');
+    return manageLaunchd('start');
+  }
+  if (action === 'start' && !fs.existsSync(plist)) action = 'install';
+  if (action === 'start') {
     try {
-      execFileSync('launchctl', ['bootout', `gui/${uid}`, plistPath], { stdio: 'ignore' });
+      execFileSync('launchctl', ['kickstart', '-k', `${domain}/${MACOS_LABEL}`], { stdio: 'pipe' });
     } catch {
-      // ignore
+      execFileSync('launchctl', ['bootstrap', domain, plist], { stdio: 'pipe' });
     }
-    return;
+    return 'Started OS background service.';
   }
-  if (process.platform === 'linux') {
-    execFileSync('systemctl', ['--user', 'stop', LINUX_UNIT], { stdio: 'ignore' });
+  if (action === 'install') {
+    ensureDir(path.dirname(getDaemonLogPath()));
+    ensureDir(path.dirname(plist), 0o755);
+    atomicWriteText(plist, renderMacosPlist(resolveBunBinary(), daemonEntry), 0o644);
   }
+  try {
+    execFileSync('launchctl', ['bootout', domain, plist], { stdio: 'ignore' });
+  } catch {
+    // Already unloaded.
+  }
+  if (action === 'install') {
+    execFileSync('launchctl', ['bootstrap', domain, plist], { stdio: 'pipe' });
+    return `Installed and started launchd service: ${plist}`;
+  }
+  if (action === 'uninstall') {
+    fs.rmSync(plist, { force: true });
+    return 'Uninstalled OS background service.';
+  }
+  return 'Stopped OS background service.';
 }
 
-export function getOsServiceStatus(): { installed: boolean; running: boolean; configPath: string } {
+async function manageLinux(action: Action): Promise<string> {
+  const unit = getLinuxUnitPath();
+  const registration = action === 'install' || action === 'uninstall';
+  if (registration && isSymlink(unit)) throw new Error(`Refusing to modify a symlinked unit: ${unit}`);
+  const otherHome = unitForOtherHome(unit);
+  const available = hasSystemd();
+  const pid = readDaemonPid();
+  if (otherHome && registration) {
+    throw new Error(`${unit} belongs to a different ASX_HOME. Use that home to manage registration.`);
+  }
+  const direct = pid && isDaemonProcess(pid) && (otherHome || !available || !unitState().active);
+  if (action === 'install' && available) {
+    if (direct) throw new Error('Stop the directly started daemon with asx stop before installing systemd.');
+    installSystemd();
+    return `Installed and started systemd service: ${unit}`;
+  }
+  if (action === 'uninstall') {
+    if (direct || !available || !fs.existsSync(unit)) await stopDaemonProcess();
+    if (fs.existsSync(unit)) {
+      if (!available) throw new Error(`Cannot unregister ${unit} while systemd --user is unavailable.`);
+      systemctl('disable', '--now', LINUX_UNIT);
+      fs.unlinkSync(unit);
+      systemctl('daemon-reload');
+      return 'Uninstalled systemd service.';
+    }
+    return 'No ASX service registered. Direct daemon stopped.';
+  }
+
+  const verb = action === 'stop' ? 'stopped' : action === 'restart' ? 'restarted' : 'started';
+  if (otherHome || !available || direct || !fs.existsSync(unit)) {
+    if (action === 'stop' || action === 'restart') await stopDaemonProcess();
+    if (action !== 'stop') await startDaemonProcess(resolveBunBinary(), daemonEntry);
+    if (action === 'install') return 'Started ASX daemon directly. systemd --user unavailable, no automatic startup registered.';
+    return `ASX daemon ${verb} (direct process).`;
+  }
+
+  systemctl(action, LINUX_UNIT);
+  return `ASX service ${verb} (systemd).`;
+}
+
+export async function manageOsService(action: Action): Promise<string> {
+  if (process.platform === 'darwin') return manageLaunchd(action);
+  if (process.platform === 'linux') {
+    return withDirLock(path.join(getLocksDir(), 'service.lock'), () => manageLinux(action));
+  }
+  throw new Error(`OS service management is not supported on platform "${process.platform}"`);
+}
+
+export async function getOsServiceStatus() {
+  const live = readDaemonPid();
+  const pid = live && (process.platform !== 'linux' || isDaemonProcess(live)) ? live : undefined;
+  const url = daemonUrl();
+  const healthy = !!pid && await checkDaemon(url, pid, AbortSignal.timeout(1500)).catch(() => false);
   if (process.platform === 'darwin') {
     const configPath = getMacosPlistPath();
-    const installed = fs.existsSync(configPath);
-    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
     let running = false;
     try {
-      const out = execFileSync('launchctl', ['print', `gui/${uid}/${MACOS_LABEL}`], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
+      const out = execFileSync('launchctl', ['print', `gui/${process.getuid!()}/${MACOS_LABEL}`], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
       });
       running = out.includes('state = running');
     } catch {
-      running = false;
+      // Not loaded.
     }
-    return { installed, running, configPath };
+    return { manager: 'launchd', installed: fs.existsSync(configPath), running, configPath, url, healthy, pid };
   }
 
   const configPath = getLinuxUnitPath();
-  const installed = fs.existsSync(configPath);
-  let running = false;
-  try {
-    const out = execFileSync('systemctl', ['--user', 'is-active', LINUX_UNIT], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    running = out.trim() === 'active';
-  } catch {
-    running = false;
+  if (unitForOtherHome(configPath)) {
+    return { manager: 'process (unit belongs to another ASX_HOME)', installed: false,
+      running: !!pid, configPath, url, healthy, pid };
   }
-  return { installed, running, configPath };
+  const available = hasSystemd();
+  const unit = available ? unitState() : undefined;
+  const running = !!unit?.active || !!pid;
+  const manager = !available ? 'process (systemd unavailable)'
+    : !fs.existsSync(configPath) || (pid && !unit?.active) ? 'process' : 'systemd';
+  return {
+    manager, installed: unit?.enabled ?? (fs.existsSync(configPath) ? null : false),
+    running, configPath, url, healthy, pid,
+  };
 }
