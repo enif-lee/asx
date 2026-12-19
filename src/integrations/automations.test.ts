@@ -15,6 +15,7 @@ import {
 } from '../store/integrations.js';
 import { getIntegrationsPath } from '../store/paths.js';
 import {
+  type CalendarRule,
   deleteAccountFromSettings,
   loadSettings,
   renameAccountInSettings,
@@ -270,6 +271,95 @@ describe('Google Calendar & Slack automations', () => {
       const res4 = await syncCalendarResetEvents(db, { now: now + 120_000, fetchImpl: mockFetch });
       expect(res4).toEqual({ ok: true, created: 0, updated: 0, deleted: 1, skipped: 0, errors: [] });
       expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('shares coupon events across rules, retries failed moves and cleans up after the last rule', async () => {
+    const now = Date.now();
+    const googleAccountId = 'demo@example.com';
+    setGoogleOAuthClient({ installed: { client_id: 'cid', client_secret: 'csec' } });
+    upsertGoogleAccount({
+      id: googleAccountId, email: googleAccountId, accessToken: 'test', refreshToken: 'test',
+      expiresAt: now + 3600_000, scope: 'calendar.events', connectedAt: now,
+    });
+    const all: CalendarRule = {
+      id: 'all', enabled: true, asxAccount: '*', googleAccountId, calendarId: 'primary',
+      windows: [],
+    };
+    const specific = { ...all, id: 'specific', asxAccount: 'demo', calendarId: googleAccountId };
+    const setRules = (...rules: CalendarRule[]) =>
+      updateSettings({ automations: { calendarSync: { enabled: true, rules } } });
+    const db = new StatsDb();
+    const calls: string[] = [];
+    let firstBody: any;
+    let denyDelete = false;
+    let recover = false;
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      const { pathname, searchParams } = new URL(url);
+      calls.push(`${init.method} ${decodeURIComponent(pathname.split('/calendars/')[1]!)}`);
+      if (init.method === 'GET') {
+        if (!recover) return Response.json({ items: [] });
+        // Even in the same minute, events for another account must never be adopted.
+        const props = firstBody.extendedProperties.private;
+        return Response.json(searchParams.has('pageToken')
+          ? { items: [{ ...firstBody, id: 'original' }] }
+          : { nextPageToken: 'more', items: [{ ...firstBody, id: 'other',
+              extendedProperties: { private: { ...props, asxAccount: 'other' } } }] });
+      }
+      if (init.method === 'POST') {
+        firstBody ??= JSON.parse(String(init.body));
+        return Response.json({ id: pathname.includes('team') ? 'moved' : 'original' });
+      }
+      if (init.method === 'DELETE') return new Response(null, { status: denyDelete ? 503 : 204 });
+      throw new Error('Unexpected request');
+    }) as typeof fetch;
+    const sync = () => syncCalendarResetEvents(db, { now, fetchImpl });
+    try {
+      upsertAccount({ name: 'demo', provider: 'agy', kind: 'single_slot' });
+      db.upsertPollState({
+        accountName: 'demo', nextPollAt: now, backoffUntil: 0, lastError: null, consecutiveFailures: 0,
+        resets: [{ label: 'Full reset', remaining: 1, expiresAt: new Date(now + 3600_000).toISOString() }],
+      });
+      setRules({ ...all, enabled: false });
+      expect((await sync()).created).toBe(0);
+      setRules(all, specific, { ...all, id: 'third' });
+      expect((await sync()).created).toBe(1);
+      expect(calls.splice(0)).toEqual(['GET primary/events', 'POST primary/events']);
+      const row = db.listCalendarEvents()[0]!;
+      db.upsertCalendarEvent({ ...row, ruleId: 'third', eventId: 'duplicate', syncedAt: now - 1 });
+      setRules(specific);
+      expect((await sync()).deleted).toBe(1);
+      expect(calls.splice(0)).toEqual(['DELETE primary/events/duplicate']);
+      expect(db.listCalendarEvents()).toMatchObject([{ eventId: 'original', ruleId: 'specific' }]);
+
+      db.deleteCalendarEventRow(specific.id, 'demo', row.windowLabel, row.resetsAtMs);
+      recover = true;
+      expect((await sync()).skipped).toBe(1);
+      expect(db.listCalendarEvents()[0]?.eventId).toBe('original');
+      expect(calls.splice(0)).toEqual(['GET demo@example.com/events', 'GET demo@example.com/events']);
+      recover = false;
+
+      setRules({ ...specific, calendarId: 'team' });
+      denyDelete = true;
+      expect((await sync()).ok).toBe(false);
+      expect(calls.splice(0)).toEqual(['DELETE demo@example.com/events/original']);
+      expect(db.listCalendarEvents()[0]?.eventId).toBe('original');
+      const other = { ...specific, id: 'other', calendarId: 'independent' };
+      const disconnected = { ...other, id: 'offline', googleAccountId: 'offline@example.com' };
+      setRules({ ...specific, calendarId: 'team' }, disconnected, other);
+      expect(await sync()).toMatchObject({ ok: false, created: 1 });
+      expect(calls.splice(0)).toContain('POST independent/events');
+      denyDelete = false;
+      expect(await sync()).toMatchObject({ ok: true, deleted: 1, created: 1 });
+      expect(calls.splice(0)).toEqual(['DELETE demo@example.com/events/original', 'GET team/events', 'POST team/events']);
+      setRules({ ...specific, calendarId: 'team', enabled: false }, other);
+      expect((await sync()).deleted).toBe(0);
+      setRules();
+      expect((await sync()).deleted).toBe(2);
+      expect(calls.sort()).toEqual(['DELETE independent/events/original', 'DELETE team/events/moved']);
+      expect(db.listCalendarEvents()).toHaveLength(0);
     } finally {
       db.close();
     }
@@ -680,7 +770,11 @@ describe('Google Calendar & Slack automations', () => {
     const db = new StatsDb();
     const poller = new UsagePoller(db);
     const indexer = new TranscriptIndexer(db);
-    const server = startDaemonServer({ port: 0, db, poller, indexer, dashboardDistDir: tmpHome });
+    let scheduled = 0;
+    const server = startDaemonServer({
+      port: 0, db, poller, indexer, dashboardDistDir: tmpHome,
+      scheduleCalendarSync: () => { scheduled++; },
+    });
 
     try {
       const base = `http://127.0.0.1:${server.port}`;
@@ -716,6 +810,14 @@ describe('Google Calendar & Slack automations', () => {
       expect(j2.integrations.slack.tokenHint).toBe('xoxb-••••7777');
       expect(JSON.stringify(j2)).not.toContain('xoxb-abc-secret-7777');
 
+      const crossOrigin = await fetch(`${base}/api/settings`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', origin: 'https://example.com' },
+        body: JSON.stringify({ automations: { calendarSync: { rules: [] } } }),
+      });
+      expect(crossOrigin.status).toBe(403);
+      expect(scheduled).toBe(0);
+
       const r3 = await fetch(`${base}/api/settings`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
@@ -727,6 +829,7 @@ describe('Google Calendar & Slack automations', () => {
         }),
       });
       expect(r3.status).toBe(200);
+      expect(scheduled).toBe(1);
       const saved = loadSettings();
       expect(saved.automations.calendarSync.enabled).toBe(true);
       expect(saved.automations.calendarSync.durationMinutes).toBe(20);

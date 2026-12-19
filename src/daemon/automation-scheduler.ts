@@ -136,7 +136,7 @@ export class AutomationScheduler {
    */
   scheduleCalendarSync(): void {
     const cfg = loadSettings().automations.calendarSync;
-    if (!cfg.enabled || cfg.rules.every((r) => !r.enabled)) return;
+    if (!cfg.enabled) return;
     if (this.calDebounce) clearTimeout(this.calDebounce);
     this.calDebounce = setTimeout(() => {
       this.calDebounce = undefined;

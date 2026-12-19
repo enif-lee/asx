@@ -44,6 +44,7 @@ export interface DaemonServerOptions {
   poller: UsagePoller;
   indexer: TranscriptIndexer;
   dashboardDistDir?: string;
+  scheduleCalendarSync?: () => void;
 }
 
 function resolveDashboardDistDir(explicit?: string): string | null {
@@ -393,7 +394,11 @@ export function startDaemonServer(options: DaemonServerOptions) {
       if ((pathname === '/api/settings' && (req.method === 'PUT' || req.method === 'PATCH'))) {
         try {
           const patch = (await req.json()) as Record<string, any>;
+          if (patch.automations?.calendarSync && isCrossOriginBrowserRequest(req, boundPort)) {
+            return jsonResponse({ error: 'Cross-origin request rejected' }, 403);
+          }
           const next = updateSettings(patch);
+          if (patch.automations?.calendarSync) options.scheduleCalendarSync?.();
           return jsonResponse(next);
         } catch (err: any) {
           const msg =

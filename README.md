@@ -50,6 +50,15 @@ asx sessions "keychain" --resume 1
 asx sessions --resume <id> --to work2     # continue with another account; another harness gets a converted copy
 ```
 
+## Google Calendar rules
+
+New rules start off. Choose the ASX account and calendar, then enable the rule.
+Overlapping rules share one event for each account, coupon and expiration on a calendar.
+Changing the Google account pauses the rule until you enable it again.
+On sync, ASX removes tracked future coupon events from the previous destination
+after a rule changes or is deleted, unless another active rule covers them.
+Turning off calendar sync pauses automatic changes.
+
 ## Usage and menu bar
 
 | Command | Result |
