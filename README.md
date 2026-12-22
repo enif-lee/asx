@@ -50,6 +50,50 @@ asx sessions "keychain" --resume 1
 asx sessions --resume <id> --to work2     # continue with another account; another harness gets a converted copy
 ```
 
+## Login and re-login
+
+Install the provider's CLI first. Run `asx login` to pick a provider and name, or
+pass both on the command line. Codex and Grok offer a device-code option in the
+interactive menu. With both arguments supplied, ASX keeps the native login
+default unless you select a method explicitly.
+
+```bash
+asx login codex work-codex --device-auth
+asx login grok work-grok --device-auth
+asx login devin work-devin --force-manual-token-flow
+asx login agy google-work --from-live
+```
+
+| Provider | Login options |
+| --- | --- |
+| Codex | `--device-auth`, `--with-api-key` or `--with-access-token`. The latter two read from stdin. |
+| Grok | `--device-auth` or `--oauth` for browser login. |
+| Claude | `--claudeai` or `--console`, with optional `--email`, `--sso` and `--browser`. For a token from `claude setup-token`, use `--long-lived` with `CLAUDE_CODE_OAUTH_TOKEN`, stdin or the hidden prompt. ASX stores this token in the profile and passes it only to the CLI. |
+| Devin | `--force-manual-token-flow` for remote login. |
+| Pi | Run `/login` in Pi and exit, or supply a Pi `auth.json` object in `PI_AUTH_JSON`. ASX retains other provider entries during re-login. |
+| agy | Sign in inside the agy TUI and exit. `--from-live` captures the current login without starting agy. |
+
+Close active sessions before reusing an account name. Re-login keeps the profile,
+label, priority and disabled state. Use a new name for a different identity.
+Renaming leaves the existing directory in place. Reusing the old name allocates
+a separate directory. ASX can compare identities only when the CLI supplies
+identifiers. If a previously identified user cannot be verified, choose a new name.
+
+All ASX homes under one OS user share the agy slot. Before replacing a live login
+that cannot be matched to the active account, ASX saves a recovery copy under
+`$ASX_HOME/unclaimed/agy-*/` and prints the path. Treat these files as credentials.
+Removing the active agy account leaves no account selected. Run `asx use agy <name>`
+to switch explicitly.
+
+For Z.AI, use `asx add zai <name>`. Enter the key at the hidden prompt or provide
+`ASX_ZAI_API_KEY`. ASX checks it against the Z.AI Coding Plan models endpoint
+before saving it. Use a custom provider ID for other API services.
+
+To import an existing host login, preview with `asx import --dry-run`.
+By default, import moves credentials into the profile. Use `--copy` to keep the
+host login. Concurrent use of copied OAuth credentials can cause refresh conflicts.
+agy always uses a snapshot. Non-interactive import requires `--yes`.
+
 ## Google Calendar rules
 
 New rules start off. Choose the ASX account and calendar, then enable the rule.

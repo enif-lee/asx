@@ -2,11 +2,12 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { registerProfilePid } from '../platform/process.js';
 import { switchAgyAccount } from '../providers/agy.js';
-import { CLAUDE_SCRUB_ENV_VARS } from '../providers/claude.js';
+import { CLAUDE_SCRUB_ENV_VARS, claudeSetupToken } from '../providers/claude.js';
 import {
   getAccount,
   normalizeProvider,
   setActiveAccount,
+  withRegistrationGuard,
   type AccountRecord,
 } from '../store/accounts.js';
 import { ensureDir } from '../store/fsutil.js';
@@ -97,6 +98,8 @@ export function buildLaunchPlan(
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.ASX_AGY_OAUTH_CLIENT_SECRET;
+  delete env.ASX_ZAI_API_KEY;
+  delete env.PI_AUTH_JSON;
   const settings = loadSettings();
   const shouldShare = options.shareSettings ?? settings.shareSettings;
   const cwd = options.cwd ?? process.cwd();
@@ -105,7 +108,7 @@ export function buildLaunchPlan(
     const cfg = account.envConfig;
     if (!cfg?.apiKey) throw new Error(`Account "${account.name}" has no apiKey configured`);
 
-    const profileDir = getProfileDir(account.provider, account.name);
+    const profileDir = account.profileDir ?? getProfileDir(account.provider, account.name);
     ensureDir(profileDir, 0o700);
 
     if (normHarness === 'claude') {
@@ -147,6 +150,8 @@ export function buildLaunchPlan(
     syncSharedSettings('claude', profileDir, shouldShare);
     env.CLAUDE_CONFIG_DIR = profileDir;
     env.ANTHROPIC_CONFIG_DIR = path.join(profileDir, 'anthropic');
+    const token = claudeSetupToken(profileDir);
+    if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
   } else if (normHarness === 'codex') {
     delete env.OPENAI_API_KEY;
     syncSharedSettings('codex', profileDir, shouldShare);
@@ -177,17 +182,22 @@ export async function runHarness(
   const normHarness = normalizeProvider(harness);
 
   if (account.kind === 'single_slot' && normHarness === 'agy') {
-    await switchAgyAccount(account.name);
-  } else {
-    try {
-      setActiveAccount(account.provider, account.name);
-    } catch {
-      // non-fatal
-    }
+    let exit!: Promise<number>;
+    await switchAgyAccount(account.name, {
+      onSwitched: current => { exit = spawnHarness(buildLaunchPlan(normHarness, current, extraArgs, options)); },
+    });
+    return exit;
   }
 
-  const plan = buildLaunchPlan(normHarness, account, extraArgs, options);
+  // Release the guard as soon as the child PID has been published.
+  return withRegistrationGuard(account.name, () => {
+    const current = resolveLaunchAccount(normHarness, account.name);
+    setActiveAccount(current.provider, current.name);
+    return spawnHarness(buildLaunchPlan(normHarness, current, extraArgs, options));
+  });
+}
 
+function spawnHarness(plan: LaunchPlan): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const child = spawn(plan.binary, plan.args, {
       stdio: 'inherit',

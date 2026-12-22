@@ -18,6 +18,7 @@ import {
   getAccount,
   getActiveAccountName,
   loadAccountsFile,
+  normalizeProvider,
 } from './store/accounts.js';
 import { resumeSession } from './sessions/transfer.js';
 import { getAsxHome, getProfileDir } from './store/paths.js';
@@ -356,20 +357,22 @@ program
   .option('--browser', 'Allow opening default browser during Claude login')
   .option('--email <email>', 'Pre-fill email hint for Claude login')
   .option('--sso', 'Use SSO flow for Claude login')
-  .option('--from-live', 'Capture current live agy login without re-running agy login')
+  .option('--claudeai', 'Use a Claude subscription')
+  .option('--console', 'Use Anthropic Console')
+  .option('--long-lived', 'Read a Claude setup token from CLAUDE_CODE_OAUTH_TOKEN, prompt or stdin')
+  .option('--device-auth', 'Use device-code authentication for Codex or Grok')
+  .option('--with-api-key', 'Read a Codex API key from stdin')
+  .option('--with-access-token', 'Read a Codex access token from stdin')
+  .option('--oauth', 'Force browser authentication for Grok')
+  .option('--force-manual-token-flow', 'Paste a Devin token instead of opening a browser')
+  .option('--from-live', 'Capture the current agy login without starting agy')
   .action(async (provider: string | undefined, name: string | undefined, opts) => {
     if ((!provider || !name) && !process.stdin.isTTY) {
       console.error(chalk.red('Usage: asx login <provider> <name>'));
       process.exit(1);
     }
     try {
-      await interactiveLogin(providerArg(provider), name, {
-        label: opts.label,
-        openBrowser: Boolean(opts.browser),
-        email: opts.email,
-        sso: Boolean(opts.sso),
-        fromLive: Boolean(opts.fromLive),
-      });
+      await interactiveLogin(providerArg(provider), name, opts);
     } catch (err: any) {
       console.error(chalk.red(err?.message ?? String(err)));
       process.exit(1);
@@ -380,27 +383,30 @@ program
   .command('add [provider] [name]')
   .description('Register an API-key provider (e.g. zai)')
   .option('-k, --api-key <key>', 'API key')
-  .option('--harness <harness>', 'Target harness (claude or codex)')
+  .option('--harness <harness>', 'Target harness (claude or codex)', value => {
+    if (value !== 'claude' && value !== 'codex') throw new InvalidArgumentError('Expected claude or codex');
+    return value;
+  })
   .option('--base-url <url>', 'Custom API base URL')
   .option('--model <model>', 'Default model env var')
   .option('-l, --label <label>', 'Display label')
   .option('-e, --env <pair...>', 'Extra env vars in KEY=VALUE form')
   .action(async (provider: string | undefined, name: string | undefined, opts) => {
-    if ((!provider || !name || !opts.apiKey) && !process.stdin.isTTY) {
+    const key = opts.apiKey ?? (provider && normalizeProvider(provider) === 'zai' ? process.env.ASX_ZAI_API_KEY : undefined);
+    if ((!provider || !name || !key?.trim()) && !process.stdin.isTTY) {
       console.error(chalk.red('Usage: asx add <provider> <name> --api-key <key>'));
       process.exit(1);
     }
     const extraEnv: Record<string, string> = {};
     for (const pair of opts.env ?? []) {
       const idx = String(pair).indexOf('=');
-      if (idx > 0) {
-        extraEnv[String(pair).slice(0, idx)] = String(pair).slice(idx + 1);
-      }
+      if (idx < 1) throw new Error('Expected --env KEY=VALUE');
+      extraEnv[String(pair).slice(0, idx)] = String(pair).slice(idx + 1);
     }
     try {
       await interactiveAdd(provider, name, {
-        apiKey: opts.apiKey,
-        harness: opts.harness === 'codex' ? 'codex' : opts.harness === 'claude' ? 'claude' : undefined,
+        apiKey: key,
+        harness: opts.harness,
         baseUrl: opts.baseUrl,
         model: opts.model,
         label: opts.label,

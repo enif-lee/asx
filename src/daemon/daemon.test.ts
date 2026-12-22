@@ -313,13 +313,18 @@ it('shares simultaneous refreshes between CLI and dashboard, caches errors, and 
   }
 });
 
-it('discards in-flight quota responses after rename or removal', async () => {
+it('discards in-flight quota responses after rename, re-login or removal', async () => {
   const db = new StatsDb();
   const poller = new UsagePoller(db);
   const provider = Bun.serve({
     port: 0, hostname: '127.0.0.1',
     fetch(req) {
       const name = new URL(req.url).pathname.slice(1);
+      if (name === 'relogin') {
+        upsertAccount({ name, provider: 'zai', kind: 'env_key',
+          envConfig: { apiKey: 'new', targetHarness: 'codex', quotaUrl: req.url } });
+        return new Response('', { status: 401 });
+      }
       if (name === 'removed') {
         removeAccount(name);
         db.deleteAccountData(name);
@@ -331,12 +336,12 @@ it('discards in-flight quota responses after rename or removal', async () => {
     },
   });
   try {
-    for (const name of ['removed', 'old']) {
+    for (const name of ['removed', 'old', 'relogin']) {
       upsertAccount({ name, provider: 'zai', kind: 'env_key',
         envConfig: { apiKey: 'test', targetHarness: 'codex', quotaUrl: provider.url.href + name } });
     }
     expect(await poller.pollAll(true)).toEqual([]);
-    for (const name of ['removed', 'old', 'new']) {
+    for (const name of ['removed', 'old', 'new', 'relogin']) {
       expect(db.getPollState(name)).toBeNull();
       expect(db.getQuotas(name)).toEqual([]);
     }

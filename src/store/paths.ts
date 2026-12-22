@@ -70,6 +70,11 @@ export function getDefaultAgyDir(): string {
   return path.join(os.homedir(), '.gemini', 'antigravity-cli');
 }
 
+// The live slot is shared by every ASX_HOME using this OS user's agy installation.
+export function getAgySlotLock(): string {
+  return path.join(getDefaultAgyDir(), '.asx-slot.lock');
+}
+
 export function getDefaultAgyTokenPath(): string {
   return path.join(getDefaultAgyDir(), 'antigravity-oauth-token');
 }

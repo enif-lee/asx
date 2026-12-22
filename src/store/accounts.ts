@@ -3,7 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJson } from './fsutil.js';
 import { withDirLockSync } from './lock.js';
-import { getAccountsPath, getLocksDir } from './paths.js';
+import { getAccountsPath, getLocksDir, getProfileDir } from './paths.js';
 
 export const SUPPORTED_PROVIDERS = [
   'claude',
@@ -45,6 +45,7 @@ export const AccountRecordSchema = z.object({
   kind: AccountKindSchema,
   label: z.string().optional(),
   addedAt: z.string(),
+  credentialId: z.string().optional(),
   disabled: z.boolean().optional(),
   priority: z.number().int().optional(),
   profileDir: z.string().optional(),
@@ -138,6 +139,56 @@ export function setActiveAccount(provider: string, name: string): void {
   });
 }
 
+export function registrationLock(name: string): string {
+  AccountRecordSchema.shape.name.parse(name);
+  return path.join(getLocksDir(), `registration-${name}.lock`);
+}
+
+export function registrationInProgress(name: string): boolean {
+  const lock = fs.statSync(registrationLock(name), { throwIfNoEntry: false });
+  return !!lock && Date.now() - lock.mtimeMs <= 15_000;
+}
+
+export function withRegistrationGuard<T>(name: string, fn: () => T): T {
+  return withDirLockSync(registrationLock(name), fn, 0, 15_000);
+}
+
+export function validateRegistration(provider: string, name: string, kind: AccountKind): AccountRecord | undefined {
+  const valid = AccountRecordSchema.shape.name.safeParse(name);
+  if (!valid.success) throw new Error(`Invalid account name "${name}": ${valid.error.issues[0]?.message}`);
+  const existing = getAccount(name);
+  if (existing && (existing.provider !== normalizeProvider(provider) || existing.kind !== kind)) {
+    throw new Error(`Account "${name}" already belongs to ${existing.provider} (${existing.kind}). Choose another name.`);
+  }
+  return existing;
+}
+
+export function registrationProfile(provider: string, name: string, existing?: AccountRecord): string {
+  const dir = existing?.profileDir ?? getProfileDir(provider, name);
+  // A rename keeps the original directory (and its path-derived macOS Keychain service).
+  const other = listAccounts().find(a => a.name !== name &&
+    (a.profileDir ?? getProfileDir(a.provider, a.name)) === dir);
+  if (existing) {
+    if (other) throw new Error(`Profile is also used by "${other.name}". Cannot safely replace credentials.`);
+    return dir;
+  }
+  return other || fs.existsSync(dir) ? `${dir}-${crypto.randomUUID()}` : dir;
+}
+
+export function checkIdentity(existing: AccountRecord | undefined, identity: AccountRecord['identity']): void {
+  const prior = existing?.identity;
+  if (!prior) return;
+  if ((prior.accountUuid || prior.email) &&
+      !(prior.accountUuid && identity?.accountUuid) && !(prior.email && identity?.email)) {
+    throw new Error(`Cannot verify the identity for "${existing.name}". Use a new account name.`);
+  }
+  if ((prior.accountUuid && identity?.accountUuid && prior.accountUuid !== identity.accountUuid) ||
+      (prior.organizationUuid && identity?.organizationUuid && prior.organizationUuid !== identity.organizationUuid) ||
+      (prior.email && identity?.email && prior.email.toLowerCase() !== identity.email.toLowerCase())) {
+    throw new Error(`Different identity for "${existing.name}". Use a new account name to keep sessions separate.`);
+  }
+}
+
 export function upsertAccount(
   input: Omit<AccountRecord, 'addedAt'> & { addedAt?: string },
   options: { setActive?: boolean } = {},
@@ -157,14 +208,23 @@ export function upsertAccount(
     const existing = data.accounts.find(
       (a) => a.name === input.name && normalizeProvider(a.provider) === normProvider,
     );
+    if (existing && existing.kind !== input.kind) throw new Error(`Cannot change the kind of account "${input.name}".`);
+    checkIdentity(existing, input.identity);
     const record = AccountRecordSchema.parse({
       ...input,
+      credentialId: crypto.randomUUID(),
+      disabled: input.disabled ?? existing?.disabled,
+      priority: input.priority ?? existing?.priority,
+      label: input.label ?? existing?.label ?? input.identity?.email,
+      identity: existing?.identity ? { ...existing.identity, ...Object.fromEntries(
+        Object.entries(input.identity ?? {}).filter(([, v]) => v !== undefined),
+      ) } : input.identity,
       provider: normProvider,
       addedAt: input.addedAt ?? existing?.addedAt ?? new Date().toISOString(),
     });
 
-    data.accounts = data.accounts.filter((a) => a.name !== record.name);
-    data.accounts.push(record);
+    if (existing) data.accounts[data.accounts.indexOf(existing)] = record;
+    else data.accounts.push(record);
     if (options.setActive || !data.active[normProvider]) {
       data.active[normProvider] = record.name;
     }
@@ -189,34 +249,40 @@ export function updateAccount(
 }
 
 export function removeAccount(name: string): AccountRecord | null {
-  return withDirLockSync(accountsLockDir(), () => {
+  return withRegistrationGuard(name, () => withDirLockSync(accountsLockDir(), () => {
     const data = loadFileUnlocked();
     const idx = data.accounts.findIndex((a) => a.name === name);
     if (idx === -1) return null;
     const [removed] = data.accounts.splice(idx, 1);
     const prov = normalizeProvider(removed!.provider);
     if (data.active[prov] === name) {
-      const next = data.accounts.find((a) => normalizeProvider(a.provider) === prov);
+      // Selecting a different agy account requires a real slot switch.
+      const next = removed!.kind === 'single_slot' ? undefined :
+        data.accounts.find((a) => normalizeProvider(a.provider) === prov && !a.disabled);
       if (next) data.active[prov] = next.name;
       else delete data.active[prov];
     }
     saveFileUnlocked(data);
     return removed!;
-  });
+  }));
 }
 
 export function renameAccount(oldName: string, newName: string): AccountRecord {
   if (!oldName || !newName || oldName === newName) {
     throw new Error('New account name must be non-empty and different from the current name.');
   }
-  return withDirLockSync(accountsLockDir(), () => {
+  return withRegistrationGuard(oldName, () => withRegistrationGuard(newName, () => withDirLockSync(accountsLockDir(), () => {
     const data = loadFileUnlocked();
     const idx = data.accounts.findIndex((a) => a.name === oldName);
     if (idx === -1) throw new Error(`Account "${oldName}" not found`);
     if (data.accounts.some((a) => a.name === newName)) {
       throw new Error(`Account name "${newName}" already exists`);
     }
-    const updated = AccountRecordSchema.parse({ ...data.accounts[idx]!, name: newName });
+    const updated = AccountRecordSchema.parse({
+      ...data.accounts[idx]!,
+      name: newName,
+      profileDir: data.accounts[idx]!.profileDir ?? getProfileDir(data.accounts[idx]!.provider, oldName),
+    });
     data.accounts[idx] = updated;
     const prov = normalizeProvider(updated.provider);
     if (data.active[prov] === oldName) {
@@ -224,5 +290,5 @@ export function renameAccount(oldName: string, newName: string): AccountRecord {
     }
     saveFileUnlocked(data);
     return updated;
-  });
+  })));
 }

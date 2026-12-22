@@ -33,10 +33,18 @@ export interface RefreshResult {
 
 export interface LoginOptions {
   label?: string;
-  openBrowser?: boolean;
+  browser?: boolean;
   email?: string;
   sso?: boolean;
   fromLive?: boolean;
+  deviceAuth?: boolean;
+  withApiKey?: boolean;
+  withAccessToken?: boolean;
+  oauth?: boolean;
+  forceManualTokenFlow?: boolean;
+  claudeai?: boolean;
+  console?: boolean;
+  longLived?: boolean;
 }
 
 export interface ProviderAdapter {
