@@ -10,7 +10,7 @@ import {
 import { getLiveProfilePids } from '../platform/process.js';
 import {
   AccountRecordSchema,
-  getAccount,
+  assertNotAccountAlias,
   listAccounts,
   normalizeProvider,
   upsertAccount,
@@ -63,10 +63,11 @@ function sanitizeAccountName(raw: string, fallback: string): string {
 function uniqueSuggestedName(base: string, provider: string): string {
   const candidate = sanitizeAccountName(base, `${provider}-host`);
   const withSuffix = candidate.includes(provider) ? candidate : `${candidate}.${provider}`;
-  if (!getAccount(withSuffix)) return withSuffix;
+  const taken = new Set(listAccounts().flatMap((a) => [a.name, a.alias]));
+  if (!taken.has(withSuffix)) return withSuffix;
   for (let i = 2; i < 100; i++) {
     const numbered = `${withSuffix}-${i}`;
-    if (!getAccount(numbered)) return numbered;
+    if (!taken.has(numbered)) return numbered;
   }
   return `${provider}-${Date.now()}`;
 }
@@ -306,7 +307,8 @@ export function importDiscoveredAccount(
   if (!nameCheck.success) {
     throw new Error(`Invalid account name "${accountName}": ${nameCheck.error.issues[0]?.message ?? 'invalid format'}`);
   }
-  const existing = getAccount(accountName);
+  assertNotAccountAlias(accountName);
+  const existing = listAccounts().find((a) => a.name === accountName);
   if (existing) {
     throw new Error(`Account "${accountName}" already exists (provider: ${existing.provider}). Choose a different name.`);
   }

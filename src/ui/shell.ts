@@ -5,7 +5,8 @@ import chalk from 'chalk';
 import { runUsage } from './usage.js';
 import { TranscriptIndexer } from '../daemon/transcript-indexer.js';
 import { transcriptFileHash } from '../daemon/transcript-indexer.js';
-import { launchModes, runHarness, type LaunchMode } from '../launcher/run.js';
+import { ensureStatusline } from '../launcher/statusline.js';
+import { defaultLaunchMode, launchModes, runHarness, type LaunchMode } from '../launcher/run.js';
 import { listLaunchCandidates } from '../launcher/select.js';
 import { convertsNatively, deleteSession, resumeSession, transferTargets } from '../sessions/transfer.js';
 import { getOsServiceStatus, manageOsService } from '../platform/os-service.js';
@@ -19,6 +20,7 @@ import {
 } from '../providers/import.js';
 import { getAdapterForAccount, getProviderAdapter, listProviderIds } from '../providers/index.js';
 import {
+  assertNotAccountAlias,
   getActiveAccountName,
   loadAccountsFile,
   listAccounts,
@@ -423,6 +425,7 @@ export async function runInteractiveImport(options: {
     }
     try {
       const { record, moved, warning } = importDiscoveredAccount(item, { accountName: targetName, move });
+      ensureStatusline(record);
       const modeTag =
         item.provider === 'agy'
           ? 'snapshot (single-slot)'
@@ -467,7 +470,7 @@ async function interactiveLaunchFlow(): Promise<void> {
 
   console.log(chalk.cyan(`Launching ${harness} as ${picked.name}...`));
   try {
-    const code = await runHarness(harness, picked.name, []);
+    const code = await runHarness(harness, picked.name, [], { mode: defaultLaunchMode(harness) });
     if (code !== 0) {
       console.log(chalk.yellow(`${harness} exited with code ${code}`));
       await pauseReturn();
@@ -510,7 +513,9 @@ export async function interactiveLogin(
     if (!name) return;
   }
 
+  assertNotAccountAlias(name);
   const rec = await adapter.login(name, options);
+  ensureStatusline(rec);
   if (fs.existsSync(getSqlitePath())) {
     const resetPollState = () => {
       const db = new StatsDb();
@@ -602,6 +607,7 @@ export async function interactiveAdd(
     label: opts.label,
     extraEnv: opts.extraEnv,
   });
+  ensureStatusline(rec);
   console.log(
     chalk.green(`✓ Registered env_key account ${rec.provider}/${rec.name} (harness: ${rec.envConfig?.targetHarness})`),
   );

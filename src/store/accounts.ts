@@ -35,6 +35,8 @@ export const EnvConfigSchema = z.object({
   quotaUrl: z.string().optional(),
 });
 
+export const aliasSchema = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]*$/, 'Invalid launch shortcut');
+
 export const AccountRecordSchema = z.object({
   name: z
     .string()
@@ -44,6 +46,7 @@ export const AccountRecordSchema = z.object({
   provider: z.string().min(1),
   kind: AccountKindSchema,
   label: z.string().optional(),
+  alias: aliasSchema.optional(),
   addedAt: z.string(),
   disabled: z.boolean().optional(),
   priority: z.number().int().optional(),
@@ -91,6 +94,12 @@ function loadFileUnlocked(): AccountsFile {
 }
 
 function saveFileUnlocked(data: AccountsFile): void {
+  const names = new Set(data.accounts.map((a) => a.name));
+  for (const { alias } of data.accounts) {
+    if (!alias) continue;
+    if (names.has(alias)) throw new Error(`Account name or alias "${alias}" is already in use`);
+    names.add(alias);
+  }
   atomicWriteJson(getAccountsPath(), data, 0o600);
 }
 
@@ -109,6 +118,12 @@ export function listAccounts(provider?: string): AccountRecord[] {
 
 export function accountHarness(account: AccountRecord): string {
   return account.kind === 'env_key' ? account.envConfig?.targetHarness ?? 'claude' : normalizeProvider(account.provider);
+}
+
+export function assertNotAccountAlias(name: string): void {
+  if (listAccounts().some((a) => a.alias === name)) {
+    throw new Error(`Account alias "${name}" is already in use`);
+  }
 }
 
 export function getAccount(name: string, provider?: string): AccountRecord | undefined {
@@ -160,6 +175,7 @@ export function upsertAccount(
     const record = AccountRecordSchema.parse({
       ...input,
       provider: normProvider,
+      alias: input.alias ?? existing?.alias,
       addedAt: input.addedAt ?? existing?.addedAt ?? new Date().toISOString(),
     });
 

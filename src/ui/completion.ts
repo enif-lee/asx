@@ -1,4 +1,4 @@
-import { providerArg, shortcuts } from './providers.js';
+import { launchMatches, providerArg, shortcuts } from './providers.js';
 import type { Command } from 'commander';
 import { launchModes } from '../launcher/run.js';
 import { listProviderIds } from '../providers/index.js';
@@ -41,6 +41,7 @@ const providers = listProviderIds();
 const native = providers.filter((p) => p !== 'zai');
 
 function positionalValues(command: string, args: string[]): string[] {
+  if (command === 'set' && args.length === 1) return listAccounts().map((a) => a.name);
   if (command === 'use' && args.length === 1) return listAccounts(providerArg(args[0])).map((a) => a.name);
   if (command === 'usage') {
     const taken = new Set(args.flatMap((a) => a.split(',').map((s) => s.trim()).filter(Boolean)));
@@ -61,7 +62,7 @@ function positionalValues(command: string, args: string[]): string[] {
     case 'rename': return listAccounts().map((a) => a.name);
     default:
       return native.includes(command)
-        ? listAccounts().filter((a) => !a.disabled && accountHarness(a) === command).map((a) => a.name)
+        ? listAccounts().filter((a) => !a.disabled && accountHarness(a) === command).flatMap((a) => a.alias ? [a.name, a.alias] : [a.name])
         : [];
   }
 }
@@ -124,7 +125,7 @@ export function complete(program: Command, words: string[]): string[] {
           ? /^(linear|work|worktime|simple|text)$/i.test(nextWord)
           : optionValues(opt.long!, usedProviders, isUsageCmd() ? usedAccounts : new Set()).includes(nextWord));
       const resolvedVal = value ?? (opt.required || consumesOptional ? words[++i]! : '');
-      used.set(opt.long!, resolvedVal);
+      used.set(opt.long ?? opt.short!, resolvedVal);
       if (opt.long === '--provider' && resolvedVal) {
         if (isUsageCmd()) usedProviders.push(...resolvedVal.split(',').map((s) => s.trim()).filter(Boolean));
         else usedProviders.splice(0, usedProviders.length, resolvedVal.trim());
@@ -139,13 +140,19 @@ export function complete(program: Command, words: string[]): string[] {
   }
 
   const name = cmd.parent?.name() === 'usage' ? 'usage' : cmd.name();
+  if (cmd.parent?.name() === 'alias' && name === 'remove') {
+    return args.length ? [] : listAccounts().flatMap((a) => a.alias ? [a.alias] : []);
+  }
+  if (cmd.parent?.name() === 'config') {
+    return args.length ? [] : cmd.registeredArguments[0]!.argChoices ?? [];
+  }
   const modes = launchModes(name);
   const isLauncher = native.includes(name);
-  if (isLauncher && args.length > 1) return [];
+  if (isLauncher && (args.length > 1 || (args[0] && !launchMatches(name, args[0]).length))) return [];
   const repeatableUsageFlags = new Set(['--account', '--provider']);
   const flags = help.visibleOptions(cmd)
     .filter((opt) => {
-      if (used.has(opt.long!) && !(name === 'usage' && repeatableUsageFlags.has(opt.long!))) return false;
+      if (used.has(opt.long ?? opt.short!) && !(name === 'usage' && repeatableUsageFlags.has(opt.long!))) return false;
       if (name === 'usage') {
         const flag = opt.long!;
         const online = ['--refresh', '--force', '--live'];
@@ -169,9 +176,10 @@ export function complete(program: Command, words: string[]): string[] {
         if (used.has('--json') && (opt.long === '--resume' || opt.long === '--to')) return false;
       }
       if (isLauncher) {
-        if (used.has('--auto') || used.has('--bypass')) return opt.long === '--help' && !args.length;
+        if (opt.short === '-o') return true;
+        if (used.has('--auto') || used.has('--bypass') || used.has('--no-bypass')) return opt.long === '--help' && !args.length;
         if (opt.long === '--auto') return modes.includes('auto');
-        if (opt.long === '--bypass') return modes.includes('bypass');
+        if (opt.long === '--bypass' || opt.long === '--no-bypass') return modes.includes('bypass');
         return !args.length;
       }
       return true;

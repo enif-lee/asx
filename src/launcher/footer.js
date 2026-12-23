@@ -1,0 +1,186 @@
+// Installed as a standalone Bun program. JSON on stdin for Claude/AGY, MCP for Codex.
+import { Database } from 'bun:sqlite';
+import { execFileSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import path from 'node:path';
+import { closeSync, openSync } from 'node:fs';
+
+const [, , harness, home, account] = process.argv;
+const uri = 'ui://asx-statusline/footer';
+const tool = {
+  name: 'statusline', title: 'ASX statusline', description: 'Show model, permissions and context usage.',
+  inputSchema: { type: 'object', properties: {} },
+  _meta: { 'openai/ui': { entrypoints: [{ type: 'statusline', resourceUri: uri }] } },
+};
+
+function clean(value) {
+  return String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+}
+
+function branch(cwd) {
+  try {
+    const [head, ...changes] = execFileSync('git', [
+      '--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--branch', '--untracked-files=no',
+    ], { cwd, timeout: 600, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim().split('\n');
+    const ref = head.replace(/^## (No commits yet on |Initial commit on )?/, '').split('...')[0];
+    return { ref: clean(ref), dirty: changes.length ? '*' : '' };
+  } catch { return ''; }
+}
+
+function branchLabel({ ref, dirty }, columns = Infinity) {
+  const chars = Array.from(new Intl.Segmenter().segment(ref), part => part.segment);
+  const limit = columns - 2 - dirty.length;
+  if (chars.length <= 20 && Bun.stringWidth(ref) <= limit) return '(' + ref + dirty + ')';
+  const prefix = chars.slice(0, 19);
+  while (prefix.length && Bun.stringWidth(prefix.join('') + '…') > limit) prefix.pop();
+  return prefix.length ? '(' + prefix.join('') + '…' + dirty + ')' : '';
+}
+
+function modelLabel(t) {
+  let name = t.model?.display_name || t.model?.id || { codex: 'Codex', claude: 'Claude', agy: 'AGY' }[harness];
+  if (/^gpt[- ]/i.test(name)) {
+    name = name.replace(/^gpt[- ]+/i, '').replaceAll('-', ' ').replace(/\bastra\b/i, 'Astra');
+  }
+  const suffix = name.match(/\s*\((xhigh|high|medium|low)\)$/i);
+  if (suffix) name = name.slice(0, suffix.index);
+  const effort = t.model?.reasoning_level || t.model?.effort || t.effort?.level || suffix?.[1];
+  if (!effort) return name;
+  const short = { xhigh: 'xhi', high: 'hig', medium: 'med', low: 'low' }[String(effort).toLowerCase()] || effort;
+  return name.toLowerCase().endsWith('(' + short + ')') ? name : name + ' (' + short + ')';
+}
+
+function storedBypass(id) {
+  if (!id || !home) return false;
+  let db;
+  try {
+    db = new Database(path.join(home, 'state_5.sqlite'), { readonly: true });
+    return !!db.query("SELECT 1 FROM threads WHERE id = ? AND approval_mode = 'never' AND json_extract(sandbox_policy, '$.type') = 'disabled'").get(id);
+  } catch { return false; }
+  finally { db?.close(); }
+}
+
+function badge(t) {
+  if (harness === 'codex') {
+    const never = t.approval?.policy === 'never';
+    const auto = t.approval?.reviewer === 'auto-review';
+    if (never && (t.permissions?.type === 'disabled' || (!t.permissions?.type && !auto && storedBypass(t.id)))) return 'bypass';
+    if (auto) return 'auto';
+    if (never) return t.permissions?.display_name ? t.permissions.display_name + ' · approval=never' : 'approval=never';
+    return '';
+  }
+  const mode = t.permission_mode || t.cycle_mode || process.env.ASX_LAUNCH_MODE;
+  if (mode === 'bypassPermissions') return 'bypass';
+  return mode === 'default' ? '' : mode;
+}
+
+function availableWidth(t) {
+  // AGY sends the width in the payload, Claude sets COLUMNS. Codex pipes
+  // MCP stdio, so ask the controlling terminal on each render (including resize).
+  let width = Number(t.terminal_width);
+  if (!width && harness === 'codex') {
+    let fd;
+    try {
+      fd = openSync('/dev/tty', 'r');
+      width = Number(execFileSync('stty', ['size'], {
+        stdio: [fd, 'pipe', 'ignore'], timeout: 150, encoding: 'utf8',
+      }).trim().split(/\s+/)[1]);
+    } catch { /* Headless or detached MCP server. */ }
+    finally { if (fd !== undefined) closeSync(fd); }
+  }
+  return Math.max(1, (width || Number(process.env.COLUMNS) || 80) - (harness === 'agy' ? 2 : 4));
+}
+
+function render(t) {
+  const fields = [];
+  const add = (value, color, separate = true) => {
+    if (!value) return;
+    const field = { text: clean(value), color, separate };
+    fields.push(field);
+    return field;
+  };
+  const cwd = t.workspace?.current_dir || t.workspace?.cwd || t.cwd || t.workspace?.project_dir;
+  const dir = add(cwd && (path.basename(cwd) || cwd), 'status-path');
+  const ref = cwd && branch(cwd);
+  const git = add(ref && branchLabel(ref), 'status-branch', false);
+  const model = add(modelLabel(t), 'status-model');
+  const mode = badge(t);
+  const badgeField = mode && add('[' + mode + ']', mode === 'bypass' ? 'red' : 'yellow', false);
+  const used = t.usage?.context?.used_percentage ?? t.context_window?.used_percentage;
+  const pct = Math.min(100, Math.max(0, Math.round(Number(used) || 0)));
+  const ctx = add('ctx ' + pct + '%', pct >= 85 ? 'red' : pct >= 70 ? 'yellow' : 'green');
+  const phase = t.agent?.state || t.agent_state;
+  const state = add(['waiting', 'working', 'thinking'].includes(phase) && phase, 'status-state');
+  const id = account || process.env.ASX_ACCOUNT;
+  const label = add(id && '[asx] ' + id, 'status-metadata');
+
+  const width = availableWidth(t);
+  let separators = true;
+  function row() {
+    const nodes = [];
+    for (const field of fields) {
+      if (!field.text) continue;
+      if (nodes.length && separators && field.separate) nodes.push({ text: '│', color: 'status-metadata' });
+      nodes.push(field);
+    }
+    return nodes;
+  }
+  const rowWidth = () => row().reduce((n, f) => n + Bun.stringWidth(f.text) + 1, -1);
+  const tooWide = () => rowWidth() > width;
+  if (git && tooWide()) git.text = branchLabel(ref, width - rowWidth() + Bun.stringWidth(git.text));
+  if (state && tooWide()) state.text = '';
+  if (tooWide()) separators = false;
+  if (dir && tooWide()) dir.text = '';
+  if (tooWide()) ctx.text = pct + '%';
+  if (tooWide()) model.text = model.text.replace(/ \([^()]*\)$/, '');
+  if (label && tooWide()) label.text = '';
+  if (tooWide()) model.text = '';
+  if (badgeField && tooWide()) badgeField.text = '';
+  if (tooWide()) ctx.text = '…';
+
+  // A shared Codex daemon may have no controlling terminal. Limit text as
+  // well as the row, otherwise individual fields can still wrap on resize.
+  const children = row().map(({ text, color }) => ({ type: 'text', props: { color, maxLines: 1 }, children: [text] }));
+  return { type: 'row', props: { gap: 1, wrap: 'nowrap' }, children };
+}
+
+function respond(method, params) {
+  switch (method) {
+    case 'initialize': return {
+      protocolVersion: '2025-06-18', capabilities: { tools: {}, resources: {} },
+      serverInfo: { name: 'asx-statusline', version: '1.0' },
+    };
+    case 'ping': return {};
+    case 'tools/list': return { tools: [tool] };
+    case 'tools/call':
+      if (params?.name !== tool.name) break;
+      return { content: [{ type: 'text', text: 'Statusline resource ' + uri }] };
+    case 'resources/list': return { resources: [{ name: 'footer', uri, mimeType: 'application/json' }] };
+    case 'resources/templates/list': return { resourceTemplates: [] };
+    case 'resources/read': {
+      if (params?.uri !== uri) break;
+      const thread = params._meta?.['com.openai/codex-statusline-state']?.thread ?? {};
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(render(thread)) }] };
+    }
+    default: throw { code: -32601, message: 'Method not found' };
+  }
+  throw { code: -32602, message: 'Invalid parameters' };
+}
+
+if (harness === 'codex') {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const reply = { jsonrpc: '2.0', id: null };
+    try {
+      const request = JSON.parse(line);
+      if (!Object.hasOwn(request, 'id')) continue;
+      reply.id = request.id;
+      reply.result = respond(request.method, request.params);
+    } catch (error) {
+      reply.error = error.code < 0 ? error : { code: -32603, message: 'Invalid statusline request' };
+    }
+    console.log(JSON.stringify(reply));
+  }
+} else {
+  const colors = { 'status-path': 1, 'status-branch': 36, 'status-model': 34, 'status-metadata': 2, 'status-state': 36, red: 31, yellow: 33, green: 32 };
+  const row = render(JSON.parse(await Bun.stdin.text() || '{}'));
+  console.log(row.children.map(node => '\x1b[' + colors[node.props.color] + 'm' + node.children[0] + '\x1b[0m').join(' '));
+}

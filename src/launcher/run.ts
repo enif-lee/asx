@@ -11,8 +11,9 @@ import {
 } from '../store/accounts.js';
 import { ensureDir } from '../store/fsutil.js';
 import { getProfileDir } from '../store/paths.js';
-import { loadSettings } from '../store/settings.js';
+import { loadSettings, type AsxSettings } from '../store/settings.js';
 import { selectBestAccount } from './select.js';
+import { ensureStatusline } from './statusline.js';
 import { syncSharedSettings } from './share.js';
 
 export interface LaunchPlan {
@@ -33,7 +34,7 @@ const HARNESS_BINARIES: Record<string, string> = {
   pi: 'pi',
 };
 
-export type LaunchMode = 'default' | 'auto' | 'bypass';
+export type LaunchMode = AsxSettings['permit'];
 
 /**
  * Approval-mode flags per harness. Only flags the CLI actually accepts (checked via --help).
@@ -47,10 +48,15 @@ const MODE_ARGS: Record<string, Partial<Record<LaunchMode, string[]>>> = {
   devin: { auto: ['--permission-mode', 'smart'], bypass: ['--permission-mode', 'dangerous'] },
 };
 
-/** Modes selectable for a harness; always starts with 'default' (no flag injected). */
+/** Modes selectable for a harness, in picker order. */
 export function launchModes(harness: string): LaunchMode[] {
   const modes = MODE_ARGS[normalizeProvider(harness)] ?? {};
   return ['default', ...(['auto', 'bypass'] as const).filter((m) => modes[m])];
+}
+
+export function defaultLaunchMode(harness: string): LaunchMode {
+  const mode = loadSettings().permit;
+  return launchModes(harness).includes(mode) ? mode : 'default';
 }
 
 export function resolveLaunchAccount(
@@ -187,6 +193,11 @@ export async function runHarness(
   }
 
   const plan = buildLaunchPlan(normHarness, account, extraArgs, options);
+  if (['codex', 'claude', 'agy'].includes(normHarness)) {
+    ensureStatusline(account);
+    plan.env.ASX_ACCOUNT = account.name;
+    plan.env.ASX_LAUNCH_MODE = options.mode ?? 'default';
+  }
 
   return new Promise<number>((resolve, reject) => {
     const child = spawn(plan.binary, plan.args, {

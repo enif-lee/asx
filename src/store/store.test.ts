@@ -75,6 +75,17 @@ describe('Phase 1 core storage, locks, SQLite, FTS5', () => {
     expect(getActiveAccountName('claude')).toBe('main');
   });
 
+  it('keeps an alias on re-registration and rename and releases it on removal', () => {
+    const account = { name: 'demo1.codex', provider: 'codex', kind: 'native_profile' } as const;
+    upsertAccount({ ...account, alias: 'dx' });
+    expect(upsertAccount(account).alias).toBe('dx');
+    expect(() => upsertAccount({ ...account, name: 'dx' })).toThrow(/already in use/);
+    expect(() => renameAccount(account.name, 'dx')).toThrow(/already in use/);
+    expect(renameAccount(account.name, 'home').alias).toBe('dx');
+    removeAccount('home');
+    expect(upsertAccount({ ...account, name: 'dx' }).alias).toBeUndefined();
+  });
+
   it('rejects path-traversal account names and refuses to overwrite malformed accounts.json', () => {
     expect(() => upsertAccount({ name: '..', provider: 'claude', kind: 'native_profile' })).toThrow();
     expect(() => upsertAccount({ name: '.', provider: 'claude', kind: 'native_profile' })).toThrow();

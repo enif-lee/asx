@@ -28,6 +28,7 @@ asx add zai zai-main --api-key <key> --harness claude --model glm-4.7
 # 2. Launch in isolated profiles
 asx claude work
 asx claude                 # account picker if several accounts (non-TTY: best account by cached quota)
+asx codex -o               # skip the picker and select the highest remaining percentage
 asx claude work -b         # -b/--bypass: full-access mode (codex: --yolo); --auto: harness auto-approval mode
                            # in the account picker, Tab cycles default / auto / bypass
 asx cx -b                  # short names: cl=claude cx=codex ag=agy gr=grok dv=devin p=pi
@@ -144,6 +145,96 @@ tray independently. The desktop must support AppIndicator icons. On Ubuntu,
 install the optional bindings with
 `sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1`.
 The CLI and daemon work without a display or these packages.
+
+## Launch shortcuts
+
+```sh
+asx alias install                # add the Zsh hook once
+asx alias status                 # show installation state and startup file
+asx alias set dx demo1.codex     # assign a shortcut to an existing account
+asx alias set agr grok --provider # customize a harness shortcut
+asx alias                        # list configured shortcuts
+```
+
+Start a new shell after installing or changing aliases. The defaults are
+`acdx` for `asx codex`, `acld` for `asx claude` and `aagy` for `asx agy`. Existing shell commands
+take precedence. Bash users can add `eval "$(asx alias --shell)"` to ~/.bashrc.
+
+`dx -b`, `acdx dx -b`, `asx @dx -b` and `asx codex dx -b` launch the same profile.
+An exact account name takes precedence over an alias, then ASX tries a
+case-insensitive prefix among enabled accounts for the selected harness.
+For example, `asx codex demo1` selects `demo1.codex` if unique. Multiple
+matches open a filtered picker in a terminal or report candidates and exit
+in scripts. Unmatched words go to the harness. If a subcommand matches an
+account prefix, specify the account first, e.g. `asx codex demo1.codex exec`.
+
+Aliases follow account renames. Use `asx alias remove dx` to remove an alias
+or restore a provider default. `asx alias uninstall` removes the Zsh hook.
+
+### Automatic account selection
+
+```sh
+acdx -o                    # select from all enabled Codex candidates
+acld -o work               # select among names starting with work
+aagy -o -b                 # auto-select and bypass for this launch
+```
+
+`-o` skips the picker and compares its cached remaining percentages.
+ASX uses an exhausted window first, otherwise the 7-day window when available,
+then the first applicable window. Known percentages rank ahead of missing data.
+Ties and accounts without quota data follow the existing picker order.
+An exact account name or alias still selects that account.
+
+`-o` does not change permissions. Combine it with `--auto` for automatic
+approval review or `-b` for bypass, e.g. `acdx -o --auto`.
+
+### Shared statusline
+
+```sh
+asx config statusline       # print on or off (default on)
+asx config statusline on    # install or refresh all registered accounts
+asx config statusline off   # restore prior statuslines and stop automatic installation
+```
+
+ASX installs its Bun renderer on login, import, account creation and CLI launch
+for Codex, Claude Code and AGY. It shows the directory, Git branch, model,
+effort, permission mode, context usage, agent state and ASX account when
+available. For example, `repo (main) │ 6.3 Astra (med) │ ctx 35% │ [asx] demo`.
+Branch names are limited to 20 characters including the ellipsis and shrink
+further as needed. Effort levels display as `xhi`, `hig`, `med` and `low`.
+Missing context usage displays as `0%`. ASX uses one row and
+shortens or hides fields on narrow terminals. The CLI may still show its own
+shortcut hints or permission badges on a separate row. Restart existing sessions
+to pick up changes.
+
+Codex uses an MCP server in the profile's config.toml. Claude and AGY use a
+statusLine command in settings.json. Shared Claude settings and AGY's single
+home also affect launches outside ASX. ASX saves the previous statusline
+beside the settings file in a private `.asx-statusline.json` sidecar.
+
+### Default launch permissions
+
+One setting applies to all harnesses and account aliases. If a harness
+does not support the saved mode, it uses `default`. Explicitly requesting an
+unsupported mode (e.g. `asx pi --auto`) returns an error. Bypass skips approval
+prompts and can disable sandboxing.
+
+```sh
+asx config permit           # print the current mode
+asx config permit bypass    # skip approvals
+asx config permit auto      # use automatic approval review
+asx config permit default   # restore native permissions (initial setting)
+acdx --no-bypass            # use native permissions once
+acdx --auto                 # use auto mode once
+acdx -b                     # bypass once
+```
+
+Place ASX mode flags before or immediately after the account name, e.g.
+`asx codex work --no-bypass exec`. Flags after `exec` are passed to Codex
+and cannot override the ASX default.
+
+These settings apply to CLI launches and the interactive launcher. Session
+transfer and desktop launches keep their own permission behavior.
 
 ## Shortcuts and shell completion
 
