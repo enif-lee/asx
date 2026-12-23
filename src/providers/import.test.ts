@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getAccount } from '../store/accounts.js';
+import { getAccount, upsertAccount } from '../store/accounts.js';
 import { getProfileDir } from '../store/paths.js';
 import { importDiscoveredAccount, type DiscoveredHostAccount } from './import.js';
 
@@ -39,6 +39,11 @@ describe('asx import (default move & copy)', () => {
         targetRelFile: 'auth.json',
       },
     };
+
+    upsertAccount({ name: 'home', provider: 'claude', kind: 'native_profile', alias: 'hx' });
+    expect(() => importDiscoveredAccount(item, { accountName: 'hx' })).toThrow(/alias/i);
+    expect(fs.existsSync(getProfileDir('codex', 'hx'))).toBe(false);
+    expect(fs.existsSync(srcAuth)).toBe(true);
 
     const res = importDiscoveredAccount(item); // move defaults to true
     expect(res.moved).toBe(true);

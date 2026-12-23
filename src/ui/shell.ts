@@ -5,7 +5,8 @@ import chalk from 'chalk';
 import { runUsage } from './usage.js';
 import { TranscriptIndexer } from '../daemon/transcript-indexer.js';
 import { transcriptFileHash } from '../daemon/transcript-indexer.js';
-import { launchModes, runHarness, type LaunchMode } from '../launcher/run.js';
+import { ensureStatusline } from '../launcher/statusline.js';
+import { defaultLaunchMode, launchModes, runHarness, type LaunchMode } from '../launcher/run.js';
 import { listLaunchCandidates } from '../launcher/select.js';
 import { convertsNatively, deleteSession, resumeSession, transferTargets } from '../sessions/transfer.js';
 import { getOsServiceStatus, manageOsService } from '../platform/os-service.js';
@@ -431,6 +432,7 @@ export async function runInteractiveImport(options: {
     }
     try {
       const { record, moved, warning } = importDiscoveredAccount(item, { accountName: targetName, move });
+      ensureStatusline(record);
       resetUsageAfterRegistration(record);
       const modeTag =
         item.provider === 'agy'
@@ -478,7 +480,7 @@ async function interactiveLaunchFlow(): Promise<void> {
 
   console.log(chalk.cyan(`Launching ${harness} as ${picked.name}...`));
   try {
-    const code = await runHarness(harness, picked.name, []);
+    const code = await runHarness(harness, picked.name, [], { mode: defaultLaunchMode(harness) });
     if (code !== 0) {
       console.log(chalk.yellow(`${harness} exited with code ${code}`));
       await pauseReturn();
@@ -551,6 +553,7 @@ export async function interactiveLogin(
     options = { ...options, deviceAuth: method === 'device' };
   }
   const rec = await adapter.login(name, options);
+  ensureStatusline(rec);
   resetUsageAfterRegistration(rec);
   console.log(
     chalk.green(`✓ Registered ${rec.provider}/${rec.name}${rec.identity?.email ? ` (${rec.identity.email})` : ''}`),
@@ -629,6 +632,7 @@ export async function interactiveAdd(
     label: opts.label,
     extraEnv: opts.extraEnv,
   });
+  ensureStatusline(rec);
   resetUsageAfterRegistration(rec);
   console.log(
     chalk.green(`✓ Registered env_key account ${rec.provider}/${rec.name} (harness: ${rec.envConfig?.targetHarness})`),

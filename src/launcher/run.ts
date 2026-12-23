@@ -12,8 +12,9 @@ import {
 } from '../store/accounts.js';
 import { ensureDir } from '../store/fsutil.js';
 import { getProfileDir } from '../store/paths.js';
-import { loadSettings } from '../store/settings.js';
+import { loadSettings, type AsxSettings } from '../store/settings.js';
 import { selectBestAccount } from './select.js';
+import { ensureStatusline } from './statusline.js';
 import { syncSharedSettings } from './share.js';
 
 export interface LaunchPlan {
@@ -34,7 +35,7 @@ const HARNESS_BINARIES: Record<string, string> = {
   pi: 'pi',
 };
 
-export type LaunchMode = 'default' | 'auto' | 'bypass';
+export type LaunchMode = AsxSettings['permit'];
 
 /**
  * Approval-mode flags per harness. Only flags the CLI actually accepts (checked via --help).
@@ -52,6 +53,11 @@ const MODE_ARGS: Record<string, Partial<Record<LaunchMode, string[]>>> = {
 export function launchModes(harness: string): LaunchMode[] {
   const modes = MODE_ARGS[normalizeProvider(harness)] ?? {};
   return ['default', ...(['auto', 'bypass'] as const).filter((m) => modes[m])];
+}
+
+export function defaultLaunchMode(harness: string): LaunchMode {
+  const mode = loadSettings().permit;
+  return launchModes(harness).includes(mode) ? mode : 'default';
 }
 
 export function resolveLaunchAccount(
@@ -181,10 +187,20 @@ export async function runHarness(
   const account = resolveLaunchAccount(harness, accountName);
   const normHarness = normalizeProvider(harness);
 
+  function launch(current: AccountRecord) {
+    const plan = buildLaunchPlan(normHarness, current, extraArgs, options);
+    if (['codex', 'claude', 'agy'].includes(normHarness)) {
+      ensureStatusline(current);
+      plan.env.ASX_ACCOUNT = current.name;
+      plan.env.ASX_LAUNCH_MODE = options.mode ?? 'default';
+    }
+    return spawnHarness(plan);
+  }
+
   if (account.kind === 'single_slot' && normHarness === 'agy') {
     let exit!: Promise<number>;
     await switchAgyAccount(account.name, {
-      onSwitched: current => { exit = spawnHarness(buildLaunchPlan(normHarness, current, extraArgs, options)); },
+      onSwitched: current => { exit = launch(current); },
     });
     return exit;
   }
@@ -193,7 +209,7 @@ export async function runHarness(
   return withRegistrationGuard(account.name, () => {
     const current = resolveLaunchAccount(normHarness, account.name);
     setActiveAccount(current.provider, current.name);
-    return spawnHarness(buildLaunchPlan(normHarness, current, extraArgs, options));
+    return launch(current);
   });
 }
 

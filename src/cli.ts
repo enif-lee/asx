@@ -4,18 +4,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import chalk from 'chalk';
 import Table from 'cli-table3';
-import { Command, InvalidArgumentError } from 'commander';
-import { HARNESS_ABBREVIATIONS, providerArg } from './ui/providers.js';
+import { Argument, Command, InvalidArgumentError } from 'commander';
+import { registerAliases } from './ui/aliases.js';
+import { HARNESS_ABBREVIATIONS, launchMatches, providerArg } from './ui/providers.js';
 import { TranscriptIndexer } from './daemon/transcript-indexer.js';
+import { syncStatuslines } from './launcher/statusline.js';
 import { launchDesktop } from './launcher/desktop.js';
-import { launchModes, runHarness, type LaunchMode } from './launcher/run.js';
+import { loadSettings, permitModes, updateSettings } from './store/settings.js';
+import { defaultLaunchMode, launchModes, runHarness, type LaunchMode } from './launcher/run.js';
 import { listLaunchCandidates, primaryQuota } from './launcher/select.js';
 import { startTray, stopTray, trayPid } from './platform/linux-tray.js';
 import { getOsServiceStatus, manageOsService } from './platform/os-service.js';
 import { getLiveProfilePids, getRunningAgyPids } from './platform/process.js';
 import { getAdapterForAccount, listProviderIds } from './providers/index.js';
 import {
-  getAccount,
+  accountHarness,
+  listAccounts,
   getActiveAccountName,
   loadAccountsFile,
   normalizeProvider,
@@ -91,6 +95,23 @@ program.command('desktop <account>')
   .description('Launch an isolated Codex or Claude desktop profile (macOS, experimental)')
   .action(launchDesktop);
 
+const config = program.command('config').description('Manage ASX settings');
+config.command('statusline')
+  .description('Show or toggle the ASX statusline for Codex, Claude and AGY (default on)')
+  .addArgument(new Argument('[state]', 'Automatic statusline installation').choices(['on', 'off']))
+  .action((state?: string) => {
+    if (state !== undefined) syncStatuslines(state === 'on');
+    console.log(loadSettings().statusline ? 'on' : 'off');
+  });
+
+config.command('permit')
+  .description('Show or set the global launch mode (bypass skips approval prompts)')
+  .addArgument(new Argument('[mode]', 'Global launch mode').choices(permitModes))
+  .action((permit?: LaunchMode) => {
+    const settings = permit === undefined ? loadSettings() : updateSettings({ permit });
+    console.log(settings.permit);
+  });
+
 // --- Isolated Harness Launchers ---
 
 for (const [harness, abbr] of Object.entries(HARNESS_ABBREVIATIONS)) {
@@ -99,35 +120,53 @@ for (const [harness, abbr] of Object.entries(HARNESS_ABBREVIATIONS)) {
     .alias(abbr)
     .description(`Launch ${harness} in an isolated profile`)
     .option('-b, --bypass', 'Bypass mode: inject the full-access (skip approvals) flag for this harness')
-    .option('--auto', "Auto mode: inject the harness's automatic approval-review flag")
+    .option('--no-bypass', 'Use normal permissions once (place before or immediately after the account name)')
+    .option('-o', 'Skip the picker and select the account with the highest cached remaining percentage')
+    .option('--auto', "Use the harness's automatic approval-review mode once")
     .allowUnknownOption(true)
     .passThroughOptions()
-    .action(async (account: string | undefined, args: string[], opts: { bypass?: boolean; auto?: boolean }) => {
-      let targetAccount = account;
+    .action(async (account: string | undefined, args: string[], opts: { bypass?: boolean; auto?: boolean; o?: boolean }) => {
+      const matches = account ? launchMatches(harness, account) : [];
+      let targetAccount = matches.length === 1 ? matches[0] : undefined;
       let passArgs = args ?? [];
-      let mode: LaunchMode = opts.bypass ? 'bypass' : opts.auto ? 'auto' : 'default';
-      // `asx <harness> <account|subcommand> -b`: options after the first positional are passed through, so pick it up here
-      if (passArgs[0] === '-b' || passArgs[0] === '--bypass') {
-        mode = 'bypass';
-        passArgs = passArgs.slice(1);
-      } else if (passArgs[0] === '--auto') {
-        mode = 'auto';
+      let autoSelect = opts.o;
+      let mode: LaunchMode = opts.auto ? 'auto'
+        : opts.bypass === undefined ? defaultLaunchMode(harness)
+        : opts.bypass ? 'bypass' : 'default';
+      // Commander passes everything after the first positional through. Only
+      // consume ASX flags directly after a recognized account or prefix.
+      while (matches.length && passArgs.length) {
+        const flag = passArgs[0];
+        if (flag === '-o') autoSelect = true;
+        else if (flag === '-b' || flag === '--bypass') mode = 'bypass';
+        else if (flag === '--no-bypass') mode = 'default';
+        else if (flag === '--auto') mode = 'auto';
+        else break;
         passArgs = passArgs.slice(1);
       }
-      // If the first positional is a flag or not a registered account, treat it as a harness arg
-      if (targetAccount && (targetAccount.startsWith('-') || !getAccount(targetAccount))) {
-        passArgs = [targetAccount, ...passArgs];
-        targetAccount = undefined;
-      }
+      if (account && !matches.length) passArgs = [account, ...passArgs];
       if (!launchModes(harness).includes(mode)) {
         console.error(chalk.red(`${mode} mode is not supported for "${harness}"`));
         process.exit(1);
       }
-      if (!targetAccount && process.stdin.isTTY && process.stdout.isTTY) {
-        const candidates = listLaunchCandidates(harness);
-        if (candidates.length > 1) {
+      const interactive = process.stdin.isTTY && process.stdout.isTTY;
+      if (matches.length > 1 && !interactive && !autoSelect) {
+        throw new Error(`Ambiguous ${harness} account "${account}": ${matches.join(', ')}`);
+      }
+      if (autoSelect || (!targetAccount && interactive)) {
+        const candidates = listLaunchCandidates(harness)
+          .filter(({ account }) => !matches.length || matches.includes(account.name));
+        if (!candidates.length) throw new Error(`No matching accounts available for ${harness}`);
+        const now = Date.now();
+        const rows = candidates.map(({ account: a, windows }) => ({ a, q: primaryQuota(windows, now) }));
+        if (autoSelect) {
+          // Keep picker order on ties, including when all quotas are unknown.
+          const best = rows.reduce((a, b) => (b.q?.leftPct ?? -1) > (a.q?.leftPct ?? -1) ? b : a);
+          targetAccount = best.a.name;
+        } else if (rows.length === 1) {
+          targetAccount = rows[0]!.a.name;
+        } else {
           // Aligned columns: account | window | quota left | time to reset | identity
-          const rows = candidates.map(({ account: a, windows }) => ({ a, q: primaryQuota(windows) }));
           const width = (cells: string[]) => Math.max(0, ...cells.map((c) => c.length));
           const nameW = width(rows.map((r) => r.a.name));
           const labelW = width(rows.map((r) => r.q?.label ?? ''));
@@ -333,6 +372,7 @@ program
   .action(handleSessionSearch);
 
 program.commandsGroup('Accounts:');
+registerAliases(program);
 program
   .command('import [provider]')
   .description('Import existing host logins into isolated profiles')
@@ -433,6 +473,7 @@ program
             provider: a.provider,
             kind: a.kind,
             label: a.label,
+            alias: a.alias,
             active: getActiveAccountName(a.provider, activeNames) === a.name,
             disabled: Boolean(a.disabled),
             hasCredential: getAdapterForAccount(a).hasCredential(a),
@@ -653,7 +694,19 @@ function normalizeUsageEstimateArgv(argv: string[]): string[] {
   return out;
 }
 
-program.parseAsync(normalizeUsageEstimateArgv(process.argv)).catch((err) => {
+// Resolve shell shortcuts at invocation so renaming an account never launches a stale name.
+async function main() {
+  const argv = normalizeUsageEstimateArgv(process.argv);
+  if (argv[2]?.startsWith('@')) {
+    const shortcut = argv[2].slice(1);
+    const account = listAccounts().find((a) => a.alias === shortcut && !a.disabled);
+    if (!account) throw new Error(`Unknown or disabled account alias: ${shortcut}`);
+    argv.splice(2, 1, accountHarness(account), account.name);
+  }
+  await program.parseAsync(argv);
+}
+
+main().catch((err) => {
   console.error(chalk.red(err?.message ?? String(err)));
   process.exit(1);
 });

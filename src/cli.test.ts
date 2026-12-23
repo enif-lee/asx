@@ -17,6 +17,7 @@ function cli(...args: string[]) {
       ...process.env,
       ASX_HOME: home,
       HOME: path.join(home, 'user'),
+      ZDOTDIR: home,
       NO_COLOR: '1',
       PATH: home,
       TMUX: undefined,
@@ -72,6 +73,7 @@ describe('CLI shortcuts and completion', () => {
     expect(complete('add', '--api-key')).toEqual([]);
     expect(complete('usage', 'live')).toContain('claude');
     expect(complete('p')).not.toContain('--auto');
+    expect(complete('p')).toContain('-o');
     expect(fs.existsSync(path.join(home, 'stats.sqlite'))).toBe(false);
   });
 
@@ -94,6 +96,280 @@ describe('CLI shortcuts and completion', () => {
     expect(complete('rm')).toContain('work');
     fs.writeFileSync(path.join(home, 'accounts.json'), '{');
     expect(complete('ss', '-a')).toEqual([]);
+  });
+
+  it('installs the Zsh hook once, supports custom provider names and preserves other settings', () => {
+    seedAccounts();
+    const rc = path.join(home, '.zshrc');
+    fs.writeFileSync(rc, '# existing config\n');
+    expect(cli('alias', 'status').out).toContain('not installed');
+    expect(cli('alias', 'install').status).toBe(0);
+    expect(cli('alias', 'install').status).toBe(0);
+    expect(fs.readFileSync(rc, 'utf8').match(/asx alias --shell/g)).toHaveLength(1);
+    expect(cli('alias', 'status').out).toContain(': installed');
+    expect(cli('alias', 'set', 'dx', 'codex', '--provider').status).toBe(0);
+    expect(cli('alias', '--shell').out).toContain("alias dx='asx codex'");
+    expect(cli('alias', 'set', 'acdx', 'work').status).toBe(1);
+    expect(cli('alias', 'remove', 'dx').status).toBe(0);
+    expect(cli('alias', '--shell').out).toContain("alias acdx='asx codex'");
+    expect(cli('alias', 'uninstall').status).toBe(0);
+    expect(fs.readFileSync(rc, 'utf8')).toBe('# existing config\n');
+  });
+
+  it('finds an inactive hook after the startup file stops sourcing .zshrc.local', () => {
+    const rc = path.join(home, '.zshrc');
+    const local = path.join(home, 'user', '.zshrc.local');
+    fs.mkdirSync(path.dirname(local), { recursive: true });
+    fs.writeFileSync(rc, 'source "$HOME/.zshrc.local"\n');
+    expect(cli('alias', 'install').out).toContain(local);
+    fs.writeFileSync(rc, '# updated\n');
+    expect(cli('alias', 'status').out).toContain('Inactive hook');
+    expect(cli('alias', 'uninstall').status).toBe(0);
+    expect(fs.readFileSync(local, 'utf8')).toBe('');
+  });
+
+  it('installs on first launch, restores only managed settings and honors off', () => {
+    seedAccounts();
+    const profile = path.join(home, 'profiles/codex/work');
+    fs.mkdirSync(profile, { recursive: true });
+    const file = path.join(profile, 'config.toml');
+    const original = '[tui.status_line_provider]\nserver = "custom"\ntool = "footer"\n[other]\nx = 1\n';
+    fs.writeFileSync(file, original);
+    fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\necho "$ASX_ACCOUNT"\n', { mode: 0o755 });
+    expect(cli('config', 'statusline').out).toBe('on');
+    expect(complete('config', 'statusline').sort()).toEqual(['off', 'on']);
+    expect(cli('codex', 'work').out).toBe('work');
+    const installed = fs.readFileSync(file, 'utf8');
+    const config = Bun.TOML.parse(installed) as any;
+    expect(config.tui.status_line_provider.server).toBe('asx-statusline');
+    const { command, args } = config.mcp_servers['asx-statusline'];
+    const thread = { terminal_width: 100, model: { display_name: 'GPT-6.3-Astra', reasoning_level: 'medium' }, approval: { policy: 'never' }, permissions: { type: 'disabled' } };
+    const request = { id: 1, method: 'resources/read', params: { uri: 'ui://asx-statusline/footer', _meta: { 'com.openai/codex-statusline-state': { thread } } } };
+    const reply = Bun.spawnSync([command, ...args], { stdin: Buffer.from(JSON.stringify(request) + '\n') });
+    const row = JSON.parse(JSON.parse(reply.stdout.toString()).result.contents[0].text);
+    expect(row.props.wrap).toBe('nowrap');
+    expect(row.children.every((node: any) => node.props.maxLines === 1)).toBe(true);
+    expect(row.children.map((n: any) => n.children[0])).toEqual(['6.3 Astra (med)', '[bypass]', '│', 'ctx 0%', '│', '[asx] work']);
+    expect(cli('config', 'statusline', 'on').out).toBe('on');
+    expect(fs.readFileSync(file, 'utf8')).toBe(installed);
+    fs.appendFileSync(file, '[added]\ny = 2\n');
+    expect(cli('config', 'statusline', 'off').out).toBe('off');
+    expect(cli('codex', 'work').status).toBe(0);
+    expect(Bun.TOML.parse(fs.readFileSync(file, 'utf8'))).toEqual({ ...Bun.TOML.parse(original), added: { y: 2 } });
+    expect(cli('config', 'statusline', 'bad').status).toBe(1);
+    expect(cli('config', 'statusline').out).toBe('off');
+  });
+
+  it('keeps shared Claude links and restores the previous Claude and AGY commands', () => {
+    seedAccounts();
+    const accounts = path.join(home, 'accounts.json');
+    const data = JSON.parse(fs.readFileSync(accounts, 'utf8'));
+    data.accounts.push({ name: 'demo', provider: 'agy', kind: 'single_slot', addedAt: '2026-01-01' });
+    fs.writeFileSync(accounts, JSON.stringify(data));
+    const files = ['.claude', '.gemini/antigravity-cli'].map(folder => path.join(home, 'user', folder, 'settings.json'));
+    const original = { statusLine: { type: 'command', command: 'custom' }, theme: 'dark' };
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(original));
+    }
+    const link = path.join(home, 'profiles/claude/other/settings.json');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(files[0]!, link);
+    for (let i = 0; i < 2; i++) expect(cli('config', 'statusline', 'on').out).toBe('on');
+    for (const file of files) {
+      const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(config.theme).toBe('dark');
+      const input = { context_window: { used_percentage: 35 }, cycle_mode: 'auto' };
+      const result = Bun.spawnSync(['/bin/sh', '-c', config.statusLine.command], { stdin: Buffer.from(JSON.stringify(input)), env: { ASX_ACCOUNT: 'demo' } });
+      expect(result.stdout.toString()).toContain('ctx 35%');
+      expect(result.stdout.toString()).toContain('[auto]');
+      expect(result.stdout.toString()).toContain('[asx] demo');
+    }
+    expect(cli('config', 'statusline', 'off').out).toBe('off');
+    expect(fs.readlinkSync(link)).toBe(files[0]);
+    for (const file of files) expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(original);
+  });
+
+  it('caps branch names at 20 characters and shortens them before dropping them', () => {
+    const cwd = path.join(home, 'repo');
+    const init = Bun.spawnSync(['git', 'init', '--initial-branch=feature/\u2028long-branch-for-testing', cwd]);
+    expect(init.exitCode).toBe(0);
+    function line(width: number, effort: string) {
+      const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'agy'], {
+        stdin: Buffer.from(JSON.stringify({ cwd, model: { id: 'gpt-6.3-astra', effort }, terminal_width: width })),
+        env: { PATH: process.env.PATH, ASX_ACCOUNT: 'demo' },
+      });
+      return Bun.stripANSI(result.stdout.toString()).trim();
+    }
+    const wide = line(100, 'xhigh');
+    expect(wide).toBe('repo (feature/long-branch…) │ 6.3 Astra (xhi) │ ctx 0% │ [asx] demo');
+    const narrow = line(Bun.stringWidth(wide) - 3, 'high');
+    expect(narrow).toBe('repo (feature/long-b…) │ 6.3 Astra (hig) │ ctx 0% │ [asx] demo');
+    expect(line(100, 'low')).toContain('6.3 Astra (low)');
+  });
+
+  it('keeps shortened model names on one line', () => {
+    const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'claude'], {
+      stdin: Buffer.from(JSON.stringify({ model: { display_name: 'foo\nbar', effort: 'medium' } })),
+      env: { COLUMNS: '14' },
+    });
+    expect(Bun.stripANSI(result.stdout.toString()).trim()).toBe('foobar 0%');
+  });
+
+  it('fits Claude and AGY statuslines to narrow terminals including wide characters', () => {
+    seedAccounts();
+    expect(cli('config', 'statusline', 'on').status).toBe(0);
+    for (const harness of ['claude', 'agy']) {
+      for (const width of [24, 40, 56, 100]) {
+        const input = {
+          model: { display_name: '한글 모델 (medium)' },
+          agent_state: 'working', cwd: '/missing/매우 긴 프로젝트 이름', cycle_mode: 'auto',
+          terminal_width: harness === 'agy' ? width : undefined,
+          context_window: { used_percentage: 82 },
+        };
+        const result = Bun.spawnSync([process.execPath, path.join(home, 'statusline.js'), harness], {
+          stdin: Buffer.from(JSON.stringify(input)),
+          env: { COLUMNS: harness === 'claude' ? String(width) : '120', ASX_ACCOUNT: 'demo' },
+        });
+        const line = Bun.stripANSI(result.stdout.toString()).trim();
+        expect(line).toContain('82%');
+        expect(line).not.toContain('\n');
+        expect(Bun.stringWidth(line)).toBeLessThanOrEqual(width - (harness === 'agy' ? 2 : 4));
+        if (width >= 40) expect(line).toContain('demo');
+        if (width >= 100) expect(line).toContain('working');
+      }
+    }
+  });
+
+  it('links a new shared Claude home and persists off even when restoration needs a retry', () => {
+    seedAccounts();
+    const file = path.join(home, 'user/.claude/settings.json');
+    const link = path.join(home, 'profiles/claude/other/settings.json');
+    expect(cli('config', 'statusline', 'on').status).toBe(0);
+    expect(fs.readlinkSync(link)).toBe(file);
+    const installed = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '{');
+    expect(cli('config', 'statusline', 'off').status).toBe(1);
+    expect(cli('config', 'statusline').out).toBe('off');
+    expect(fs.readFileSync(file, 'utf8')).toBe('{');
+    fs.writeFileSync(file, installed);
+    expect(cli('config', 'statusline', 'off').status).toBe(0);
+    fs.writeFileSync(file, JSON.stringify({ theme: 'light' }));
+    expect(JSON.parse(fs.readFileSync(link, 'utf8'))).toEqual({ theme: 'light' });
+  });
+
+  it('stores the global permit mode and respects one-shot launch overrides', () => {
+    seedAccounts();
+    fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\necho "$*"\n', { mode: 0o755 });
+    expect(cli('config', 'permit').out).toBe('default');
+    expect(fs.existsSync(path.join(home, 'settings.json'))).toBe(false);
+    expect(cli('config', 'permit', 'bypass').out).toBe('bypass');
+    expect(cli('config', 'permit').out).toBe('bypass');
+    fs.writeFileSync(path.join(home, 'claude'), '#!/bin/sh\necho "$*"\n', { mode: 0o755 });
+    expect(cli('claude', 'other', 'hi').out).toBe('--dangerously-skip-permissions hi');
+    expect(cli('alias', 'set', 'wx', 'work').status).toBe(0);
+    expect(cli('@wx', 'exec', 'hi').out).toBe('--yolo exec hi');
+    expect(cli('codex', '--no-bypass', 'work', 'exec').out).toBe('exec');
+    expect(cli('@wx', '--no-bypass', 'exec').out).toBe('exec');
+    expect(cli('cx', 'wor', '--auto', 'exec').out).toBe('--approve-for-me exec');
+    expect(cli('codex', 'work', 'exec').out).toBe('--yolo exec');
+    expect(cli('config', 'permit', 'auto').out).toBe('auto');
+    expect(cli('config', 'permit', 'on').status).toBe(1);
+    expect(cli('config', 'permit').out).toBe('auto');
+    expect(cli('@wx', 'exec').out).toBe('--approve-for-me exec');
+    expect(cli('config', 'permit', 'default').out).toBe('default');
+    expect(cli('codex', 'work', 'exec').out).toBe('exec');
+    expect(cli('codex', '-b', 'work', 'exec').out).toBe('--yolo exec');
+    expect(complete('config', 'permit').sort()).toEqual(['auto', 'bypass', 'default']);
+  });
+
+  it('reserves the account name during login against concurrent alias creation', () => {
+    seedAccounts();
+    const lock = path.join(home, 'locks/registration-pending.lock');
+    fs.mkdirSync(lock, { recursive: true });
+    expect(cli('alias', 'set', 'pending', 'work').status).toBe(1);
+    fs.rmdirSync(lock);
+    expect(cli('alias', 'set', 'pending', 'work').status).toBe(0);
+  });
+
+  it('resolves scoped launch prefixes and account aliases while preserving harness arguments', () => {
+    seedAccounts();
+    fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\necho "$CODEX_HOME|$*"\n', { mode: 0o755 });
+    const expected = path.join(home, 'profiles/codex/work');
+    expect(cli('alias', 'set', 'wx', 'work').status).toBe(0);
+    expect(cli('login', 'codex', 'wx').err).toContain('already in use');
+    expect(fs.existsSync(path.join(home, 'profiles/codex/wx'))).toBe(false);
+    expect(cli('alias').out).toContain('wx -> asx codex work');
+    expect(cli('alias', '--shell').out).toContain("alias acdx='asx codex'");
+    expect(cli('alias', '--shell').out).toContain("alias acld='asx claude'");
+    expect(cli('alias', '--shell').out).toContain("alias aagy='asx agy'");
+    expect(cli('alias', '--shell').out).toContain("alias wx='asx @wx'");
+    expect(complete('cx')).toContain('wx');
+    expect(complete('cl')).not.toContain('wx');
+    expect(cli('cx', 'wx', '-b', 'exec', 'hello world').out).toBe(expected + '|--yolo exec hello world');
+    expect(cli('@wx', '--auto').out).toBe(expected + '|--approve-for-me');
+    expect(cli('codex', 'wo', 'resume').out).toBe(expected + '|resume');
+    expect(cli('codex', 'exec', 'hello').out).toBe(expected + '|exec hello');
+    expect(cli('claude', 'wx').status).toBe(1);
+    expect(cli('alias', 'set', 'wx', 'other').status).toBe(1);
+    expect(cli('alias', 'set', 'other', 'work').status).toBe(1);
+    expect(cli('alias', 'set', 'acdx', 'work').status).toBe(1);
+    expect(cli('alias', 'set', 'bad;word', 'work').status).toBe(1);
+    expect(cli('alias', 'remove', 'wx').status).toBe(0);
+    expect(cli('@wx').status).toBe(1);
+  });
+
+  it('auto-selects only eligible accounts, respects prefixes and keeps approval independent', () => {
+    seedAccounts();
+    const file = path.join(home, 'accounts.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    data.accounts.push({ ...data.accounts[0], name: 'team-a', priority: 1 });
+    data.accounts.push({ ...data.accounts[0], name: 'team-b' });
+    fs.writeFileSync(file, JSON.stringify(data));
+    fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\necho "$ASX_ACCOUNT|$*"\n', { mode: 0o755 });
+    const db = new StatsDb(path.join(home, 'stats.sqlite'));
+    try {
+      for (const [name, usedPct] of Object.entries({ work: 10, 'team-a': 55, 'team-b': 22, disabled: 0 })) {
+        db.replaceQuotas(name, 'codex', [
+          { windowLabel: '7d', usedPct, resetsAt: null, windowStart: null, fetchedAt: Date.now() },
+        ]);
+      }
+    } finally {
+      db.close();
+    }
+    expect(cli('codex', '-o', 'exec', 'hi').out).toBe('work|exec hi');
+    expect(cli('cx', '-o', 'team').out).toBe('team-b|');
+    expect(cli('cx', '--auto', '-o', 'team').out).toBe('team-b|--approve-for-me');
+    expect(cli('cx', 'team', '-o', '-b', 'exec').out).toBe('team-b|--yolo exec');
+    expect(cli('cx', '-o', 'team-a', 'exec').out).toBe('team-a|exec');
+    expect(cli('cx', '-o', 'disabled').status).toBe(1);
+    for (const policy of ['never', 'on-request']) {
+      expect(cli('cx', 'work', '-a', policy).out).toBe('work|-a ' + policy);
+    }
+    expect(cli('cx', '-o', 'exec', '--auto').out).toBe('work|exec --auto');
+    expect(cli('config', 'permit', 'auto').status).toBe(0);
+    expect(cli('cx', '-o', 'exec').out).toBe('work|--approve-for-me exec');
+    expect(complete('cx', 'exec')).toEqual([]);
+    expect(complete('cx', 'team')).toContain('-o');
+    expect(complete('cx', '-o')).toContain('--bypass');
+    expect(complete('cx', '-b')).toContain('-o');
+    expect(complete('cx', '-o')).not.toContain('-o');
+    expect(complete('cx', '--auto')).toContain('-o');
+  });
+
+  it('only matches eligible accounts and stops on ambiguous prefixes', () => {
+    seedAccounts();
+    const file = path.join(home, 'accounts.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const name of ['work-two', 'work-three']) data.accounts.push({ ...data.accounts[0], name });
+    data.accounts.push({ ...data.accounts[1], name: 'work-claude' });
+    fs.writeFileSync(file, JSON.stringify(data));
+    fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\necho "$CODEX_HOME"\n', { mode: 0o755 });
+    const ambiguous = cli('codex', 'work-t');
+    expect(ambiguous.status).toBe(1);
+    expect(ambiguous.err).toContain('work-two, work-three');
+    expect(cli('codex', 'work').out).toBe(path.join(home, 'profiles/codex/work'));
+    expect(cli('codex', 'work-th').out).toBe(path.join(home, 'profiles/codex/work-three'));
   });
 
   it('generates scripts for each advertised shell', () => {

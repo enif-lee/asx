@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
+import { aliasSchema } from './accounts.js';
 import { atomicWriteJson, readJsonSafe } from './fsutil.js';
 import { withDirLockSync } from './lock.js';
 import { getLocksDir, getSettingsPath } from './paths.js';
@@ -89,7 +90,12 @@ export const AutomationsSettingsSchema = z.object({
 });
 export type AutomationsSettings = z.infer<typeof AutomationsSettingsSchema>;
 
+export const permitModes = ['default', 'auto', 'bypass'] as const;
+
 export const SettingsSchema = z.object({
+  statusline: z.boolean().default(true),
+  permit: z.enum(permitModes).default('default'),
+  providerAliases: z.record(z.string(), aliasSchema).default({}),
   daemonPort: z.number().int().min(1024).max(65535).default(8080),
   pollIntervalSec: z.number().int().min(30).max(3600).default(180),
   indexIntervalSec: z.number().int().min(10).max(600).default(20),

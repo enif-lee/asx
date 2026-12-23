@@ -10,6 +10,7 @@ import {
 } from '../platform/macos-keychain.js';
 import { getLiveProfilePids } from '../platform/process.js';
 import {
+  assertNotAccountAlias,
   registrationProfile,
   withRegistrationGuard,
   getAccount,
@@ -67,10 +68,11 @@ function sanitizeAccountName(raw: string, fallback: string): string {
 function uniqueSuggestedName(base: string, provider: string): string {
   const candidate = sanitizeAccountName(base, `${provider}-host`);
   const withSuffix = candidate.includes(provider) ? candidate : `${candidate}.${provider}`;
-  if (!getAccount(withSuffix)) return withSuffix;
+  const taken = new Set(listAccounts().flatMap((a) => [a.name, a.alias]));
+  if (!taken.has(withSuffix)) return withSuffix;
   for (let i = 2; i < 100; i++) {
     const numbered = `${withSuffix}-${i}`;
-    if (!getAccount(numbered)) return numbered;
+    if (!taken.has(numbered)) return numbered;
   }
   return `${provider}-${Date.now()}`;
 }
@@ -315,6 +317,7 @@ export function importDiscoveredAccount(
 ): { record: AccountRecord; moved: boolean; warning?: string } {
   const accountName = options.accountName?.trim() || item.suggestedName;
   return withRegistrationGuard(accountName, () => {
+    assertNotAccountAlias(accountName);
     if (getAccount(accountName)) throw new Error('Account already exists. Choose a different name.');
     const { rawCredential, sourceFile, sourceKeychainService, claudeConfigPath, oauthAccount } = item._payload;
     if (!rawCredential) throw new Error(`Missing credential payload for ${item.provider}`);
