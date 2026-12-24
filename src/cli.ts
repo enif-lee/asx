@@ -89,7 +89,7 @@ const program = new Command();
 
 program
   .name('asx')
-  .description('Multi-account manager & isolated launcher (Bun 1.4, ~/.asx)')
+  .description('Multi-account manager & isolated launcher (Bun 1.5.0, ~/.asx)')
   .version('2.0.0')
   .enablePositionalOptions();
 

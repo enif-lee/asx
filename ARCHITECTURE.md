@@ -1,6 +1,6 @@
 # Architecture (ASX v2)
 
-ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with all state under **`~/.asx/`**.
+ASX v2 runs natively on **Bun 1.5.0** (`bun:sqlite`, `Bun.serve`, `bun test`) with all state under **`~/.asx/`**.
 
 ## Layers
 

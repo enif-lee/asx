@@ -1,7 +1,7 @@
 {
   "name": "asx",
   "version": "2.0.0",
-  "description": "Multi-account manager and isolated launcher for Claude Code, Codex, Agy, Grok, Devin, Pi, and Z.AI. Powered by Bun 1.4.",
+  "description": "Multi-account manager and isolated launcher for Claude Code, Codex, Agy, Grok, Devin, Pi, and Z.AI. Powered by Bun 1.5.0.",
   "type": "module",
   "bin": {
     "asx": "./dist/cli.js"
@@ -44,7 +44,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
-    "@types/bun": "latest",
+    "@types/bun": "1.5.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",

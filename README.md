@@ -1,6 +1,6 @@
 # ASX v2
 
-Multi-account manager, isolated launcher, background quota daemon, and unified session search for coding CLIs. Built on **Bun 1.4**.
+Multi-account manager, isolated launcher, background quota daemon, and unified session search for coding CLIs. Built on **Bun 1.5.0**.
 
 ## Key Principles
 
