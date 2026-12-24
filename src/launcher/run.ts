@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { registerProfilePid } from '../platform/process.js';
 import { switchAgyAccount } from '../providers/agy.js';
@@ -230,7 +230,7 @@ export async function runHarness(
       plan.env.ASX_ACCOUNT = current.name;
       plan.env.ASX_LAUNCH_MODE = options.mode ?? 'default';
     }
-    return spawnHarness(plan);
+    return spawnHarness(plan, opensTui(extraArgs));
   }
 
   if (system && normHarness === 'agy') {
@@ -253,7 +253,48 @@ export async function runHarness(
   });
 }
 
-function spawnHarness(plan: LaunchPlan): Promise<number> {
+/** False for print mode and possible subcommands, which may prompt for echoed input. */
+function opensTui(args: string[]): boolean {
+  const first = args[0];
+  return (!first || first.startsWith('-') || first === 'resume' || first === 'fork')
+    && !args.includes('-p') && !args.includes('--print');
+}
+
+/** Changing the terminal from a background job would stop asx with SIGTTOU. */
+function inForeground(): boolean {
+  const { stdout } = spawnSync('ps', ['-o', 'stat=', '-p', String(process.pid)], { encoding: 'utf8' });
+  return !!stdout?.includes('+');
+}
+
+/**
+ * Harnesses leave raw mode up to a second before they exit, so a late terminal report
+ * (focus-in, ESC[I) is echoed as "^[[I". Keep echo off until the harness is gone, then
+ * drop what is left in the input queue.
+ */
+function muteTerminalEcho(): () => Promise<void> {
+  const input = process.stdin;
+  if (!input.isTTY || !process.stdout.isTTY || !inForeground()) return async () => {};
+  const stty = (...args: string[]) =>
+    spawnSync('stty', args, { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' });
+  const saved = stty('-g').stdout?.trim();
+  if (!saved) return async () => {};
+  stty('-echo');
+  return async () => {
+    if (!inForeground()) return;
+    const discard = () => {};
+    input.on('data', discard);
+    input.setRawMode(true);
+    input.resume();
+    await Bun.sleep(50);
+    input.pause();
+    input.off('data', discard);
+    input.setRawMode(false);
+    stty(saved);
+  };
+}
+
+function spawnHarness(plan: LaunchPlan, tui: boolean): Promise<number> {
+  const restoreEcho = tui ? muteTerminalEcho() : async () => {};
   return new Promise<number>((resolve, reject) => {
     const child = spawn(plan.binary, plan.args, {
       stdio: 'inherit',
@@ -267,10 +308,11 @@ function spawnHarness(plan: LaunchPlan): Promise<number> {
 
     child.on('error', (err) => {
       unregister();
-      reject(new Error(`Failed to launch "${plan.binary}": ${err.message}`));
+      void restoreEcho().then(() => reject(new Error(`Failed to launch "${plan.binary}": ${err.message}`)));
     });
-    child.on('exit', (code, signal) => {
+    child.on('exit', async (code, signal) => {
       unregister();
+      await restoreEcho();
       if (signal) resolve(128);
       else resolve(code ?? 0);
     });
