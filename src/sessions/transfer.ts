@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import chalk from 'chalk';
+import { sharesCodexSessions } from '../launcher/codex-sessions.js';
+import { loadSettings } from '../store/settings.js';
 import { runHarness, type LaunchMode } from '../launcher/run.js';
 import { listLaunchCandidates } from '../launcher/select.js';
 import { accountHarness, getAccount, normalizeProvider, type AccountRecord } from '../store/accounts.js';
@@ -91,6 +93,14 @@ export function transferTargets(
   candidates = listLaunchCandidates(),
 ): { harness: string; accounts: string[] }[] {
   const own = sessionHarness(session);
+  if (own === 'codex' || session.accountName.startsWith('system:')) {
+    const accounts = [session.accountName];
+    if (session.accountName === 'system:codex') {
+      const settings = loadSettings();
+      for (const { account } of candidates) if (sharesCodexSessions(account, settings)) accounts.push(account.name);
+    }
+    return [{ harness: own, accounts }];
+  }
   const out: { harness: string; accounts: string[] }[] = [];
   for (const harness of [own, ...TRANSFER_HARNESSES.filter((h) => h !== own)]) {
     let accounts = candidates.filter((c) => accountHarness(c.account) === harness).map((c) => c.account.name);
@@ -111,6 +121,8 @@ export interface ResumePlan {
 
 /**
  * Decide how to continue a session with an account. Its own account resumes it natively.
+ * Private Codex threads stay in their own profile. Shared Codex threads
+ * use the original UUID and the default store, without conversion.
  * Another account of a COPYABLE harness gets the session file copied under the same session id.
  * Any other account gets a converted copy under a new session id; when the target harness has no
  * codec, or the written file does not read back identically, the history is handed over as the
@@ -120,6 +132,20 @@ export function planResume(indexed: SessionRecord, targetAccountName?: string): 
   // Rows indexed before the indexer recorded the main transcript may point at a subagent file
   const session = indexed.provider === 'claude' ? { ...indexed, filePath: claudeMainTranscript(indexed.filePath) } : indexed;
   const sourceHarness = sessionHarness(session);
+  const system = session.accountName.startsWith('system:');
+  if (system && !loadSettings().systemSessions) throw new Error('System session search is disabled');
+  if (system && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(session.sessionId)) throw new Error('Invalid system session ID');
+  if (targetAccountName && targetAccountName !== session.accountName && (system || sourceHarness === 'codex')) {
+    const target = getAccount(targetAccountName);
+    if (session.accountName !== 'system:codex' || !target || target.disabled || !sharesCodexSessions(target)) {
+      throw new Error('Only default-home Codex sessions can be resumed by a shared Codex account');
+    }
+    return { harness: 'codex', accountName: target.name, args: ['resume', session.sessionId],
+      cwd: session.cwd && fs.existsSync(session.cwd) ? fs.realpathSync(session.cwd) : process.cwd() };
+  }
+  if (system && (sourceHarness === 'agy' || sourceHarness === 'gemini')) {
+    return { harness: sourceHarness, accountName: session.accountName, args: ['--resume', session.sessionId], cwd: process.cwd() };
+  }
   const sourceCodec = CODECS[sourceHarness];
   if (!sourceCodec) throw new Error(`Session resume is not supported for provider "${session.provider}"`);
   const sessionCwd = session.cwd && fs.existsSync(session.cwd) ? fs.realpathSync(session.cwd) : process.cwd();
@@ -198,6 +224,9 @@ export function planResume(indexed: SessionRecord, targetAccountName?: string): 
  * versions in other accounts are separate sessions and stay.
  */
 export function deleteSession(session: SessionRecord): void {
+  if (session.accountName.startsWith('system:') || session.filePath.endsWith('.sqlite')) {
+    throw new Error('Delete this session in the original CLI');
+  }
   const account = getAccount(session.accountName);
   if (!account) throw new Error(`Account "${session.accountName}" not found`);
   const harness = accountHarness(account);
@@ -225,5 +254,7 @@ export function deleteSession(session: SessionRecord): void {
 export async function resumeSession(session: SessionRecord, targetAccountName?: string, mode: LaunchMode = 'default'): Promise<number> {
   const plan = planResume(session, targetAccountName);
   if (plan.note) console.log(chalk.dim(plan.note));
-  return runHarness(plan.harness, plan.accountName, plan.args, { cwd: plan.cwd, mode });
+  // Profile rows always refer to the private store, even after opting into sharing.
+  const isolatedSession = plan.harness === 'codex' && session.accountName !== 'system:codex';
+  return runHarness(plan.harness, plan.accountName, plan.args, { cwd: plan.cwd, mode, isolatedSession });
 }

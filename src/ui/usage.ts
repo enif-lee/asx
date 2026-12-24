@@ -1,4 +1,6 @@
 import { Database } from 'bun:sqlite';
+import { runStats } from '../stats/report.js';
+import { systemHomes } from '../store/paths.js';
 import type { Command } from 'commander';
 import { nextRefreshAt, scopeLists, UsagePoller, type UsageScope } from '../daemon/poller.js';
 import { checkDaemon, daemonUrl, readDaemonPid } from '../platform/daemon-health.js';
@@ -15,6 +17,7 @@ import { collectUsageTableRows, columnizeTable, LIVE_KITTY_IMAGE_ID, renderUsage
 type View = 'usage' | 'chart' | 'history' | 'live';
 interface Options {
   provider?: string[]; account?: string[];
+  cost?: boolean; weekly?: boolean; days?: string;
   live?: boolean; refresh?: boolean; force?: boolean; chart?: boolean; image?: boolean; values?: boolean;
   estimate?: boolean | string;
   full?: boolean; compact?: boolean; json?: boolean; interval?: string; minutes?: string;
@@ -99,6 +102,9 @@ export function registerUsage(program: Command) {
     }
     cmd.option('--from <time>', 'Start time (7d, 48h, ISO or epoch)')
       .option('--to <time>', 'End time (default now)');
+    if (view === 'chart') cmd.option('--cost', 'Chart estimated API cost instead of quota usage')
+      .option('--weekly', 'Group --cost by local calendar week')
+      .option('-d, --days <n>', 'Calendar days for --cost (default 7, or 4 weeks with --weekly)');
     if (view === 'chart' || view === 'history') cmd.option('--legacy-db <path>', 'Read a v1 stats.sqlite file offline');
     if (view === 'history') cmd.option('-n, --limit <count>', 'Maximum samples', '200');
     else cmd.option('--width <cols>', 'Chart width').option('--height <rows>', 'Chart height');
@@ -114,6 +120,18 @@ export function registerUsage(program: Command) {
             to: parent.to,
           }
         : parent;
+      if (local.cost) {
+        const options = { ...parent, ...local };
+        const unsupported = Object.keys(options).filter(k =>
+          !(k === 'chart' && options.chart === true) && !['cost', 'weekly', 'days', 'provider', 'account', 'json'].includes(k));
+        if (unsupported.length) throw new Error('Quota chart options cannot be combined with --cost: ' + unsupported.join(', '));
+        const { scope } = resolveScope(targets, {
+          cost: true, provider: [...(parent.provider ?? []), ...(local.provider ?? [])],
+          account: [...(parent.account ?? []), ...(local.account ?? [])],
+        });
+        return runStats({ ...scope, view: 'chart', cost: true, weekly: local.weekly, days: local.days, json: options.json });
+      }
+      if (local.weekly || local.days !== undefined) throw new Error('--weekly and --days require --cost');
       return runUsage(view, targets, {
         ...inherited,
         ...local,
@@ -136,7 +154,10 @@ interface ResolvedUsageScope {
 }
 
 function resolveScope(targets: string[], opts: Options): ResolvedUsageScope {
-  const accounts = listAccounts();
+  const accounts: { name: string; provider: string }[] = listAccounts();
+  if (opts.cost) {
+    for (const provider of Object.keys(systemHomes)) accounts.push({ name: 'system:' + provider, provider });
+  }
   const knownProviders = new Set([...listProviderIds(), ...accounts.map((a) => normalizeProvider(a.provider))]);
   const rawProviders = opts.provider ?? [];
   const rawAccounts = opts.account ?? [];
@@ -209,7 +230,7 @@ function resolveScope(targets: string[], opts: Options): ResolvedUsageScope {
   }
 
   return {
-    scope: { accounts: [...matched] },
+    scope: { accounts: [...matched], ...(opts.cost && explicitProviders.length ? { providers: explicitProviders } : {}) },
     legacyExplicitProviders: [],
     legacyTargetProviders: [],
     legacyAccountPatterns: [],

@@ -1,0 +1,1002 @@
+{
+  "date": "2026-12-23",
+  "models": {
+    "openai/gpt-6.2-cyber": {
+      "prompt": 0.00004,
+      "completion": 0.0002,
+      "input_cache_read": 0.000002,
+      "input_cache_write": 0.00005,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00008,
+          "completion": 0.0003,
+          "input_cache_read": 0.000004,
+          "input_cache_write": 0.0001
+        }
+      ]
+    },
+    "anthropic/claude-opus-5.6": {
+      "prompt": 0.000004,
+      "completion": 0.00002,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.000005,
+      "input_cache_write_1h": 0.000008
+    },
+    "anthropic/claude-sonnet-5.6": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "input_cache_write_1h": 0.000004
+    },
+    "google/gemini-helium": {
+      "prompt": 0.0000015,
+      "completion": 0.0000075,
+      "input_cache_read": 7.5e-8,
+      "internal_reasoning": 0.0000075
+    },
+    "google/lyria-4": {
+      "prompt": 0,
+      "completion": 0
+    },
+    "openai/gpt-6.3-astra": {
+      "prompt": 0.000008,
+      "completion": 0.00004,
+      "input_cache_read": 4e-7,
+      "input_cache_write": 0.00001,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000016,
+          "completion": 0.00006,
+          "input_cache_read": 8e-7,
+          "input_cache_write": 0.00002
+        }
+      ]
+    },
+    "google/gemini-nano-banana-3": {
+      "prompt": 0.0000015,
+      "completion": 0.0000075
+    },
+    "google/gemini-4-neon": {
+      "prompt": 0.000003,
+      "completion": 0.000015,
+      "input_cache_read": 1.5e-7,
+      "internal_reasoning": 0.000015
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "prompt": 0.000008,
+      "completion": 0.00004,
+      "input_cache_read": 4e-7,
+      "input_cache_write": 0.00001,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000016,
+          "completion": 0.00006,
+          "input_cache_read": 8e-7,
+          "input_cache_write": 0.00002
+        }
+      ]
+    },
+    "openai/gpt-6.2-astra": {
+      "prompt": 0.000008,
+      "completion": 0.00004,
+      "input_cache_read": 4e-7,
+      "input_cache_write": 0.00001,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000016,
+          "completion": 0.00006,
+          "input_cache_read": 8e-7,
+          "input_cache_write": 0.00002
+        }
+      ]
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 2e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "openai/gpt-6.2-sol": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 2e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "google/gemini-4-hydrogen": {
+      "prompt": 0.0000015,
+      "completion": 0.0000075,
+      "input_cache_read": 7.5e-8,
+      "internal_reasoning": 0.0000075
+    },
+    "google/gemini-4-carbon": {
+      "prompt": 0.000004,
+      "completion": 0.00002,
+      "input_cache_read": 2e-7,
+      "internal_reasoning": 0.00002
+    },
+    "anthropic/claude-fable-5.2": {
+      "prompt": 0.000008,
+      "completion": 0.00004,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.00001,
+      "input_cache_write_1h": 0.000016
+    },
+    "anthropic/claude-mythos-5.2": {
+      "prompt": 0.000008,
+      "completion": 0.00004,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.00001,
+      "input_cache_write_1h": 0.000016
+    },
+    "google/gemini-omni-1.2-flash": {
+      "prompt": 0.0000015,
+      "completion": 0.000009
+    },
+    "google/gemini-omni-1.1-flash": {
+      "prompt": 0.0000015,
+      "completion": 0.000009
+    },
+    "openai/gpt-5.6-cyber": {
+      "prompt": 0.0000125,
+      "completion": 0.000075,
+      "input_cache_read": 0.00000125,
+      "input_cache_write": 0.000015625,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000025,
+          "completion": 0.0001125,
+          "input_cache_read": 0.0000025,
+          "input_cache_write": 0.00003125
+        }
+      ]
+    },
+    "anthropic/claude-mythos-5": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 0.000001,
+      "input_cache_write": 0.0000125,
+      "input_cache_write_1h": 0.00002
+    },
+    "anthropic/claude-mythos-5.1": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 2.5e-7,
+      "input_cache_write": 0.0000125,
+      "input_cache_write_1h": 0.00002
+    },
+    "openai/gpt-6.1-terra-pro": {
+      "prompt": 0.000001,
+      "completion": 0.000005,
+      "input_cache_read": 5e-8,
+      "input_cache_write": 0.00000125,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000002,
+          "completion": 0.0000075,
+          "input_cache_read": 1e-7,
+          "input_cache_write": 0.0000025
+        }
+      ]
+    },
+    "openai/gpt-6.1-terra": {
+      "prompt": 0.000001,
+      "completion": 0.000005,
+      "input_cache_read": 5e-8,
+      "input_cache_write": 0.00000125,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000002,
+          "completion": 0.0000075,
+          "input_cache_read": 1e-7,
+          "input_cache_write": 0.0000025
+        }
+      ]
+    },
+    "google/gemini-4-argon": {
+      "prompt": 0.000004,
+      "completion": 0.00002,
+      "input_cache_read": 2e-7,
+      "internal_reasoning": 0.00002
+    },
+    "anthropic/claude-haiku-5.5": {
+      "prompt": 1e-7,
+      "completion": 5e-7,
+      "input_cache_read": 1e-8,
+      "input_cache_write": 1.25e-7,
+      "input_cache_write_1h": 2e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 100000,
+          "prompt": 5e-7,
+          "completion": 0.0000025,
+          "input_cache_read": 5e-8,
+          "input_cache_write": 6.25e-7,
+          "input_cache_write_1h": 0.000001
+        }
+      ]
+    },
+    "google/gemini-nano-banana-2.1": {
+      "prompt": 0.0000015,
+      "completion": 0.0000075
+    },
+    "openai/gpt-6.1-sol-pro": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 2e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "openai/gpt-6.1-sol": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 2e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "anthropic/claude-sonnet-5.5": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.0000025,
+      "input_cache_write_1h": 0.000004
+    },
+    "openai/gpt-6-luna-pro": {
+      "prompt": 1e-7,
+      "completion": 5e-7,
+      "input_cache_read": 1e-8,
+      "input_cache_write": 1.25e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 2e-7,
+          "completion": 7.5e-7,
+          "input_cache_read": 2e-8,
+          "input_cache_write": 2.5e-7
+        }
+      ]
+    },
+    "openai/gpt-6-luna": {
+      "prompt": 1e-7,
+      "completion": 5e-7,
+      "input_cache_read": 1e-8,
+      "input_cache_write": 1.25e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 2e-7,
+          "completion": 7.5e-7,
+          "input_cache_read": 2e-8,
+          "input_cache_write": 2.5e-7
+        }
+      ]
+    },
+    "openai/gpt-6-sol-pro": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 4e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "openai/gpt-6-sol": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000015,
+          "input_cache_read": 4e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "anthropic/claude-opus-5.5": {
+      "prompt": 0.000004,
+      "completion": 0.00002,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.000005,
+      "input_cache_write_1h": 0.000008
+    },
+    "x-ai/grok-4.7": {
+      "prompt": 0.000002,
+      "completion": 0.000006,
+      "input_cache_read": 5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.000004,
+          "completion": 0.000012,
+          "input_cache_read": 0.000001
+        }
+      ]
+    },
+    "openai/gpt-6-astra": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 0.000001,
+      "input_cache_write": 0.0000125,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00002,
+          "completion": 0.000075,
+          "input_cache_read": 0.000002,
+          "input_cache_write": 0.000025
+        }
+      ]
+    },
+    "openai/gpt-6-astra-pro": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 0.000001,
+      "input_cache_write": 0.0000125,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00002,
+          "completion": 0.000075,
+          "input_cache_read": 0.000002,
+          "input_cache_write": 0.000025
+        }
+      ]
+    },
+    "google/gemini-3.8-flash": {
+      "prompt": 8.25e-7,
+      "completion": 0.000004125,
+      "input_cache_read": 8.25e-8,
+      "input_cache_write": 4.16666666666667e-8,
+      "internal_reasoning": 0.000004125
+    },
+    "anthropic/claude-fable-5.1": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 2.5e-7,
+      "input_cache_write": 0.0000125,
+      "input_cache_write_1h": 0.00002
+    },
+    "google/gemini-3.7-flash": {
+      "prompt": 7.5e-7,
+      "completion": 0.00000375,
+      "input_cache_read": 7.5e-8,
+      "input_cache_write": 4.16666666666667e-8,
+      "internal_reasoning": 0.00000375
+    },
+    "x-ai/grok-4.6": {
+      "prompt": 0.000002,
+      "completion": 0.000006,
+      "input_cache_read": 5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.000004,
+          "completion": 0.000012,
+          "input_cache_read": 0.000001
+        }
+      ]
+    },
+    "anthropic/claude-opus-5": {
+      "prompt": 0.000005,
+      "completion": 0.000025,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "input_cache_write_1h": 0.00001
+    },
+    "google/gemini-3.6-flash": {
+      "prompt": 7.5e-7,
+      "completion": 0.00000375,
+      "input_cache_read": 7.5e-8,
+      "input_cache_write": 4.16666666666667e-8,
+      "internal_reasoning": 0.00000375
+    },
+    "google/gemini-3.5-flash-lite": {
+      "prompt": 3e-7,
+      "completion": 0.0000025,
+      "input_cache_read": 3e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.0000025
+    },
+    "openai/gpt-5.6-luna-pro": {
+      "prompt": 2e-7,
+      "completion": 0.0000012,
+      "input_cache_read": 2e-8,
+      "input_cache_write": 2.5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 4e-7,
+          "completion": 0.0000018,
+          "input_cache_read": 4e-8,
+          "input_cache_write": 5e-7
+        }
+      ]
+    },
+    "openai/gpt-5.6-luna": {
+      "prompt": 2e-7,
+      "completion": 0.0000012,
+      "input_cache_read": 2e-8,
+      "input_cache_write": 2.5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 4e-7,
+          "completion": 0.0000018,
+          "input_cache_read": 4e-8,
+          "input_cache_write": 5e-7
+        }
+      ]
+    },
+    "openai/gpt-5.6-terra-pro": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000018,
+          "input_cache_read": 4e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "openai/gpt-5.6-terra": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.0000025,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000004,
+          "completion": 0.000018,
+          "input_cache_read": 4e-7,
+          "input_cache_write": 0.000005
+        }
+      ]
+    },
+    "openai/gpt-5.6-sol-pro": {
+      "prompt": 0.000005,
+      "completion": 0.00003,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00001,
+          "completion": 0.000045,
+          "input_cache_read": 0.000001,
+          "input_cache_write": 0.0000125
+        }
+      ]
+    },
+    "openai/gpt-5.6-sol": {
+      "prompt": 0.0000055,
+      "completion": 0.000033,
+      "input_cache_read": 5.5e-7,
+      "input_cache_write": 0.000006875,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000011,
+          "completion": 0.0000495,
+          "input_cache_read": 0.0000011,
+          "input_cache_write": 0.00001375
+        }
+      ]
+    },
+    "x-ai/grok-4.5": {
+      "prompt": 0.000002,
+      "completion": 0.000006,
+      "input_cache_read": 3e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.000004,
+          "completion": 0.000012,
+          "input_cache_read": 6e-7
+        }
+      ]
+    },
+    "anthropic/claude-sonnet-5": {
+      "prompt": 0.000002,
+      "completion": 0.00001,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 0.0000025,
+      "input_cache_write_1h": 0.000004
+    },
+    "google/gemini-3.1-flash-lite-image": {
+      "prompt": 2.5e-7,
+      "completion": 0.0000015
+    },
+    "google/gemini-3.1-flash-image": {
+      "prompt": 5e-7,
+      "completion": 0.000003
+    },
+    "google/gemini-3-pro-image": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 3.75e-7,
+      "internal_reasoning": 0.000012
+    },
+    "anthropic/claude-fable-5": {
+      "prompt": 0.00001,
+      "completion": 0.00005,
+      "input_cache_read": 0.000001,
+      "input_cache_write": 0.0000125,
+      "input_cache_write_1h": 0.00002
+    },
+    "anthropic/claude-opus-4.8": {
+      "prompt": 0.000005,
+      "completion": 0.000025,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "input_cache_write_1h": 0.00001
+    },
+    "google/gemini-3.5-flash": {
+      "prompt": 0.0000015,
+      "completion": 0.000009,
+      "input_cache_read": 1.5e-7,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.000009
+    },
+    "google/gemini-3.1-flash-lite": {
+      "prompt": 2.5e-7,
+      "completion": 0.0000015,
+      "input_cache_read": 2.5e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.0000015
+    },
+    "openai/gpt-chat-latest": {
+      "prompt": 0.000005,
+      "completion": 0.00003,
+      "input_cache_read": 5e-7
+    },
+    "x-ai/grok-4.3": {
+      "prompt": 0.00000125,
+      "completion": 0.0000025,
+      "input_cache_read": 2e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.0000025,
+          "completion": 0.000005,
+          "input_cache_read": 4e-7
+        }
+      ]
+    },
+    "openai/gpt-5.5-pro": {
+      "prompt": 0.00003,
+      "completion": 0.00018,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00006,
+          "completion": 0.00027
+        }
+      ]
+    },
+    "openai/gpt-5.5": {
+      "prompt": 0.000005,
+      "completion": 0.00003,
+      "input_cache_read": 5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00001,
+          "completion": 0.000045,
+          "input_cache_read": 0.000001
+        }
+      ]
+    },
+    "openai/gpt-5.4-image-2": {
+      "prompt": 0.000008,
+      "completion": 0.000015,
+      "input_cache_read": 0.000002
+    },
+    "anthropic/claude-opus-4.7": {
+      "prompt": 0.000005,
+      "completion": 0.000025,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "input_cache_write_1h": 0.00001
+    },
+    "google/gemma-4-26b-a4b-it": {
+      "prompt": 7.5e-8,
+      "completion": 2.25e-7,
+      "input_cache_read": 3.75e-8
+    },
+    "google/gemma-4-31b-it": {
+      "prompt": 2e-7,
+      "completion": 4e-7
+    },
+    "x-ai/grok-4.20-multi-agent": {
+      "prompt": 0.00000125,
+      "completion": 0.0000025,
+      "input_cache_read": 2e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.0000025,
+          "completion": 0.000005,
+          "input_cache_read": 4e-7
+        }
+      ]
+    },
+    "x-ai/grok-4.20": {
+      "prompt": 0.00000125,
+      "completion": 0.0000025,
+      "input_cache_read": 2e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.0000025,
+          "completion": 0.000005,
+          "input_cache_read": 4e-7
+        }
+      ]
+    },
+    "google/lyria-3-pro-preview": {
+      "prompt": 0,
+      "completion": 0
+    },
+    "google/lyria-3-clip-preview": {
+      "prompt": 0,
+      "completion": 0
+    },
+    "openai/gpt-5.4-nano": {
+      "prompt": 2e-7,
+      "completion": 0.00000125,
+      "input_cache_read": 2e-8
+    },
+    "openai/gpt-5.4-mini": {
+      "prompt": 7.5e-7,
+      "completion": 0.0000045,
+      "input_cache_read": 7.5e-8
+    },
+    "openai/gpt-5.4-pro": {
+      "prompt": 0.00003,
+      "completion": 0.00018,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.00006,
+          "completion": 0.00027
+        }
+      ]
+    },
+    "openai/gpt-5.4": {
+      "prompt": 0.0000025,
+      "completion": 0.000015,
+      "input_cache_read": 2.5e-7,
+      "overrides": [
+        {
+          "min_prompt_tokens": 272000,
+          "prompt": 0.000005,
+          "completion": 0.0000225,
+          "input_cache_read": 5e-7
+        }
+      ]
+    },
+    "google/gemini-3.1-flash-lite-preview": {
+      "prompt": 2.5e-7,
+      "completion": 0.0000015,
+      "input_cache_read": 2.5e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.0000015
+    },
+    "google/gemini-3.1-flash-image-preview": {
+      "prompt": 5e-7,
+      "completion": 0.000003
+    },
+    "google/gemini-3.1-pro-preview-customtools": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 3.75e-7,
+      "internal_reasoning": 0.000012,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.000004,
+          "completion": 0.000018,
+          "input_cache_read": 4e-7
+        }
+      ]
+    },
+    "openai/gpt-5.3-codex": {
+      "prompt": 0.00000175,
+      "completion": 0.000014,
+      "input_cache_read": 1.75e-7
+    },
+    "google/gemini-3.1-pro-preview": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 3.75e-7,
+      "internal_reasoning": 0.000012,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.000004,
+          "completion": 0.000018,
+          "input_cache_read": 4e-7
+        }
+      ]
+    },
+    "anthropic/claude-sonnet-4.6": {
+      "prompt": 0.000003,
+      "completion": 0.000015,
+      "input_cache_read": 3e-7,
+      "input_cache_write": 0.00000375,
+      "input_cache_write_1h": 0.000006
+    },
+    "anthropic/claude-opus-4.6": {
+      "prompt": 0.000005,
+      "completion": 0.000025,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "input_cache_write_1h": 0.00001
+    },
+    "openai/gpt-audio": {
+      "prompt": 0.0000025,
+      "completion": 0.00001
+    },
+    "openai/gpt-audio-mini": {
+      "prompt": 6e-7,
+      "completion": 0.0000024
+    },
+    "openai/gpt-5.2-codex": {
+      "prompt": 0.00000175,
+      "completion": 0.000014,
+      "input_cache_read": 1.75e-7
+    },
+    "google/gemini-3-flash-preview": {
+      "prompt": 5e-7,
+      "completion": 0.000003,
+      "input_cache_read": 5e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.000003
+    },
+    "openai/gpt-5.2-chat": {
+      "prompt": 0.00000175,
+      "completion": 0.000014,
+      "input_cache_read": 1.75e-7
+    },
+    "openai/gpt-5.2-pro": {
+      "prompt": 0.000021,
+      "completion": 0.000168
+    },
+    "openai/gpt-5.2": {
+      "prompt": 0.00000175,
+      "completion": 0.000014,
+      "input_cache_read": 1.75e-7
+    },
+    "openai/gpt-5.1-codex-max": {
+      "prompt": 0.00000125,
+      "completion": 0.00001,
+      "input_cache_read": 1.25e-7
+    },
+    "anthropic/claude-opus-4.5": {
+      "prompt": 0.000005,
+      "completion": 0.000025,
+      "input_cache_read": 5e-7,
+      "input_cache_write": 0.00000625,
+      "input_cache_write_1h": 0.00001
+    },
+    "google/gemini-3-pro-image-preview": {
+      "prompt": 0.000002,
+      "completion": 0.000012,
+      "input_cache_read": 2e-7,
+      "input_cache_write": 3.75e-7,
+      "internal_reasoning": 0.000012
+    },
+    "openai/gpt-5.1": {
+      "prompt": 0.00000125,
+      "completion": 0.00001,
+      "input_cache_read": 1.25e-7
+    },
+    "openai/gpt-5.1-codex": {
+      "prompt": 0.00000125,
+      "completion": 0.00001,
+      "input_cache_read": 1.3e-7
+    },
+    "openai/gpt-5.1-codex-mini": {
+      "prompt": 2.5e-7,
+      "completion": 0.000002,
+      "input_cache_read": 3e-8
+    },
+    "openai/gpt-oss-safeguard-20b": {
+      "prompt": 1.7e-7,
+      "completion": 3.6e-7,
+      "input_cache_read": 9e-8
+    },
+    "anthropic/claude-haiku-4.5": {
+      "prompt": 0.000001,
+      "completion": 0.000005,
+      "input_cache_read": 1e-7,
+      "input_cache_write": 0.00000125,
+      "input_cache_write_1h": 0.000002
+    },
+    "google/gemini-2.5-flash-image": {
+      "prompt": 3e-7,
+      "completion": 0.0000025,
+      "input_cache_read": 3e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 0.0000025
+    },
+    "anthropic/claude-sonnet-4.5": {
+      "prompt": 0.000003,
+      "completion": 0.000015,
+      "input_cache_read": 3e-7,
+      "input_cache_write": 0.00000375,
+      "input_cache_write_1h": 0.000006
+    },
+    "openai/gpt-5": {
+      "prompt": 0.00000125,
+      "completion": 0.00001,
+      "input_cache_read": 1.25e-7
+    },
+    "openai/gpt-5-mini": {
+      "prompt": 2.5e-7,
+      "completion": 0.000002,
+      "input_cache_read": 3e-8
+    },
+    "openai/gpt-5-nano": {
+      "prompt": 5e-8,
+      "completion": 4e-7,
+      "input_cache_read": 1e-8
+    },
+    "openai/gpt-oss-120b": {
+      "prompt": 9e-8,
+      "completion": 3.6e-7
+    },
+    "openai/gpt-oss-20b": {
+      "prompt": 3e-8,
+      "completion": 1.3e-7,
+      "input_cache_read": 3e-8
+    },
+    "anthropic/claude-opus-4.1": {
+      "prompt": 0.000015,
+      "completion": 0.000075,
+      "input_cache_read": 0.0000015,
+      "input_cache_write": 0.00001875,
+      "input_cache_write_1h": 0.00003
+    },
+    "google/gemini-2.5-flash-lite": {
+      "prompt": 1e-7,
+      "completion": 4e-7,
+      "input_cache_read": 1e-8,
+      "input_cache_write": 8.33333333333333e-8,
+      "internal_reasoning": 4e-7
+    },
+    "google/gemini-2.5-pro-preview": {
+      "prompt": 0.00000125,
+      "completion": 0.00001,
+      "input_cache_read": 1.25e-7,
+      "input_cache_write": 3.75e-7,
+      "internal_reasoning": 0.00001,
+      "overrides": [
+        {
+          "min_prompt_tokens": 200000,
+          "prompt": 0.0000025,
+          "completion": 0.000015,
+          "input_cache_read": 2.5e-7
+        }
+      ]
+    },
+    "openai/gpt-4.1": {
+      "prompt": 0.000002,
+      "completion": 0.000008,
+      "input_cache_read": 5e-7
+    },
+    "openai/gpt-4.1-mini": {
+      "prompt": 4e-7,
+      "completion": 0.0000016,
+      "input_cache_read": 1e-7
+    },
+    "openai/gpt-4.1-nano": {
+      "prompt": 1e-7,
+      "completion": 4e-7,
+      "input_cache_read": 3e-8
+    },
+    "google/gemma-3-4b-it": {
+      "prompt": 5e-8,
+      "completion": 1e-7
+    },
+    "google/gemma-3-12b-it": {
+      "prompt": 5e-8,
+      "completion": 1.5e-7
+    },
+    "google/gemma-3-27b-it": {
+      "prompt": 8e-8,
+      "completion": 1.6e-7
+    },
+    "openai/gpt-4o-2024-11-20": {
+      "prompt": 0.0000025,
+      "completion": 0.00001,
+      "input_cache_read": 0.00000125
+    },
+    "openai/gpt-4o-2024-08-06": {
+      "prompt": 0.0000025,
+      "completion": 0.00001,
+      "input_cache_read": 0.00000125
+    },
+    "openai/gpt-4o-mini": {
+      "prompt": 1.5e-7,
+      "completion": 6e-7,
+      "input_cache_read": 7.5e-8
+    },
+    "openai/gpt-4o-mini-2024-07-18": {
+      "prompt": 1.5e-7,
+      "completion": 6e-7,
+      "input_cache_read": 7.5e-8
+    },
+    "google/gemma-2-27b-it": {
+      "prompt": 6.5e-7,
+      "completion": 6.5e-7
+    },
+    "openai/gpt-4o": {
+      "prompt": 0.0000025,
+      "completion": 0.00001,
+      "input_cache_read": 0.00000125
+    },
+    "openai/gpt-4o-2024-05-13": {
+      "prompt": 0.000005,
+      "completion": 0.000015
+    }
+  }
+}

@@ -16,6 +16,7 @@ const origAsxHome = process.env.ASX_HOME;
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'asx-v2-daemon-'));
   process.env.ASX_HOME = tmpHome;
+  fs.writeFileSync(path.join(tmpHome, 'settings.json'), JSON.stringify({ systemSessions: false }));
 });
 
 afterEach(() => {
@@ -224,6 +225,13 @@ describe('Phase 4 daemon, transcript indexer, FTS5 search, OS service', () => {
 
       const sessions = await fetch(`${base}/api/sessions`).then((r) => r.json());
       expect(Array.isArray((sessions as any).sessions)).toBe(true);
+      db.upsertSession({ accountName: 'system:codex', sessionId: 'demo', provider: 'codex', cwd: tmpHome,
+        filePath: 'demo', title: 'temporary', firstPrompt: 'temporary', projectName: '', startedAt: 1, updatedAt: 1,
+        messageCount: 1 }, 'temporary');
+      const patch = { method: 'PATCH', body: JSON.stringify({ systemSessions: false }) };
+      expect((await fetch(base + '/api/settings', { ...patch, headers: { origin: 'https://untrusted.invalid' } })).status).toBe(403);
+      expect((await fetch(base + '/api/settings', patch)).ok).toBe(true);
+      expect(db.searchSessions({ account: 'system:codex' })).toHaveLength(0);
 
       // Empty account/provider filter on /api/usage/refresh is rejected (does not refresh all)
       const badRefresh = await fetch(`${base}/api/usage/refresh?account=,`, { method: 'POST' });

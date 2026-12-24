@@ -26,6 +26,7 @@ ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with
 
 4. **Launcher (`src/launcher/`)**
    - `share.ts`: Symlinks non-secret user settings/skills into isolated profiles (never shares session history).
+   - `codex-sessions.ts` builds an opt-in per-account Codex home with links to the default session store and its writer locks. Credentials and configuration point to the launching profile.
    - `select.ts`: Launch-time account selection based on cached quotas and priority.
    - `run.ts`: Isolated harness execution, env scrubbing, and harnessless env injection.
    - `src/sessions/transfer.ts` handles session resume and portable history conversion.
@@ -37,6 +38,7 @@ ASX v2 runs natively on **Bun 1.4** (`bun:sqlite`, `Bun.serve`, `bun test`) with
    - `poller.ts`: Quota polling with proactive (expiry-buffer) and reactive (401) idle-only OAuth refresh, exponential backoff, and 6h backoff on terminal refresh errors (`invalid_grant`, `refresh_token_reused`). Overlapping refreshes share work per account. Each successful snapshot updates quotas and records changed percentages, reset boundaries and hourly heartbeats in one transaction. Failed polls keep the last good snapshot.
    - `GET /api/usage` and `POST /api/usage/refresh` return the next scheduled poll as Unix milliseconds in `x-usage-next-refresh-at` when accounts are enabled. The dashboard and menu bar have separate cache read schedules.
    - `transcript-indexer.ts`: Incremental `.jsonl` parser populating `requests`, `counters`, `sessions`, and FTS5 `session_search`.
+   - `codex-history.ts` reads paginated Codex messages from native SQLite stores in read-only mode. System homes contribute only search entries to the transcript indexer.
    - `server.ts`: Localhost-only (`127.0.0.1`) HTTP API serving `/healthz`, `/api/accounts`, `/api/usage`, `/api/settings`, `/api/stats/*`, `/api/sessions`, and `/dashboard/`.
 
 6. **Desktop & Dashboard (`desktop/`, `dashboard/`)**

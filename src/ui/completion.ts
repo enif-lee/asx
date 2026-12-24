@@ -1,3 +1,4 @@
+import { systemHomes } from '../store/paths.js';
 import { launchMatches, providerArg, shortcuts } from './providers.js';
 import type { Command } from 'commander';
 import { launchModes } from '../launcher/run.js';
@@ -110,7 +111,18 @@ export function complete(program: Command, words: string[]): string[] {
       const opt = cmd.options.find((o) => o.long === flag || o.short === flag);
       if (!opt) return [];
       if (opt.required && value === undefined && i === words.length - 1) {
+        if (opt.argChoices) return opt.argChoices;
         if (opt.long === '--to' && cmd.name() !== 'sessions') return [];
+        if (cmd.parent?.name() === 'config' && opt.long === '--account') {
+          return listAccounts('codex').filter(a => a.kind === 'native_profile').map(a => a.name);
+        }
+        const stats = cmd.name() === 'stats' || cmd.name() === 'sessions' || used.has('--cost');
+        if (stats && opt.long === '--provider') return [...new Set([...providers, ...Object.keys(systemHomes)])];
+        if (stats && opt.long === '--account') {
+          const selected = usedProviders.map(p => providerArg(p));
+          const system = Object.keys(systemHomes).filter(p => !selected.length || selected.includes(p));
+          return [...optionValues('--account', usedProviders, usedAccounts), ...system.map(p => 'system:' + p).filter(a => !usedAccounts.has(a))];
+        }
         return optionValues(opt.long!, usedProviders, isUsageCmd() ? usedAccounts : new Set());
       }
       if (opt.optional && value === undefined && i === words.length - 1) {
@@ -143,6 +155,9 @@ export function complete(program: Command, words: string[]): string[] {
   if (cmd.parent?.name() === 'alias' && name === 'remove') {
     return args.length ? [] : listAccounts().flatMap((a) => a.alias ? [a.alias] : []);
   }
+  if (cmd.parent?.name() === 'config' && cmd.name() === 'sessions') {
+    return [...(args.length ? [] : ['isolated', 'shared', 'inherit']), ...(used.has('--account') ? [] : ['-a', '--account'])];
+  }
   if (cmd.parent?.name() === 'config') {
     return args.length ? [] : cmd.registeredArguments[0]!.argChoices ?? [];
   }
@@ -153,8 +168,18 @@ export function complete(program: Command, words: string[]): string[] {
   const flags = help.visibleOptions(cmd)
     .filter((opt) => {
       if (used.has(opt.long ?? opt.short!) && !(name === 'usage' && repeatableUsageFlags.has(opt.long!))) return false;
+      if (name === 'stats' && (opt.long === '--daily' || opt.long === '--weekly')) {
+        return (!args.length || args[0] === 'chart') && !used.has('--daily') && !used.has('--weekly');
+      }
+      if (name === 'stats' && (opt.long === '--metric' || opt.long === '--cost')) {
+        return args[0] === 'chart' && !used.has('--metric') && !used.has('--cost');
+      }
       if (name === 'usage') {
         const flag = opt.long!;
+        const costFlags = ['--account', '--provider', '--weekly', '--days', '--json', '--help'];
+        if (used.has('--cost') && !costFlags.includes(flag)) return false;
+        if (flag === '--cost' && [...used.keys()].some(k => !costFlags.includes(k))) return false;
+        if (!used.has('--cost') && ['--weekly', '--days'].includes(flag)) return false;
         const online = ['--refresh', '--force', '--live'];
         if (used.has('--legacy-db') && online.includes(flag)) return false;
         if (flag === '--legacy-db' && online.some((key) => used.has(key))) return false;
@@ -185,6 +210,9 @@ export function complete(program: Command, words: string[]): string[] {
       return true;
     })
     .flatMap((opt) => [opt.short, opt.long].filter((s): s is string => !!s));
+  if (name === 'stats' && !args.length && !used.has('--daily') && !used.has('--weekly')) {
+    return [...(cmd.registeredArguments[0]?.argChoices ?? []), ...flags];
+  }
   const commands = args.length ? [] : help.visibleCommands(cmd).flatMap((sub) => [sub.name(), ...sub.aliases()]);
   return [...new Set([...trailingOptionalValues, ...commands, ...positionalValues(name, args), ...flags])];
 }

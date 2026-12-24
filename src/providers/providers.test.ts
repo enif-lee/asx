@@ -5,7 +5,7 @@ import path from 'node:path';
 import { registerProfilePid } from '../platform/process.js';
 import { upsertAccount } from '../store/accounts.js';
 import { getProfileDir } from '../store/paths.js';
-import { agyProvider, parseAgyQuotaSummary, parseAgyToken, readAgySnapshot, writeAgySnapshot } from './agy.js';
+import { agyProvider, isAgyLiveMatchingTarget, parseAgyQuotaSummary, parseAgyToken, readAgySnapshot, switchAgyAccount, writeAgySnapshot } from './agy.js';
 import { claudeProvider, parseClaudeResetCoupons, parseClaudeUsageWindows } from './claude.js';
 import { codexProvider, parseCodexResetCoupons, parseCodexUsageWindows, readCodexAuth } from './codex.js';
 import { formatResetExpiry } from '../usage-pace.js';
@@ -229,6 +229,149 @@ describe('Phase 2 providers', () => {
     expect(parsed?.accessToken).toBe('tok-nested');
     expect(parsed?.refreshToken).toBe('rt-nested');
     expect(parsed?.email).toBe('user@example.com');
+  });
+
+  it('reuses active agy slot without killing running processes for the same account, but switches on different/mismatched accounts', async () => {
+    const dirA = getProfileDir('agy', 'agy-a');
+    const dirB = getProfileDir('agy', 'agy-b');
+    const acctA = upsertAccount(
+      { name: 'agy-a', provider: 'agy', kind: 'single_slot', profileDir: dirA, identity: { email: 'a@example.com' } },
+      { setActive: true },
+    );
+    upsertAccount({
+      name: 'agy-b',
+      provider: 'agy',
+      kind: 'single_slot',
+      profileDir: dirB,
+      identity: { email: 'b@example.com' },
+    });
+
+    const snapA = JSON.stringify({
+      token: { access_token: 'snap-a', refresh_token: 'rt-a' },
+      id_token_email: 'a@example.com',
+    });
+    const snapB = JSON.stringify({
+      token: { access_token: 'snap-b', refresh_token: 'rt-b' },
+      id_token_email: 'b@example.com',
+    });
+    writeAgySnapshot(dirA, snapA);
+    writeAgySnapshot(dirB, snapB);
+
+    // Fresher live access token for the same account (email match, refresh_token fallback, accessToken fallback, edge cases)
+    let liveToken: string | null = JSON.stringify({
+      token: { access_token: 'fresh-live-a', refresh_token: 'rt-a' },
+      id_token_email: 'A@Example.com',
+    });
+    let liveKeychain: string | null = liveToken;
+    expect(isAgyLiveMatchingTarget(acctA, liveToken, snapA)).toBe(true);
+    // Live omits email while target/snap has email -> falls back to refreshToken match
+    expect(
+      isAgyLiveMatchingTarget(
+        acctA,
+        JSON.stringify({ token: { access_token: 'fresh-live-a', refresh_token: 'rt-a' } }),
+        snapA,
+      ),
+    ).toBe(true);
+    // Live omits email and refreshToken differs -> mismatch
+    expect(
+      isAgyLiveMatchingTarget(
+        acctA,
+        JSON.stringify({ token: { access_token: 'fresh-live-a', refresh_token: 'rt-other' } }),
+        snapA,
+      ),
+    ).toBe(false);
+    // Whitespace-only target email falls back to snap email
+    expect(isAgyLiveMatchingTarget({ identity: { email: '   ' } }, liveToken, snapA)).toBe(true);
+    // Access-token-only fallback (no email, no refreshToken)
+    expect(
+      isAgyLiveMatchingTarget(
+        { identity: undefined },
+        JSON.stringify({ token: { access_token: 'same-tok' } }),
+        JSON.stringify({ token: { access_token: 'same-tok' } }),
+      ),
+    ).toBe(true);
+    // snapRaw === null with matching target email vs missing email
+    expect(isAgyLiveMatchingTarget(acctA, liveToken, null)).toBe(true);
+    expect(isAgyLiveMatchingTarget({ identity: undefined }, liveToken, null)).toBe(false);
+    expect(isAgyLiveMatchingTarget(acctA, 'not-json', snapA)).toBe(false);
+    expect(isAgyLiveMatchingTarget(acctA, snapB, snapA)).toBe(false);
+    expect(isAgyLiveMatchingTarget(acctA, null, snapA)).toBe(false);
+
+    let runningPids = [42424];
+    const killed: number[][] = [];
+    let writes = 0;
+    const hooks = {
+      getRunningPids: () => runningPids,
+      killPids: async (pids: number[]) => {
+        killed.push(pids);
+        runningPids = [];
+      },
+      slot: {
+        read: () => ({ file: liveToken, keychain: liveKeychain }),
+        write: (slot: { file: string | null; keychain: string | null }) => {
+          writes++;
+          liveToken = slot.file;
+          liveKeychain = slot.keychain;
+        },
+      },
+    };
+
+    // 1) Same active account with matching live token & keychain: no kill, no overwrite, returns switched: false
+    expect(await switchAgyAccount('agy-a', hooks)).toEqual({ switched: false });
+    expect(killed).toEqual([]);
+    expect(writes).toBe(0);
+    expect(parseAgyToken(liveToken)?.accessToken).toBe('fresh-live-a');
+
+    // 1b) Diverged macOS Keychain (file matches agy-a, keychain holds agy-b) must NOT false-skip
+    liveKeychain = snapB;
+    await expect(switchAgyAccount('agy-a', { ...hooks, force: true })).rejects.toThrow(/Keychain disagree/);
+    expect(killed).toEqual([]);
+    expect(writes).toBe(0);
+
+    // 2) Same active account when idle (no running PIDs) and live token mismatched restores without force/kill
+    killed.length = 0;
+    runningPids = [];
+    liveToken = snapB;
+    liveKeychain = snapB;
+    expect(await switchAgyAccount('agy-a', hooks)).toEqual({ switched: true });
+    expect(killed).toEqual([]);
+    expect(writes).toBe(1);
+    expect(parseAgyToken(liveToken)?.accessToken).toBe('snap-a');
+
+    // 3) Missing target snapshot refuses BEFORE killing running PIDs
+    upsertAccount({ name: 'agy-nosnap', provider: 'agy', kind: 'single_slot' });
+    runningPids = [42424];
+    await expect(switchAgyAccount('agy-nosnap', { ...hooks, force: true })).rejects.toThrow(/Missing or mismatched agy snapshot/);
+    expect(killed).toEqual([]);
+
+    // 4) Non-TTY refusal when switching to different account while running (no kill, no write)
+    if (!process.stdin.isTTY) {
+      await expect(switchAgyAccount('agy-b', hooks)).rejects.toThrow(/while agy is running/);
+      expect(killed).toEqual([]);
+      expect(writes).toBe(1);
+    }
+
+    // 5) Switching to different account agy-b while running: kills running PID, backs up matching agy-a live token, writes snapB
+    liveToken = JSON.stringify({
+      token: { access_token: 'latest-a-before-switch', refresh_token: 'rt-a' },
+      id_token_email: 'a@example.com',
+    });
+    liveKeychain = liveToken;
+    expect(await switchAgyAccount('agy-b', { ...hooks, force: true })).toEqual({ switched: true });
+    expect(killed).toEqual([[42424]]);
+    expect(writes).toBe(2);
+    expect(parseAgyToken(readAgySnapshot(dirA))?.accessToken).toBe('latest-a-before-switch');
+    expect(parseAgyToken(liveToken)?.accessToken).toBe('snap-b');
+
+    // 6) Mismatched external live token during switch does NOT clobber prevAcct (agy-b)'s saved snapshot
+    runningPids = [];
+    liveToken = JSON.stringify({
+      token: { access_token: 'third-party-tok', refresh_token: 'rt-c' },
+      id_token_email: 'c@example.com',
+    });
+    liveKeychain = liveToken;
+    expect(await switchAgyAccount('agy-a', hooks)).toEqual({ switched: true });
+    expect(parseAgyToken(readAgySnapshot(dirB))?.accessToken).toBe('snap-b');
   });
 });
 

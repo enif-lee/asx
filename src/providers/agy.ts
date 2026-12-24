@@ -255,13 +255,13 @@ function writeSlot(slot: AgySlot): void {
   }
 }
 
-function switchSlot<T>(before: AgySlot, after: AgySlot, commit: () => T): T {
+function switchSlot<T>(before: AgySlot, after: AgySlot, commit: () => T, write = writeSlot): T {
   slotToken(after);
   try {
-    writeSlot(after);
+    write(after);
     return commit();
   } catch (err) {
-    writeSlot(before);
+    write(before);
     throw err;
   }
 }
@@ -298,8 +298,10 @@ export function parseAgyToken(raw: string | null): {
     const d = JSON.parse(raw);
     if (!d || typeof d !== 'object') return null;
     const tok = d.token && typeof d.token === 'object' ? d.token : d;
-    const accessToken = tok.access_token ?? tok.accessToken ?? d.access_token ?? d.accessToken;
-    const refreshToken = tok.refresh_token ?? tok.refreshToken ?? d.refresh_token ?? d.refreshToken;
+    const rawAccess = tok.access_token ?? tok.accessToken ?? d.access_token ?? d.accessToken;
+    const rawRefresh = tok.refresh_token ?? tok.refreshToken ?? d.refresh_token ?? d.refreshToken;
+    const accessToken = typeof rawAccess === 'string' && rawAccess.trim() ? rawAccess : undefined;
+    const refreshToken = typeof rawRefresh === 'string' && rawRefresh.trim() ? rawRefresh : undefined;
     const idToken = d.id_token ?? tok.id_token;
     const claims = typeof idToken === 'string' ? decodeJwtPayload(idToken) : null;
     const email =
@@ -319,8 +321,8 @@ export function parseAgyToken(raw: string | null): {
       const ms = Date.parse(normalized);
       if (Number.isFinite(ms)) expiry = ms;
     }
-    if (typeof accessToken !== 'string' || !accessToken.trim()) return null;
-    return { accessToken, refreshToken: typeof refreshToken === 'string' ? refreshToken : undefined, email, expiry };
+    if (!accessToken) return null;
+    return { accessToken, refreshToken, email, expiry };
   } catch {
     return null;
   }
@@ -351,12 +353,17 @@ export async function killPidsGracefully(pids: number[]): Promise<void> {
 
 async function handleRunningAgyBeforeMutate(
   actionLabel: string,
-  options: { force?: boolean } = {},
+  options: {
+    force?: boolean;
+    getRunningPids?: () => number[];
+    killPids?: (pids: number[]) => Promise<void>;
+  } = {},
 ): Promise<void> {
-  const running = getRunningAgyPids();
+  const running = (options.getRunningPids ?? getRunningAgyPids)();
   if (running.length === 0) return;
+  const kill = options.killPids ?? killPidsGracefully;
   if (options.force) {
-    await killPidsGracefully(running);
+    await kill(running);
     return;
   }
   if (!process.stdin.isTTY) {
@@ -372,7 +379,31 @@ async function handleRunningAgyBeforeMutate(
   if (!shouldKill) {
     throw new Error(`Aborted ${actionLabel}: agy is still running (PID: ${running.join(', ')}).`);
   }
-  await killPidsGracefully(running);
+  await kill(running);
+}
+
+/**
+ * Returns true when the current live agy token belongs to `target`, allowing
+ * same-account launches to reuse the active slot without killing running agy sessions.
+ */
+export function isAgyLiveMatchingTarget(
+  target: Pick<AccountRecord, 'identity'>,
+  liveRaw: string | null,
+  snapRaw: string | null,
+): boolean {
+  const liveParsed = parseAgyToken(liveRaw);
+  if (!liveParsed?.accessToken) return false;
+  const snapParsed = parseAgyToken(snapRaw);
+  const expectedEmail = (target.identity?.email?.trim() || snapParsed?.email?.trim())?.toLowerCase();
+  const liveEmail = liveParsed.email?.trim().toLowerCase();
+  if (expectedEmail && liveEmail) return liveEmail === expectedEmail;
+  if (snapParsed?.refreshToken && liveParsed.refreshToken) {
+    return liveParsed.refreshToken === snapParsed.refreshToken;
+  }
+  if (snapParsed?.accessToken && liveParsed.accessToken) {
+    return liveParsed.accessToken === snapParsed.accessToken;
+  }
+  return false;
 }
 
 function agyDir(account: AccountRecord): string {
@@ -382,13 +413,7 @@ function agyDir(account: AccountRecord): string {
 // An active name is local to ASX_HOME. A different home or a direct agy login
 // may already own the machine-wide live slot.
 function ownsSlot(account: AccountRecord, raw: string | null): boolean {
-  const live = parseAgyToken(raw);
-  if (!live) return false;
-  const saved = parseAgyToken(readAgySnapshot(agyDir(account)));
-  const email = account.identity?.email ?? saved?.email;
-  if (email && live.email) return email.toLowerCase() === live.email.toLowerCase();
-  return live.accessToken === saved?.accessToken ||
-    Boolean(live.refreshToken && live.refreshToken === saved?.refreshToken);
+  return isAgyLiveMatchingTarget(account, raw, readAgySnapshot(agyDir(account)));
 }
 
 function accountToken(account: AccountRecord): string | null {
@@ -463,22 +488,42 @@ export function importAgySlot(name: string, expected: string, label?: string): A
 
 export async function switchAgyAccount(
   targetName: string,
-  options: { force?: boolean; onSwitched?: (account: AccountRecord) => void } = {},
-): Promise<void> {
-  if (!getAccount(targetName, 'agy')) throw new Error(`Agy account "${targetName}" not found`);
-  await handleRunningAgyBeforeMutate('switch agy account', options);
-  await withDirLock(getAgySlotLock(), () => {
-    if (getRunningAgyPids().length) throw new Error('agy is still running');
+  options: {
+    force?: boolean;
+    onSwitched?: (account: AccountRecord) => void;
+    getRunningPids?: () => number[];
+    killPids?: (pids: number[]) => Promise<void>;
+    slot?: { read: () => AgySlot; write: (slot: AgySlot) => void };
+  } = {},
+): Promise<{ switched: boolean }> {
+  const getPids = options.getRunningPids ?? getRunningAgyPids;
+  const slot = options.slot ?? { read: readSlot, write: writeSlot };
+  // Validate before prompting. Re-read everything under the host-wide lock
+  // after the prompt so a concurrent login cannot be silently overwritten.
+  const attempt = () => withDirLock(getAgySlotLock(), () => {
     const target = getAccount(targetName, 'agy');
     if (!target) throw new Error(`Agy account "${targetName}" not found`);
-    const before = readSlot();
-    backupActive(before);
+    const before = slot.read();
+    const live = slotToken(before);
+    if (getActiveAccountName('agy') === targetName && ownsSlot(target, live)) {
+      options.onSwitched?.(target);
+      return { switched: false };
+    }
     const after = readSnapshot(agyDir(target));
     const raw = slotToken(after);
     if (!raw || !ownsSlot(target, raw)) throw new Error(`Missing or mismatched agy snapshot for "${targetName}"`);
-    switchSlot(before, after, () => setActiveAccount('agy', targetName));
+    if (getPids().length) return null;
+    backupActive(before);
+    switchSlot(before, after, () => setActiveAccount('agy', targetName), slot.write);
     options.onSwitched?.(target);
+    return { switched: true };
   });
+  const result = await attempt();
+  if (result) return result;
+  await handleRunningAgyBeforeMutate('switch agy account', options);
+  const retried = await attempt();
+  if (!retried) throw new Error('agy is still running');
+  return retried;
 }
 
 export const agyProvider: ProviderAdapter = {

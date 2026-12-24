@@ -92,7 +92,11 @@ export type AutomationsSettings = z.infer<typeof AutomationsSettingsSchema>;
 
 export const permitModes = ['default', 'auto', 'bypass'] as const;
 
+export const sessionModes = ['isolated', 'shared'] as const;
+
 export const SettingsSchema = z.object({
+  sessions: z.enum(sessionModes).default('isolated'),
+  systemSessions: z.boolean().default(true),
   statusline: z.boolean().default(true),
   permit: z.enum(permitModes).default('default'),
   providerAliases: z.record(z.string(), aliasSchema).default({}),

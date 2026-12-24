@@ -87,6 +87,7 @@ export async function selectMenu<T>(
     status: (value: T) => string;
     keys: Record<string, (value: T) => void | 'remove' | 'pass'>;
     hint: string;
+    confirmLabel?: string;
     onMove?: () => void;
     /** Draw the highlighted row red and struck through (a pending removal). */
     struck?: () => boolean;
@@ -125,7 +126,7 @@ export async function selectMenu<T>(
         }
         return `  ${pointer} ${text}${detail}${hint}`;
       }),
-      chalk.dim(`  ↑/↓ move · ${extra ? `${extra.hint} · ` : ''}Enter select · Esc/q cancel`),
+      chalk.dim(`  ↑/↓ move · ${extra ? `${extra.hint} · ` : ''}Enter ${extra?.confirmLabel ?? 'select'} · Esc/q cancel`),
     ];
     // A wrapped row would break the cursor-up redraw, so cut rows to the terminal width
     const cols = out.columns;
@@ -160,7 +161,13 @@ export async function selectMenu<T>(
     const onTerm = () => finish(null);
 
     const onData = (buf: Buffer) => {
-      const k = buf.toString();
+      // A single terminal read can contain several arrows followed by Enter.
+      for (const key of buf.toString().split(/(?<=\x1b\[[ABCD])/)) {
+        if (done) break;
+        onKey(key);
+      }
+    };
+    const onKey = (k: string) => {
       if (k === '\u0003' || k === '\u001b' || k === 'q') {
         finish(null);
         return;
@@ -184,7 +191,7 @@ export async function selectMenu<T>(
         }
       }
       if (k === '\r' || k === '\n') {
-        finish(options[idx]!.value, options[idx]!.label);
+        finish(options[idx]!.value, extra?.confirmLabel ? undefined : options[idx]!.label);
         return;
       }
       if (k === '\u001b[A' || k === 'k') {
@@ -825,6 +832,10 @@ export async function interactiveSessionSearchFlow(initialQuery?: string, limit 
       if (!launchModes(targetOf(h).harness).includes(mode)) mode = 'default';
     };
     const onDeleteKey = (h: Hit) => {
+      if (h.accountName.startsWith('system:')) {
+        notice = 'Delete system sessions in the original CLI';
+        return;
+      }
       const now = Date.now();
       const repeat = now - lastDeleteKey < 150;
       lastDeleteKey = now;
@@ -857,7 +868,7 @@ export async function interactiveSessionSearchFlow(initialQuery?: string, limit 
     const titleW = Math.max(...hits.map((h) => Bun.stringWidth(titleOf(h))));
     const projectW = Math.max(...hits.map((h) => Bun.stringWidth(projectOf(h))));
     const picked = await selectMenu(
-      query ? `Sessions matching "${query}"` : 'Recent isolated sessions',
+      query ? `Sessions matching "${query}"` : 'Recent sessions',
       hits.map((h) => ({
         label: padDisplay(titleOf(h), titleW),
         detail: chalk.dim(padDisplay(projectOf(h), projectW)),

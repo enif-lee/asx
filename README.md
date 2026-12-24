@@ -9,8 +9,8 @@ Multi-account manager, isolated launcher, background quota daemon, and unified s
 - **Single-Slot Switch for `agy`**: Because `agy` uses a machine-wide OS Keyring slot (`gemini`/`antigravity`), `asx` snapshots and atomically switches `agy` credentials with running-process protection.
 - **Harnessless Providers (`zai` etc.)**: Registered with API keys in `~/.asx/accounts.json` (`0600`) and automatically injected via environment variables when launching `claude` or `codex`.
 - **Idle-Only OAuth Refresh**: The background daemon polls quotas and refreshes expired tokens **only when no CLI process is active** on that profile, cooperating with Claude Code's `proper-lockfile` locks.
-- **Unified Session Search (FTS5)**: Each profile keeps its own isolated session history, while the background indexer incrementally parses `.jsonl` transcripts into `~/.asx/stats.sqlite` (`bun:sqlite` WAL + FTS5) for cross-account search and instant `--resume`.
-- **Session Portability**: A session can be continued with another account or another harness. Claude Code, Codex and Grok sessions are converted natively through a neutral history format (messages, tool calls and results; reasoning is not carried over); other harnesses receive the history as the first prompt. The original session is never modified.
+- **Unified Session Search (FTS5)**: Search profiles and default homes in the local FTS5 index. Codex accounts are isolated by default and can opt into the default session store.
+- **Session Portability**: Eligible Claude and Grok sessions support conversion to another harness. Shared Codex sessions resume in place with the same thread ID. Private Codex sessions stay with their owner.
 
 ## Data Directory
 
@@ -46,9 +46,9 @@ asx status
 asx usage --refresh
 asx stats --days 7
 asx ss "keychain"                         # short for asx sessions "keychain"
-asx sessions                              # recent sessions; ←/→ picks the account to resume with (every harness), m the mode (default/auto/bypass), Del twice deletes
+asx sessions                              # recent sessions; ←/→ picks an eligible account, m changes mode, Del twice deletes eligible profile files
 asx sessions "keychain" --resume 1
-asx sessions --resume <id> --to work2     # continue with another account; another harness gets a converted copy
+asx sessions --resume <id> --to work2     # continue with an eligible account
 ```
 
 ## Login and re-login
@@ -94,6 +94,107 @@ To import an existing host login, preview with `asx import --dry-run`.
 By default, import moves credentials into the profile. Use `--copy` to keep the
 host login. Concurrent use of copied OAuth credentials can cause refresh conflicts.
 agy always uses a snapshot. Non-interactive import requires `--yes`.
+
+## System sessions and shared Codex history
+
+`asx sessions`, `asx ss` and `asx search` include default homes by default.
+Use `-a system:codex`, `system:claude`, `system:grok`, `system:agy` or
+`system:gemini` to select one. Search indexes user and assistant text,
+titles, paths and timestamps locally in `$ASX_HOME/stats.sqlite`. The
+localhost sessions API can also return matches. Use the original CLI to
+delete system sessions. Archived Codex threads are excluded from search.
+
+```sh
+asx config system-sessions off         # remove system search entries, keep original files
+asx config system-sessions on          # rebuild on the next scan
+asx config sessions                    # global Codex default, initially isolated
+asx config sessions shared -a work    # opt in just this native account
+asx config sessions shared -a work2
+asx config sessions -a work2          # effective policy
+asx ss -a system:codex "keyword"
+asx ss -a system:codex -r <id> --to work2
+asx config sessions isolated -a work2 # return to the account's private history
+asx config sessions inherit -a work2  # follow the global policy again
+```
+
+`asx config sessions shared` sets the default for all native Codex accounts
+without overrides. Changes apply to new launches. End the previous writer
+before resuming the same thread. The default home (`~/.codex`) owns shared
+history. A shared account can read and change that history, including new
+turns written by other shared accounts. Only opt in accounts you trust with
+those conversations. ASX stats attributes this history to `system:codex`.
+A private thread always resumes under its original account through `asx ss`,
+even after opting into sharing. No private history is migrated. Use
+`-a` to distinguish identical IDs from separate homes.
+
+ASX uses a stable directory per profile under `$ASX_HOME/codex-session-homes`.
+Keep these directories in place because Codex stores absolute rollout paths.
+The view links session files, the native state and thread history databases,
+turn metadata, goals and writer locks to the default home. Codex state also
+contains project and runtime metadata. Authentication, configuration and logs
+remain separate between accounts. Use `asx codex <account> logout` for logout.
+This integration was checked with Codex CLI 0.179.0 and file-based credentials.
+The shared store depends on Codex's local file layout.
+
+## Token usage and estimated API cost
+
+```sh
+asx stats                           # last 7 × 24 hours by provider, account and model
+asx stats daily --days 30           # 30 local calendar days including today
+asx stats --daily --provider codex  # ASX and default Codex sessions
+asx stats -a system:claude          # only the default Claude home
+asx stats weekly                    # current week and three previous weeks
+asx stats chart                     # last 7 calendar days, stacked by provider
+asx usage chart --cost              # daily estimated USD, also asx u c --cost
+asx stats chart --weekly --cost     # weekly estimated USD
+asx stats chart --days 14 --metric requests -p claude
+asx stats --json                    # totals, byProvider, byAccount, byModel, daily, weekly and pricing
+```
+
+Daily and weekly reports (also `--daily` and `--weekly`) show provider totals
+and models used in each period. Weeks start on Monday in local time.
+`--days` counts calendar days including today in reports grouped by date and
+in charts. A week at the edge of the selected range can be partial.
+`asx usage chart --cost` uses the same token history and prices as
+`asx stats chart --cost`. It accepts usage account and provider selectors,
+`--days`, `--weekly` and `--json`. Without `--cost`, `usage chart` shows quotas.
+
+Text charts use up to 75 columns (about 600 px at 8 px per cell).
+Bar segments and legends use the same provider colors as the dashboard.
+Distinct shading keeps the series readable without color.
+Charts scale each bar to the largest period for `tokens` (default), `cost`
+or `requests`. A dash marks a period without records. An ellipsis folds
+gaps longer than 31 periods. JSON always contains the underlying breakdowns.
+
+The CLI reads usage metadata from ASX profiles and the default homes below.
+Stats and the optional local session search index are independent. When a
+request is present in multiple homes, the ASX profile takes precedence.
+Indexed requests remain available as a fallback for removed transcripts.
+
+| Account | History |
+|---|---|
+| `system:codex` | `~/.codex/{sessions,archived_sessions}` |
+| `system:claude` | `~/.claude/projects`, including subagents |
+| `system:gemini` | Gemini CLI `~/.gemini/tmp/*/chats` |
+| `system:agy` | AGY shared `~/.gemini/antigravity-cli/brain` full transcripts |
+| `system:grok` | `~/.grok/agent-host/sessions/*/usage.json` |
+
+Input includes cache reads and writes. Cache hit rate is cache reads divided
+by total input. Claude records ordinary input, cache writes and cache reads
+separately, while Codex includes cached tokens in its input count. Output includes reasoning. Total is
+input plus output. Tables and JSON omit empty periods. Grok reports
+per-turn totals by model, so ASX uses the average input size per call for
+long-context pricing when multiple calls share a turn.
+
+Estimated USD uses [OpenRouter model prices](https://openrouter.ai/api/v1/models)
+for OpenAI, Anthropic, Google and xAI. Running stats refreshes
+`$ASX_HOME/openrouter-prices.json` at most once per 24 hours. The public GET
+sends no account or session data. If unavailable, ASX uses the last price
+table or its bundled snapshot. The price date is shown in the report.
+All days use the same rates. These are token-only estimates, excluding
+subscriptions, tools and discounts. Missing cache rates use the input rate.
+Unmatched models count toward token totals but have no estimate. An asterisk
+marks partial costs, and `N/A` indicates no matched prices.
 
 ## Google Calendar rules
 
@@ -232,6 +333,13 @@ An exact account name or alias still selects that account.
 `-o` does not change permissions. Combine it with `--auto` for automatic
 approval review or `-b` for bypass, e.g. `acdx -o --auto`.
 
+### Interactive settings
+
+Run `asx config` in a terminal to review permissions, the statusline, system search and Codex session settings.
+Use ↑/↓ to move and ←/→ to change a value. An asterisk marks unsaved edits.
+Enter saves all changes and exits. Esc, q or Ctrl+C discards them. When
+piped, the command prints the current values without writing settings.
+
 ### Shared statusline
 
 ```sh
@@ -244,8 +352,11 @@ ASX installs its Bun renderer on login, import, account creation and CLI launch
 for Codex, Claude Code and AGY. It shows the directory, Git branch, model,
 effort, permission mode, context usage, agent state and ASX account when
 available. For example, `repo (main) │ 6.3 Astra (med) │ ctx 35% │ [asx] demo`.
-Branch names are limited to 20 characters including the ellipsis and shrink
-further as needed. Effort levels display as `xhi`, `hig`, `med` and `low`.
+Branch names are limited to 30 characters including the ellipsis and shrink
+further as needed. When Codex runs the statusline outside the terminal,
+ASX uses the launcher width for the matching profile and working directory.
+Multiple windows in that directory use the narrowest width. Short branch
+names take priority over dividers on small screens. Effort levels display as `xhi`, `hig`, `med` and `low`.
 Missing context usage displays as `0%`. ASX uses one row and
 shortens or hides fields on narrow terminals. The CLI may still show its own
 shortcut hints or permission badges on a separate row. Restart existing sessions

@@ -128,6 +128,31 @@ describe('Phase 1 core storage, locks, SQLite, FTS5', () => {
     expect(findStashedSuccessor('work', 'claude', oldFp)).toBeNull();
   });
 
+  it('includes Claude cache reads once and leaves inclusive Codex input unchanged', () => {
+    const db = new StatsDb();
+    try {
+      for (const [accountName, provider, msgId] of [
+        ['native', 'claude', 'msg_native'], ['custom', 'proxy', 'msg_proxy'],
+        ['codex', 'codex', 'codex:native'], ['custom-codex', 'proxy', 'codex:proxy'],
+      ] as const) {
+        const claude = msgId.startsWith('msg_');
+        db.recordRequest({ accountName, provider, msgId, ts: Date.now(), model: 'sample',
+          inputTokens: claude ? 2 : 100, cachedTokens: 90, cacheWriteTokens: claude ? 8 : 0,
+          outputTokens: 5, reasoningTokens: 0 });
+      }
+      expect(db.getStatsSummary().totals.inputTokens).toBe(400);
+      for (const row of db.getCounters()) expect(row.totalInput).toBe(100);
+      for (const window of Object.values(db.getAccountTokenWindows().windows)) {
+        for (const row of Object.values(window)) expect(row.cached / row.input).toBe(0.9);
+      }
+      db.recordRequest({ accountName: 'native', provider: 'codex', msgId: 'codex:reused', ts: Date.now(),
+        model: 'sample', inputTokens: 100, cachedTokens: 90, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 0 });
+      expect(db.getCounters().find(r => r.accountName === 'native')?.totalInput).toBe(200);
+    } finally {
+      db.close();
+    }
+  });
+
   it('records deduplicated requests, quotas, and FTS5 session search in bun:sqlite', () => {
     const db = new StatsDb();
     try {
@@ -160,7 +185,12 @@ describe('Phase 1 core storage, locks, SQLite, FTS5', () => {
 
       const summary = db.getStatsSummary(7);
       expect(summary.totals.requests).toBe(1);
-      expect(summary.totals.inputTokens).toBe(1000);
+      expect(summary.totals.inputTokens).toBe(1600);
+      expect(summary.daily[0]?.inputTokens).toBe(1600);
+      expect(summary.byAccount[0]?.inputTokens).toBe(1600);
+      expect(db.getRecentRequests()[0]?.inputTokens).toBe(1600);
+      expect(db.getCounters()[0]?.totalInput).toBe(1600);
+      expect(db.getAccountTokenWindows().windows.daily.work).toMatchObject({ input: 1600, cached: 500 });
 
       db.replaceQuotas('work', 'claude', [
         { windowLabel: '5h', usedPct: 35, resetsAt: null, windowStart: null, fetchedAt: Date.now() },

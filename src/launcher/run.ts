@@ -11,10 +11,12 @@ import {
   type AccountRecord,
 } from '../store/accounts.js';
 import { ensureDir } from '../store/fsutil.js';
-import { getProfileDir } from '../store/paths.js';
+import { withDirLockSync } from '../store/lock.js';
+import { getAgySlotLock, getProfileDir, systemHomes } from '../store/paths.js';
 import { loadSettings, type AsxSettings } from '../store/settings.js';
 import { selectBestAccount } from './select.js';
 import { ensureStatusline } from './statusline.js';
+import { prepareCodexLogin, sharedCodexHome, sharesCodexSessions } from './codex-sessions.js';
 import { syncSharedSettings } from './share.js';
 
 export interface LaunchPlan {
@@ -33,6 +35,7 @@ const HARNESS_BINARIES: Record<string, string> = {
   grok: 'grok',
   devin: 'devin',
   pi: 'pi',
+  gemini: 'gemini',
 };
 
 export type LaunchMode = AsxSettings['permit'];
@@ -90,11 +93,12 @@ export function buildLaunchPlan(
   harness: string,
   account: AccountRecord,
   extraArgs: string[] = [],
-  options: { cwd?: string; shareSettings?: boolean; mode?: LaunchMode } = {},
+  options: { cwd?: string; shareSettings?: boolean; mode?: LaunchMode; isolatedSession?: boolean } = {},
 ): LaunchPlan {
   const normHarness = normalizeProvider(harness);
   const binary = HARNESS_BINARIES[normHarness];
   if (!binary) throw new Error(`Unknown harness "${harness}"`);
+  const authCommand = extraArgs[0] === 'login' || extraArgs[0] === 'logout';
   const mode = options.mode ?? 'default';
   if (mode !== 'default') {
     const flags = MODE_ARGS[normHarness]?.[mode];
@@ -106,9 +110,26 @@ export function buildLaunchPlan(
   delete env.ASX_AGY_OAUTH_CLIENT_SECRET;
   delete env.ASX_ZAI_API_KEY;
   delete env.PI_AUTH_JSON;
+  if (normHarness === 'codex') delete env.CODEX_SQLITE_HOME;
   const settings = loadSettings();
   const shouldShare = options.shareSettings ?? settings.shareSettings;
   const cwd = options.cwd ?? process.cwd();
+
+  if (account.name === 'system:' + normHarness && systemHomes[normHarness]) {
+    const home = systemHomes[normHarness]();
+    if (normHarness === 'codex') {
+      env.CODEX_HOME = home;
+      delete env.OPENAI_API_KEY;
+    } else if (normHarness === 'claude') {
+      for (const k of CLAUDE_SCRUB_ENV_VARS) delete env[k];
+      env.CLAUDE_CONFIG_DIR = home;
+      delete env.ANTHROPIC_CONFIG_DIR;
+    } else if (normHarness === 'grok') env.GROK_HOME = home;
+    else if (normHarness === 'gemini') delete env.GEMINI_CLI_HOME;
+    delete env.ASX_ACCOUNT;
+    delete env.ASX_LAUNCH_MODE;
+    return { binary, args: extraArgs, env, cwd, account };
+  }
 
   if (account.kind === 'env_key') {
     const cfg = account.envConfig;
@@ -161,7 +182,9 @@ export function buildLaunchPlan(
   } else if (normHarness === 'codex') {
     delete env.OPENAI_API_KEY;
     syncSharedSettings('codex', profileDir, shouldShare);
-    env.CODEX_HOME = profileDir;
+    if (authCommand) prepareCodexLogin(profileDir);
+    env.CODEX_HOME = !authCommand && !options.isolatedSession && sharesCodexSessions(account, settings)
+      ? sharedCodexHome(profileDir) : profileDir;
   } else if (normHarness === 'grok') {
     env.GROK_HOME = profileDir;
   } else if (normHarness === 'devin') {
@@ -178,18 +201,31 @@ export function buildLaunchPlan(
   return { binary, args: extraArgs, env, cwd, profileDir, account };
 }
 
+function codexWorkingDirectory({ cwd, args }: LaunchPlan): string {
+  for (const [i, arg] of args.entries()) {
+    if (arg === '--') break;
+    if (arg === '-C' || arg === '--cd') return path.resolve(cwd, args[i + 1] ?? '.');
+    if (arg.startsWith('--cd=')) return path.resolve(cwd, arg.slice(5));
+    if (arg.startsWith('-C')) return path.resolve(cwd, arg.slice(2).replace(/^=/, ''));
+  }
+  return path.resolve(cwd);
+}
+
 export async function runHarness(
   harness: string,
   accountName?: string,
   extraArgs: string[] = [],
-  options: { cwd?: string; shareSettings?: boolean; mode?: LaunchMode } = {},
+  options: { cwd?: string; shareSettings?: boolean; mode?: LaunchMode; isolatedSession?: boolean } = {},
 ): Promise<number> {
-  const account = resolveLaunchAccount(harness, accountName);
   const normHarness = normalizeProvider(harness);
+  const system = accountName === 'system:' + normHarness && !!systemHomes[normHarness];
+  const account: AccountRecord = system
+    ? { name: accountName!, provider: normHarness, kind: 'native_profile', addedAt: '' }
+    : resolveLaunchAccount(harness, accountName);
 
   function launch(current: AccountRecord) {
     const plan = buildLaunchPlan(normHarness, current, extraArgs, options);
-    if (['codex', 'claude', 'agy'].includes(normHarness)) {
+    if (!system && ['codex', 'claude', 'agy'].includes(normHarness)) {
       ensureStatusline(current);
       plan.env.ASX_ACCOUNT = current.name;
       plan.env.ASX_LAUNCH_MODE = options.mode ?? 'default';
@@ -197,6 +233,10 @@ export async function runHarness(
     return spawnHarness(plan);
   }
 
+  if (system && normHarness === 'agy') {
+    return withDirLockSync(getAgySlotLock(), () => launch(account), 0, 15_000);
+  }
+  if (system) return launch(account);
   if (account.kind === 'single_slot' && normHarness === 'agy') {
     let exit!: Promise<number>;
     await switchAgyAccount(account.name, {
@@ -221,8 +261,9 @@ function spawnHarness(plan: LaunchPlan): Promise<number> {
       cwd: plan.cwd,
     });
 
-    const unregister =
-      plan.profileDir && child.pid ? registerProfilePid(plan.profileDir, child.pid) : () => {};
+    const terminalCwd = plan.binary === 'codex' ? codexWorkingDirectory(plan) : undefined;
+    const unregister = plan.profileDir && child.pid
+      ? registerProfilePid(plan.profileDir, child.pid, terminalCwd) : () => {};
 
     child.on('error', (err) => {
       unregister();

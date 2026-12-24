@@ -24,6 +24,11 @@ export interface UsagePoint {
   resetsAt: string | null;
 }
 
+// The indexer stores native token counts. Only Claude and Codex emit request
+// rows. Codex includes cache reads in input and prefixes IDs even for custom providers.
+const separateCache = "provider != 'codex' AND msg_id NOT GLOB 'codex:*'";
+export const requestInputSql = `(input_tokens + CASE WHEN ${separateCache} THEN cached_tokens + cache_write_tokens ELSE 0 END)`;
+
 export interface RequestStatRow {
   msgId: string;
   ts: number;
@@ -348,7 +353,8 @@ export class StatsDb {
     return this.db
       .query(
         `SELECT account_name as accountName, provider, total_requests as totalRequests,
-                total_input as totalInput, total_output as totalOutput,
+                total_input + (SELECT COALESCE(SUM(cached_tokens), 0) FROM requests
+                               WHERE account_name = counters.account_name AND ${separateCache}) as totalInput, total_output as totalOutput,
                 total_cached as totalCached, last_seen_at as lastSeenAt
          FROM counters ORDER BY total_requests DESC`,
       )
@@ -382,7 +388,7 @@ export class StatsDb {
     return this.db
       .query(
         `SELECT msg_id as msgId, ts, account_name as accountName, provider, model,
-                input_tokens as inputTokens, output_tokens as outputTokens,
+                ${requestInputSql} as inputTokens, output_tokens as outputTokens,
                 cached_tokens as cachedTokens, cache_write_tokens as cacheWriteTokens,
                 reasoning_tokens as reasoningTokens
          FROM requests ${where}
@@ -431,7 +437,7 @@ export class StatsDb {
     const totals = (this.db
       .query(
         `SELECT COUNT(*) as requests,
-                COALESCE(SUM(input_tokens), 0) as inputTokens,
+                COALESCE(SUM(${requestInputSql}), 0) as inputTokens,
                 COALESCE(SUM(output_tokens), 0) as outputTokens,
                 COALESCE(SUM(cached_tokens), 0) as cachedTokens,
                 COALESCE(SUM(cache_write_tokens), 0) as cacheWriteTokens
@@ -449,7 +455,7 @@ export class StatsDb {
       .query(
         `SELECT account_name as accountName, provider,
                 COUNT(*) as requests,
-                COALESCE(SUM(input_tokens), 0) as inputTokens,
+                COALESCE(SUM(${requestInputSql}), 0) as inputTokens,
                 COALESCE(SUM(output_tokens), 0) as outputTokens,
                 COALESCE(SUM(cached_tokens), 0) as cachedTokens
          FROM requests ${where}
@@ -462,7 +468,7 @@ export class StatsDb {
       .query(
         `SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') as day,
                 COUNT(*) as requests,
-                COALESCE(SUM(input_tokens), 0) as inputTokens,
+                COALESCE(SUM(${requestInputSql}), 0) as inputTokens,
                 COALESCE(SUM(output_tokens), 0) as outputTokens
          FROM requests ${where}
          GROUP BY day ORDER BY day ASC`,
@@ -654,6 +660,21 @@ export class StatsDb {
     tx();
   }
 
+  removeIndexedSession(account: string, id: string) {
+    this.db.transaction(() => {
+      this.db.run('DELETE FROM sessions WHERE account_name = ? AND session_id = ?', [account, id]);
+      this.db.run('DELETE FROM session_search WHERE account_name = ? AND session_id = ?', [account, id]);
+    })();
+  }
+
+  clearSystemSessions(): void {
+    this.db.transaction(() => {
+      for (const table of ['session_search', 'sessions', 'transcript_cursors']) {
+        this.db.run(`DELETE FROM ${table} WHERE account_name GLOB 'system:*'`);
+      }
+    })();
+  }
+
   /** Drop index rows of sessions whose file is gone (deleted or cleaned up by the harness). */
   pruneSessions(fileExists: (filePath: string) => boolean): string[] {
     const rows = this.db.query('SELECT session_id as sessionId, account_name as accountName, file_path as filePath FROM sessions').all() as {
@@ -770,7 +791,7 @@ export class StatsDb {
         .query(
           `SELECT account_name as accountName,
                   COUNT(*) as requests,
-                  COALESCE(SUM(input_tokens + cache_write_tokens), 0) as input,
+                  COALESCE(SUM(${requestInputSql}), 0) as input,
                   COALESCE(SUM(output_tokens), 0) as output,
                   COALESCE(SUM(cached_tokens), 0) as cached
            FROM requests

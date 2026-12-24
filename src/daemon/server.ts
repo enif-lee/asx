@@ -394,10 +394,12 @@ export function startDaemonServer(options: DaemonServerOptions) {
       if ((pathname === '/api/settings' && (req.method === 'PUT' || req.method === 'PATCH'))) {
         try {
           const patch = (await req.json()) as Record<string, any>;
-          if (patch.automations?.calendarSync && isCrossOriginBrowserRequest(req, boundPort)) {
+          if ((patch.automations?.calendarSync || 'systemSessions' in patch || 'sessions' in patch)
+            && isCrossOriginBrowserRequest(req, boundPort)) {
             return jsonResponse({ error: 'Cross-origin request rejected' }, 403);
           }
           const next = updateSettings(patch);
+          if (patch.systemSessions === false) options.db.clearSystemSessions();
           if (patch.automations?.calendarSync) options.scheduleCalendarSync?.();
           return jsonResponse(next);
         } catch (err: any) {
@@ -440,6 +442,7 @@ export function startDaemonServer(options: DaemonServerOptions) {
 
       // Unified Session Search API (FTS5)
       if (pathname === '/api/sessions' && req.method === 'GET') {
+        if (isCrossOriginBrowserRequest(req, boundPort)) return jsonResponse({ error: 'Cross-origin request rejected' }, 403);
         if (url.searchParams.get('reindex') === '1') {
           options.indexer.scanAll();
         }

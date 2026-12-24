@@ -4,13 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import chalk from 'chalk';
 import Table from 'cli-table3';
-import { Argument, Command, InvalidArgumentError } from 'commander';
+import { Argument, Command, InvalidArgumentError, Option } from 'commander';
+import { interactiveConfig, setSystemSessions } from './ui/config.js';
 import { registerAliases } from './ui/aliases.js';
 import { HARNESS_ABBREVIATIONS, launchMatches, providerArg } from './ui/providers.js';
 import { TranscriptIndexer } from './daemon/transcript-indexer.js';
 import { syncStatuslines } from './launcher/statusline.js';
 import { launchDesktop } from './launcher/desktop.js';
-import { loadSettings, permitModes, updateSettings } from './store/settings.js';
+import { loadSettings, permitModes, sessionModes, updateSettings } from './store/settings.js';
 import { defaultLaunchMode, launchModes, runHarness, type LaunchMode } from './launcher/run.js';
 import { listLaunchCandidates, primaryQuota } from './launcher/select.js';
 import { startTray, stopTray, trayPid } from './platform/linux-tray.js';
@@ -18,7 +19,7 @@ import { getOsServiceStatus, manageOsService } from './platform/os-service.js';
 import { getLiveProfilePids, getRunningAgyPids } from './platform/process.js';
 import { getAdapterForAccount, listProviderIds } from './providers/index.js';
 import {
-  accountHarness,
+  accountHarness, getAccount, updateAccount,
   listAccounts,
   getActiveAccountName,
   loadAccountsFile,
@@ -40,6 +41,8 @@ import {
   selectMenu,
   renderModeChoice,
 } from './ui/shell.js';
+import { metrics } from './stats/render.js';
+import { views, runStats } from './stats/report.js';
 import { registerUsage } from './ui/usage.js';
 
 function resolveMenubarBinary(): string | null {
@@ -95,13 +98,45 @@ program.command('desktop <account>')
   .description('Launch an isolated Codex or Claude desktop profile (macOS, experimental)')
   .action(launchDesktop);
 
-const config = program.command('config').description('Manage ASX settings');
+const config = program.command('config')
+  .description('View and edit ASX settings with the arrow keys')
+  .action(interactiveConfig);
 config.command('statusline')
   .description('Show or toggle the ASX statusline for Codex, Claude and AGY (default on)')
   .addArgument(new Argument('[state]', 'Automatic statusline installation').choices(['on', 'off']))
   .action((state?: string) => {
     if (state !== undefined) syncStatuslines(state === 'on');
     console.log(loadSettings().statusline ? 'on' : 'off');
+  });
+
+config.command('sessions')
+  .description('Set the default Codex session store or override it for a native account')
+  .argument('[mode]', 'isolated, shared, or inherit (account only)')
+  .option('-a, --account <name>', 'Native Codex account')
+  .action((mode: string | undefined, opts: { account?: string }) => {
+    const account = opts.account && getAccount(opts.account);
+    if (opts.account !== undefined && (!account || account.provider !== 'codex' || account.kind !== 'native_profile')) {
+      throw new Error('Choose a native Codex account');
+    }
+    if (mode !== undefined && mode !== 'shared' && mode !== 'isolated' && !(account && mode === 'inherit')) {
+      throw new Error('Choose isolated or shared, or inherit with --account');
+    }
+    if (account) {
+      const result = mode === undefined ? account : updateAccount(account.name, a => ({
+        ...a, sessions: mode === 'shared' || mode === 'isolated' ? mode : undefined,
+      }));
+      console.log(result.sessions ?? loadSettings().sessions);
+    } else {
+      console.log(mode === 'isolated' || mode === 'shared' ? updateSettings({ sessions: mode }).sessions : loadSettings().sessions);
+    }
+  });
+
+config.command('system-sessions')
+  .description('Include default homes in local session search (default on)')
+  .addArgument(new Argument('[state]').choices(['on', 'off']))
+  .action((state?: string) => {
+    if (state !== undefined) setSystemSessions(state === 'on');
+    console.log(loadSettings().systemSessions ? 'on' : 'off');
   });
 
 config.command('permit')
@@ -226,46 +261,17 @@ registerUsage(program);
 program
   .command('stats')
   .alias('stat')
-  .description('Show token usage statistics from ~/.asx/stats.sqlite')
-  .option('-d, --days <n>', 'Lookback days', '7')
-  .option('-a, --account <name>', 'Filter by account')
+  .description('Show token usage and estimated API cost by provider, account and model')
+  .addArgument(new Argument('[view]', 'Group usage by date or show a chart').choices(views))
+  .option('-d, --days <n>', 'Lookback days (default 7, or 4 calendar weeks for weekly)')
+  .option('--daily', 'Group by local calendar day, including today')
+  .option('--weekly', 'Group by local week starting Monday')
+  .option('--cost', 'Chart estimated API cost in USD')
+  .addOption(new Option('--metric <metric>', 'Chart metric (default tokens)').choices(metrics))
+  .option('-a, --account <name>', 'Filter by profile name or system:<provider>')
   .option('-p, --provider <provider>', 'Filter by provider')
-  .option('--json', 'Output JSON')
-  .action((opts) => {
-    const db = new StatsDb();
-    try {
-      const indexer = new TranscriptIndexer(db);
-      indexer.scanAll();
-      const summary = db.getStatsSummary(Number.parseInt(opts.days, 10) || 7, {
-        account: opts.account,
-        provider: providerArg(opts.provider),
-      });
-      if (opts.json) {
-        console.log(JSON.stringify(summary, null, 2));
-        return;
-      }
-      console.log(
-        chalk.bold(`Last ${summary.days}d:`) +
-          ` ${summary.totals.requests} requests | in=${summary.totals.inputTokens.toLocaleString()} out=${summary.totals.outputTokens.toLocaleString()} cached=${summary.totals.cachedTokens.toLocaleString()}`,
-      );
-      if (summary.byAccount.length > 0) {
-        const table = new Table({ head: ['Account', 'Provider', 'Requests', 'Input', 'Output', 'Cached'] });
-        for (const row of summary.byAccount) {
-          table.push([
-            row.accountName,
-            row.provider,
-            row.requests,
-            row.inputTokens.toLocaleString(),
-            row.outputTokens.toLocaleString(),
-            row.cachedTokens.toLocaleString(),
-          ]);
-        }
-        console.log(table.toString());
-      }
-    } finally {
-      db.close();
-    }
-  });
+  .option('--json', 'Output all breakdowns as JSON')
+  .action((view, opts) => runStats({ ...opts, view, provider: providerArg(opts.provider) }));
 
 // --- Unified Session Search (FTS5) ---
 
@@ -330,7 +336,7 @@ async function handleSessionSearch(queryParts: string[], opts: {
 
     const table = new Table({
       head: ['#', 'Account', 'Provider', 'Project', 'Session', 'Title / Snippet'],
-      colWidths: [5, 14, 9, 16, 12, 54],
+      colWidths: [5, 17, 10, 16, 12, 54],
       wordWrap: true,
     });
     hits.forEach((h, i) => {
@@ -357,7 +363,7 @@ async function handleSessionSearch(queryParts: string[], opts: {
 program
   .command('sessions [query...]')
   .aliases(['ss', 'search'])
-  .description('Unified FTS5 search across all isolated account sessions (also: search)')
+  .description('Search profile and system sessions (also: search)')
   .option('-a, --account <name>', 'Filter by account')
   .option('-p, --provider <provider>', 'Filter by provider')
   .option('--project <name>', 'Filter by project name')
@@ -367,7 +373,7 @@ program
     return n;
   }, 20)
   .option('-r, --resume <ref>', 'Resume by row number, session ID or unique ID prefix')
-  .option('--to <account>', 'With --resume: continue the session with another account (another harness converts it)')
+  .option('--to <account>', 'Resume with an eligible account (Codex requires a shared default-home session)')
   .option('--json', 'Output JSON')
   .action(handleSessionSearch);
 

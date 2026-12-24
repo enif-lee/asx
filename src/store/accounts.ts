@@ -47,6 +47,7 @@ export const AccountRecordSchema = z.object({
   kind: AccountKindSchema,
   label: z.string().optional(),
   alias: aliasSchema.optional(),
+  sessions: z.enum(['isolated', 'shared']).optional(),
   addedAt: z.string(),
   credentialId: z.string().optional(),
   disabled: z.boolean().optional(),
@@ -237,6 +238,7 @@ export function upsertAccount(
       ) } : input.identity,
       provider: normProvider,
       alias: input.alias ?? existing?.alias,
+      sessions: input.sessions ?? existing?.sessions,
       addedAt: input.addedAt ?? existing?.addedAt ?? new Date().toISOString(),
     });
 

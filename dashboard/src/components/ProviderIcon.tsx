@@ -1,20 +1,8 @@
 import { PROVIDER_ICON } from './provider-icons';
-
-// Brand accents are separate from quota pace colors.
-const PROVIDER_COLOR: Record<string, string> = {
-  claude: '#D97757',
-  codex: '#10A37F',
-  grok: '#38BDF8',
-  cursor: '#A78BFA',
-  devin: '#3B82F6',
-  zai: '#EAB308',
-  pi: '#EC4899',
-  agy: '#6366F1',
-  gemini: '#6366F1',
-};
+import { providerAccent } from '../../../src/provider-colors';
 
 export function providerColor(provider: string): string {
-  return PROVIDER_COLOR[provider] || 'var(--muted-foreground)';
+  return providerAccent(provider) ?? 'var(--muted-foreground)';
 }
 
 export function ProviderIcon({ provider, size = 14 }: { provider: string; size?: number }) {

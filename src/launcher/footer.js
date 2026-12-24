@@ -1,9 +1,10 @@
 // Installed as a standalone Bun program. JSON on stdin for Claude/AGY, MCP for Codex.
 import { Database } from 'bun:sqlite';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { readdir, readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { closeSync, openSync } from 'node:fs';
+import { promisify } from 'node:util';
 
 const [, , harness, home, account] = process.argv;
 const uri = 'ui://asx-statusline/footer';
@@ -17,21 +18,48 @@ function clean(value) {
   return String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 }
 
-function branch(cwd) {
-  try {
-    const [head, ...changes] = execFileSync('git', [
-      '--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--branch', '--untracked-files=no',
-    ], { cwd, timeout: 600, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim().split('\n');
-    const ref = head.replace(/^## (No commits yet on |Initial commit on )?/, '').split('...')[0];
-    return { ref: clean(ref), dirty: changes.length ? '*' : '' };
-  } catch { return ''; }
+const run = promisify(execFile);
+
+// The Codex MCP server lives across renders. Share one refresh per key and
+// serve the last value immediately. Only the first frame gets a short grace period.
+const cache = new Map();
+function cached(key, load) {
+  let entry = cache.get(key);
+  if (entry?.pending || entry?.expires > performance.now()) return entry.value;
+  const first = !entry;
+  if (first) {
+    if (cache.size >= 32) cache.delete(cache.keys().next().value);
+    entry = {};
+    cache.set(key, entry);
+  }
+  entry.pending = load().then(value => { entry.value = value; })
+    .catch(error => {
+      // A timed-out refresh can use the previous value, a missing repo cannot.
+      if (!error.killed && !error.signal) entry.value = undefined;
+    })
+    .finally(() => {
+      entry.pending = null;
+      entry.expires = performance.now() + 1000;
+    });
+  if (first) return Promise.race([entry.pending, Bun.sleep(30)]).then(() => entry.value);
+  return entry.value;
 }
 
+async function branch(cwd) {
+  const { stdout } = await run('git', [
+    '--no-optional-locks', '-c', 'core.quotePath=false', 'status', '--porcelain', '--branch', '--untracked-files=no',
+  ], { cwd, timeout: harness === 'codex' ? 600 : 150, encoding: 'utf8' });
+  const [head, ...changes] = stdout.trim().split('\n');
+  const ref = head.replace(/^## (No commits yet on |Initial commit on )?/, '').split('...')[0];
+  return { ref: clean(ref), dirty: changes.length ? '*' : '' };
+}
+
+const maxBranchChars = 30;
 function branchLabel({ ref, dirty }, columns = Infinity) {
   const chars = Array.from(new Intl.Segmenter().segment(ref), part => part.segment);
   const limit = columns - 2 - dirty.length;
-  if (chars.length <= 20 && Bun.stringWidth(ref) <= limit) return '(' + ref + dirty + ')';
-  const prefix = chars.slice(0, 19);
+  if (chars.length <= maxBranchChars && Bun.stringWidth(ref) <= limit) return '(' + ref + dirty + ')';
+  const prefix = chars.slice(0, maxBranchChars - 1);
   while (prefix.length && Bun.stringWidth(prefix.join('') + '…') > limit) prefix.pop();
   return prefix.length ? '(' + prefix.join('') + '…' + dirty + ')' : '';
 }
@@ -49,12 +77,17 @@ function modelLabel(t) {
   return name.toLowerCase().endsWith('(' + short + ')') ? name : name + ' (' + short + ')';
 }
 
+let lastBypass;
 function storedBypass(id) {
   if (!id || !home) return false;
+  if (lastBypass?.id === id && lastBypass.expires > performance.now()) return lastBypass.value;
   let db;
   try {
-    db = new Database(path.join(home, 'state_5.sqlite'), { readonly: true });
-    return !!db.query("SELECT 1 FROM threads WHERE id = ? AND approval_mode = 'never' AND json_extract(sandbox_policy, '$.type') = 'disabled'").get(id);
+    db = new Database(path.join(process.env.CODEX_HOME || home, 'state_5.sqlite'), { readonly: true });
+    db.run('PRAGMA busy_timeout = 0');
+    const value = !!db.query("SELECT 1 FROM threads WHERE id = ? AND approval_mode = 'never' AND json_extract(sandbox_policy, '$.type') = 'disabled'").get(id);
+    lastBypass = { id, value, expires: performance.now() + 1000 };
+    return value;
   } catch { return false; }
   finally { db?.close(); }
 }
@@ -73,24 +106,28 @@ function badge(t) {
   return mode === 'default' ? '' : mode;
 }
 
-function availableWidth(t) {
-  // AGY sends the width in the payload, Claude sets COLUMNS. Codex pipes
-  // MCP stdio, so ask the controlling terminal on each render (including resize).
-  let width = Number(t.terminal_width);
-  if (!width && harness === 'codex') {
-    let fd;
-    try {
-      fd = openSync('/dev/tty', 'r');
-      width = Number(execFileSync('stty', ['size'], {
-        stdio: [fd, 'pipe', 'ignore'], timeout: 150, encoding: 'utf8',
-      }).trim().split(/\s+/)[1]);
-    } catch { /* Headless or detached MCP server. */ }
-    finally { if (fd !== undefined) closeSync(fd); }
+async function terminalWidth(cwd) {
+  if (home && cwd) {
+    const dir = path.join(home, '.asx-pids');
+    const files = await readdir(dir).catch(() => []);
+    const widths = await Promise.all(files.filter(f => /^\d+\.pid$/.test(f)).map(async file => {
+      try {
+        process.kill(parseInt(file, 10), 0);
+        const [, info] = (await readFile(path.join(dir, file), 'utf8')).split('\n');
+        if (!info) return;
+        const marker = JSON.parse(info);
+        if (marker.cwd === cwd && Number.isInteger(marker.columns) && marker.columns > 0) return marker.columns;
+      } catch { /* An older launcher or a window that just closed. */ }
+    }));
+    // Multiple windows can share an account and directory. Fit the narrowest.
+    const matches = widths.filter(Boolean);
+    if (matches.length) return Math.min(...matches);
   }
-  return Math.max(1, (width || Number(process.env.COLUMNS) || 80) - (harness === 'agy' ? 2 : 4));
+  const { stdout } = await run('/bin/sh', ['-c', 'exec stty size < /dev/tty'], { timeout: 150 });
+  return Number(stdout.trim().split(/\s+/)[1]);
 }
 
-function render(t) {
+async function render(t) {
   const fields = [];
   const add = (value, color, separate = true) => {
     if (!value) return;
@@ -100,7 +137,11 @@ function render(t) {
   };
   const cwd = t.workspace?.current_dir || t.workspace?.cwd || t.cwd || t.workspace?.project_dir;
   const dir = add(cwd && (path.basename(cwd) || cwd), 'status-path');
-  const ref = cwd && branch(cwd);
+  const [ref, columns] = await Promise.all([
+    cwd && (harness === 'codex' ? cached('git:' + cwd, () => branch(cwd)) : branch(cwd).catch(() => null)),
+    Number(t.terminal_width) || (harness === 'codex' && cached('width:' + cwd, () => terminalWidth(cwd))),
+  ]);
+  const width = Math.max(1, (columns || Number(process.env.COLUMNS) || 80) - (harness === 'agy' ? 2 : 4));
   const git = add(ref && branchLabel(ref), 'status-branch', false);
   const model = add(modelLabel(t), 'status-model');
   const mode = badge(t);
@@ -113,7 +154,6 @@ function render(t) {
   const id = account || process.env.ASX_ACCOUNT;
   const label = add(id && '[asx] ' + id, 'status-metadata');
 
-  const width = availableWidth(t);
   let separators = true;
   function row() {
     const nodes = [];
@@ -126,7 +166,18 @@ function render(t) {
   }
   const rowWidth = () => row().reduce((n, f) => n + Bun.stringWidth(f.text) + 1, -1);
   const tooWide = () => rowWidth() > width;
-  if (git && tooWide()) git.text = branchLabel(ref, width - rowWidth() + Bun.stringWidth(git.text));
+  if (git && tooWide()) {
+    const room = () => width - rowWidth() + Bun.stringWidth(git.text);
+    // Preserve short names and a readable prefix before spending space on dividers.
+    const minimum = Math.min(Bun.stringWidth(git.text), 12 + 2 + ref.dirty.length);
+    if (room() < minimum && state) state.text = '';
+    for (const field of [label, ctx, model]) {
+      if (room() >= minimum) break;
+      if (field) field.separate = false;
+    }
+    if (room() < minimum) ctx.text = pct + '%';
+    if (tooWide()) git.text = branchLabel(ref, room());
+  }
   if (state && tooWide()) state.text = '';
   if (tooWide()) separators = false;
   if (dir && tooWide()) dir.text = '';
@@ -143,7 +194,7 @@ function render(t) {
   return { type: 'row', props: { gap: 1, wrap: 'nowrap' }, children };
 }
 
-function respond(method, params) {
+async function respond(method, params) {
   switch (method) {
     case 'initialize': return {
       protocolVersion: '2025-06-18', capabilities: { tools: {}, resources: {} },
@@ -159,7 +210,7 @@ function respond(method, params) {
     case 'resources/read': {
       if (params?.uri !== uri) break;
       const thread = params._meta?.['com.openai/codex-statusline-state']?.thread ?? {};
-      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(render(thread)) }] };
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(await render(thread)) }] };
     }
     default: throw { code: -32601, message: 'Method not found' };
   }
@@ -173,7 +224,7 @@ if (harness === 'codex') {
       const request = JSON.parse(line);
       if (!Object.hasOwn(request, 'id')) continue;
       reply.id = request.id;
-      reply.result = respond(request.method, request.params);
+      reply.result = await respond(request.method, request.params);
     } catch (error) {
       reply.error = error.code < 0 ? error : { code: -32603, message: 'Invalid statusline request' };
     }
@@ -181,6 +232,6 @@ if (harness === 'codex') {
   }
 } else {
   const colors = { 'status-path': 1, 'status-branch': 36, 'status-model': 34, 'status-metadata': 2, 'status-state': 36, red: 31, yellow: 33, green: 32 };
-  const row = render(JSON.parse(await Bun.stdin.text() || '{}'));
+  const row = await render(JSON.parse(await Bun.stdin.text() || '{}'));
   console.log(row.children.map(node => '\x1b[' + colors[node.props.color] + 'm' + node.children[0] + '\x1b[0m').join(' '));
 }

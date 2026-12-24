@@ -78,3 +78,11 @@ export function getAgySlotLock(): string {
 export function getDefaultAgyTokenPath(): string {
   return path.join(getDefaultAgyDir(), 'antigravity-oauth-token');
 }
+
+export const systemHomes: Record<string, () => string> = {
+  codex: getDefaultCodexHome,
+  claude: getDefaultClaudeHome,
+  agy: getDefaultAgyDir,
+  gemini: () => path.join(os.homedir(), '.gemini'),
+  grok: () => path.join(os.homedir(), '.grok'),
+};

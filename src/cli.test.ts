@@ -63,6 +63,10 @@ describe('CLI shortcuts and completion', () => {
 
   it('offers commands, nested commands, aliases, options and only valid option values', () => {
     expect(complete()).toEqual(expect.arrayContaining(['sessions', 'ss', 'search', 'svc', 'completion', 'cx']));
+    expect(complete('stats')).toEqual(expect.arrayContaining(['daily', 'weekly', 'chart']));
+    expect(complete('stats', 'chart', '--metric')).toEqual(['tokens', 'cost', 'requests']);
+    expect(cli('stats', '--daily', '--weekly').status).not.toBe(0);
+    expect(cli('stats', 'daily', '--metric', 'cost').status).not.toBe(0);
     expect(complete('svc')).toEqual(expect.arrayContaining(['start', 'stop', 'status']));
     expect(complete('ss', 'two words', '-p', 'codex')).toContain('--resume');
     expect(complete('search', '--provider')).toContain('grok');
@@ -89,7 +93,7 @@ describe('CLI shortcuts and completion', () => {
     seedAccounts();
     expect(complete('cx').filter((v) => !v.startsWith('-'))).toEqual(['work', 'custom']);
     expect(complete('ss', '--to')).toEqual(['work', 'other', 'custom']);
-    expect(complete('ss', '--provider', 'codex', '-a')).toEqual(['work', 'disabled']);
+    expect(complete('ss', '--provider', 'codex', '-a')).toEqual(['work', 'disabled', 'system:codex']);
     expect(complete('use', 'claude').filter((v) => !v.startsWith('-'))).toEqual(['other']);
     expect(complete('rm', 'work')).not.toContain('work');
     expect(fs.existsSync(path.join(home, 'stats.sqlite'))).toBe(false);
@@ -126,6 +130,59 @@ describe('CLI shortcuts and completion', () => {
     expect(cli('alias', 'status').out).toContain('Inactive hook');
     expect(cli('alias', 'uninstall').status).toBe(0);
     expect(fs.readFileSync(local, 'utf8')).toBe('');
+  });
+
+  it('shows config without writing when piped and edits both settings only on Enter', async () => {
+    seedAccounts();
+    const file = path.join(home, 'settings.json');
+    const footer = path.join(home, 'profiles/codex/work/config.toml');
+    expect(cli('config').out).toContain('permit      default');
+    expect(cli('config').out).toContain('statusline  on');
+    expect(fs.existsSync(file)).toBe(false);
+    async function menu(...keys: string[]) {
+      let output = '';
+      let frame = '';
+      const decoder = new TextDecoder();
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, 'cli.ts'), 'config'], {
+        env: { ...process.env, ASX_HOME: home, HOME: path.join(home, 'user'), NO_COLOR: '1' },
+        terminal: {
+          data(tty, data) {
+            const text = decoder.decode(data, { stream: true });
+            output += text;
+            frame += text;
+            if (frame.includes('Esc/q cancel') && keys.length) {
+              frame = '';
+              tty.write(keys.shift()!);
+            }
+          },
+        },
+      });
+      const timeout = setTimeout(() => child.kill('SIGKILL'), 3000);
+      try {
+        expect(await child.exited).toBe(0);
+        expect(keys).toHaveLength(0);
+        return output;
+      } finally {
+        clearTimeout(timeout);
+        child.terminal?.close();
+      }
+    }
+    const up = '\x1b[A', down = '\x1b[B', right = '\x1b[C', left = '\x1b[D';
+    expect(await menu(left, down, right, '\x1b')).toContain('[bypass]');
+    expect(fs.existsSync(file)).toBe(false);
+    expect(await menu(right + down + left + '\r')).toContain('[off]');
+    expect(cli('config', 'permit').out).toBe('auto');
+    expect(cli('config', 'statusline').out).toBe('off');
+    await menu(down, right, up, left, '\r');
+    expect(cli('config', 'permit').out).toBe('default');
+    expect(fs.readFileSync(footer, 'utf8')).toContain('asx-statusline');
+    await menu(down, left, '\r');
+    expect(fs.readFileSync(footer, 'utf8')).not.toContain('asx-statusline');
+    await menu(down + down + down + right + down + right + '\r');
+    expect(cli('config', 'sessions').out).toBe('shared');
+    expect(cli('config', 'sessions', '-a', 'work').out).toBe('isolated');
+    expect(complete('config', 'sessions', '-a')).toContain('work');
+    expect(complete('config', 'sessions', '-a')).not.toContain('other');
   });
 
   it('installs on first launch, restores only managed settings and honors off', () => {
@@ -190,9 +247,90 @@ describe('CLI shortcuts and completion', () => {
     for (const file of files) expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(original);
   });
 
-  it('caps branch names at 20 characters and shortens them before dropping them', () => {
+  it('serves Codex MCP requests while Git is blocked and reuses the refreshed branch', async () => {
+    const git = path.join(home, 'git');
+    fs.writeFileSync(git, `#!/bin/sh
+echo x >> calls
+while [ ! -f ready ]; do /bin/sleep 0.01; done
+echo '## test-branch'
+`, { mode: 0o755 });
+    const server = Bun.spawn([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'codex'], {
+      env: { PATH: home }, stdin: 'pipe', stdout: 'pipe',
+    });
+    const reader = server.stdout.getReader();
+    let buffer = '';
+    async function request(id: number) {
+      const thread = { cwd: id === -1 ? undefined : home, terminal_width: 100 };
+      const params = { uri: 'ui://asx-statusline/footer', _meta: { 'com.openai/codex-statusline-state': { thread } } };
+      server.stdin.write(JSON.stringify({ id, method: 'resources/read', params }) + '\n');
+      server.stdin.flush();
+      while (!buffer.includes('\n')) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Statusline exited');
+        buffer += Buffer.from(value).toString();
+      }
+      const end = buffer.indexOf('\n');
+      const reply = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      expect(reply.id).toBe(id);
+      return reply.result.contents[0].text as string;
+    }
+    try {
+      await request(-1); // Exclude process startup from the latency check.
+      const start = performance.now();
+      for (let i = 0; i < 3; i++) expect(await request(i)).toContain('ctx 0%');
+      expect(performance.now() - start).toBeLessThan(300);
+      fs.writeFileSync(path.join(home, 'ready'), '');
+      let row = '';
+      for (let i = 3; i < 65 && !row.includes('test-branch'); i++) {
+        await Bun.sleep(10);
+        row = await request(i);
+      }
+      expect(row).toContain('test-branch');
+      expect(fs.readFileSync(path.join(home, 'calls'), 'utf8')).toBe('x\n');
+    } finally {
+      server.stdin.end();
+      await server.exited;
+    }
+  });
+
+  it('keeps main visible at 80 columns and uses the matching Codex launcher width without a TTY', () => {
+    const cwd = path.join(home, 'example');
+    const markers = path.join(home, '.asx-pids');
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(markers);
+    // Keep the real Git binary, but prevent stty from reading the test runner's terminal.
+    fs.symlinkSync(Bun.which('git')!, path.join(home, 'git'));
+    expect(Bun.spawnSync(['git', 'init', '--initial-branch=main', cwd]).exitCode).toBe(0);
+    fs.writeFileSync(path.join(cwd, 'sample'), 'test');
+    expect(Bun.spawnSync(['git', 'add', 'sample'], { cwd }).exitCode).toBe(0);
+    function line(terminal_width?: number) {
+      const thread = { cwd, terminal_width, model: { id: 'gpt-6.3-astra', effort: 'medium' },
+        approval: { policy: 'never' }, usage: { context: { used_percentage: 52 } } };
+      const params = { uri: 'ui://asx-statusline/footer', _meta: { 'com.openai/codex-statusline-state': { thread } } };
+      const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'codex', home, 'demo.work'], {
+        env: { PATH: home, COLUMNS: '80' }, stdin: Buffer.from(JSON.stringify({ id: 1, method: 'resources/read', params }) + '\n'),
+      });
+      const row = JSON.parse(JSON.parse(result.stdout.toString()).result.contents[0].text);
+      return row.children.map((node: any) => node.children[0]).join(' ') as string;
+    }
+    const short = line(80);
+    expect(short).toContain('example (main*)');
+    expect(short).toContain('[approval=never]');
+    expect(short).toContain('[asx] demo.work');
+    expect(Bun.stringWidth(short)).toBeLessThanOrEqual(76);
+    expect(Bun.spawnSync(['git', 'symbolic-ref', 'HEAD', 'refs/heads/feature/full-branch-name'], { cwd }).exitCode).toBe(0);
+    const marker = path.join(markers, process.pid + '.pid');
+    fs.writeFileSync(marker, process.pid + '\n' + JSON.stringify({ cwd, columns: 177 }));
+    expect(line()).toContain('example (feature/full-branch-name*) │ 6.3 Astra');
+    expect(Bun.stringWidth(line(80))).toBeLessThanOrEqual(76);
+    fs.writeFileSync(marker, process.pid + '\n' + JSON.stringify({ cwd: home, columns: 177 }));
+    expect(Bun.stringWidth(line())).toBeLessThanOrEqual(76);
+  });
+
+  it('caps branch names at 30 characters and shortens them before dropping them', () => {
     const cwd = path.join(home, 'repo');
-    const init = Bun.spawnSync(['git', 'init', '--initial-branch=feature/\u2028long-branch-for-testing', cwd]);
+    const init = Bun.spawnSync(['git', 'init', '--initial-branch=feature/\u2028long-branch-for-testing-limit', cwd]);
     expect(init.exitCode).toBe(0);
     function line(width: number, effort: string) {
       const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'agy'], {
@@ -202,10 +340,12 @@ describe('CLI shortcuts and completion', () => {
       return Bun.stripANSI(result.stdout.toString()).trim();
     }
     const wide = line(100, 'xhigh');
-    expect(wide).toBe('repo (feature/long-branch…) │ 6.3 Astra (xhi) │ ctx 0% │ [asx] demo');
-    const narrow = line(Bun.stringWidth(wide) - 3, 'high');
+    expect(wide).toBe('repo (feature/long-branch-for-testi…) │ 6.3 Astra (xhi) │ ctx 0% │ [asx] demo');
+    const narrow = line(Bun.stringWidth(wide) - 13, 'high');
     expect(narrow).toBe('repo (feature/long-b…) │ 6.3 Astra (hig) │ ctx 0% │ [asx] demo');
-    expect(line(100, 'low')).toContain('6.3 Astra (low)');
+    const exact = 'feature/' + 'a'.repeat(22);
+    expect(Bun.spawnSync(['git', 'symbolic-ref', 'HEAD', 'refs/heads/' + exact], { cwd }).exitCode).toBe(0);
+    expect(line(100, 'low')).toContain('(' + exact + ') │ 6.3 Astra (low)');
   });
 
   it('keeps shortened model names on one line', () => {
@@ -431,6 +571,11 @@ describe('usage commands', () => {
     expect(complete()).toContain('restart');
     expect(complete('u')).toEqual(expect.arrayContaining(['c', 'chart', 'h', 'history', 'live', 'l', 'cx', 'work']));
     expect(complete('u', 'c', 'cx')).toContain('--live');
+    expect(complete('u', 'c')).toContain('--cost');
+    expect(complete('u', 'c', '--cost')).not.toContain('--live');
+    expect(complete('u', 'c', '--live')).not.toContain('--cost');
+    expect(complete('u', 'c', '--cost', '-a')).toContain('system:claude');
+    expect(complete('stats', 'chart')).toContain('--cost');
     expect(complete('u', 'c', '--window')).toContain('7d');
     expect(complete('u', 'h', '-p', 'cl', '-a')).toEqual(['other']);
     expect(complete('u', 'h', '-p', 'cl,cx', '-a')).toEqual(expect.arrayContaining(['other', 'work']));

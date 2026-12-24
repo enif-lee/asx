@@ -17,16 +17,24 @@ function pidsDirFor(profileDir: string): string {
   return path.join(profileDir, '.asx-pids');
 }
 
-export function registerProfilePid(profileDir: string, pid: number): () => void {
+export function registerProfilePid(profileDir: string, pid: number, terminalCwd?: string): () => void {
   const dir = pidsDirFor(profileDir);
   ensureDir(dir, 0o700);
   const file = path.join(dir, `${pid}.pid`);
-  try {
-    fs.writeFileSync(file, `${pid}\n`, { encoding: 'utf8', mode: 0o600 });
-  } catch {
-    // non-fatal
-  }
+  // A detached Codex MCP server cannot measure its launching terminal.
+  const track = terminalCwd && process.stdout.isTTY;
+  const writeMarker = () => {
+    const info = track ? JSON.stringify({ cwd: terminalCwd, columns: process.stdout.columns }) : '';
+    try {
+      fs.writeFileSync(file, `${pid}\n${info}`, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // non-fatal
+    }
+  };
+  writeMarker();
+  if (track) process.stdout.on('resize', writeMarker);
   return () => {
+    if (track) process.stdout.off('resize', writeMarker);
     try {
       fs.unlinkSync(file);
     } catch {
