@@ -352,6 +352,10 @@ ASX installs its Bun renderer on login, import, account creation and CLI launch
 for Codex, Claude Code and AGY. It shows the directory, Git branch, model,
 effort, permission mode, context usage, agent state and ASX account when
 available. For example, `repo (main) │ 6.3 Astra (med) │ ctx 35% │ [asx] demo`.
+Before the first prompt, Codex may report only `approval=never`. ASX then
+shows `[bypass]` if the launchers reporting a mode for that profile and
+directory all used bypass. If they disagree, ASX keeps `[approval=never]`
+until Codex supplies permission details.
 Branch names are limited to 30 characters including the ellipsis and shrink
 further as needed. When Codex runs the statusline outside the terminal,
 ASX uses the launcher width for the matching profile and working directory.

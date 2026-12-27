@@ -79,24 +79,25 @@ function modelLabel(t) {
 
 let lastBypass;
 function storedBypass(id) {
-  if (!id || !home) return false;
+  if (!id || !home) return;
   if (lastBypass?.id === id && lastBypass.expires > performance.now()) return lastBypass.value;
   let db;
   try {
     db = new Database(path.join(process.env.CODEX_HOME || home, 'state_5.sqlite'), { readonly: true });
     db.run('PRAGMA busy_timeout = 0');
-    const value = !!db.query("SELECT 1 FROM threads WHERE id = ? AND approval_mode = 'never' AND json_extract(sandbox_policy, '$.type') = 'disabled'").get(id);
+    const row = db.query("SELECT approval_mode, json_extract(sandbox_policy, '$.type') AS sandbox FROM threads WHERE id = ?").get(id);
+    const value = row && row.approval_mode === 'never' && row.sandbox === 'disabled';
     lastBypass = { id, value, expires: performance.now() + 1000 };
     return value;
-  } catch { return false; }
+  } catch { return; }
   finally { db?.close(); }
 }
 
-function badge(t) {
+function badge(t, launchBypass) {
   if (harness === 'codex') {
     const never = t.approval?.policy === 'never';
     const auto = t.approval?.reviewer === 'auto-review';
-    if (never && (t.permissions?.type === 'disabled' || (!t.permissions?.type && !auto && storedBypass(t.id)))) return 'bypass';
+    if (never && (t.permissions?.type === 'disabled' || (!t.permissions?.type && !auto && (storedBypass(t.id) ?? launchBypass)))) return 'bypass';
     if (auto) return 'auto';
     if (never) return t.permissions?.display_name ? t.permissions.display_name + ' · approval=never' : 'approval=never';
     return '';
@@ -106,25 +107,31 @@ function badge(t) {
   return mode === 'default' ? '' : mode;
 }
 
-async function terminalWidth(cwd) {
+async function launcherInfo(cwd, width) {
   if (home && cwd) {
     const dir = path.join(home, '.asx-pids');
     const files = await readdir(dir).catch(() => []);
-    const widths = await Promise.all(files.filter(f => /^\d+\.pid$/.test(f)).map(async file => {
+    const markers = await Promise.all(files.filter(f => /^\d+\.pid$/.test(f)).map(async file => {
       try {
         process.kill(parseInt(file, 10), 0);
         const [, info] = (await readFile(path.join(dir, file), 'utf8')).split('\n');
         if (!info) return;
         const marker = JSON.parse(info);
-        if (marker.cwd === cwd && Number.isInteger(marker.columns) && marker.columns > 0) return marker.columns;
+        if (marker.cwd === cwd && Number.isInteger(marker.columns) && marker.columns > 0) return marker;
       } catch { /* An older launcher or a window that just closed. */ }
     }));
     // Multiple windows can share an account and directory. Fit the narrowest.
-    const matches = widths.filter(Boolean);
-    if (matches.length) return Math.min(...matches);
+    const matches = markers.filter(Boolean);
+    const modes = matches.filter(m => typeof m.bypass === 'boolean');
+    if (matches.length) return {
+      columns: Math.min(...matches.map(m => m.columns)),
+      // Before the first prompt there may be no thread row. Older launchers only report width.
+      bypass: modes.length > 0 && modes.every(m => m.bypass),
+    };
   }
+  if (width) return;
   const { stdout } = await run('/bin/sh', ['-c', 'exec stty size < /dev/tty'], { timeout: 150 });
-  return Number(stdout.trim().split(/\s+/)[1]);
+  return { columns: Number(stdout.trim().split(/\s+/)[1]) };
 }
 
 async function render(t) {
@@ -137,14 +144,14 @@ async function render(t) {
   };
   const cwd = t.workspace?.current_dir || t.workspace?.cwd || t.cwd || t.workspace?.project_dir;
   const dir = add(cwd && (path.basename(cwd) || cwd), 'status-path');
-  const [ref, columns] = await Promise.all([
+  const [ref, launcher] = await Promise.all([
     cwd && (harness === 'codex' ? cached('git:' + cwd, () => branch(cwd)) : branch(cwd).catch(() => null)),
-    Number(t.terminal_width) || (harness === 'codex' && cached('width:' + cwd, () => terminalWidth(cwd))),
+    harness === 'codex' && cached('launcher:' + cwd, () => launcherInfo(cwd, t.terminal_width)),
   ]);
-  const width = Math.max(1, (columns || Number(process.env.COLUMNS) || 80) - (harness === 'agy' ? 2 : 4));
+  const width = Math.max(1, (Number(t.terminal_width) || launcher?.columns || Number(process.env.COLUMNS) || 80) - (harness === 'agy' ? 2 : 4));
   const git = add(ref && branchLabel(ref), 'status-branch', false);
   const model = add(modelLabel(t), 'status-model');
-  const mode = badge(t);
+  const mode = badge(t, launcher?.bypass);
   const badgeField = mode && add('[' + mode + ']', mode === 'bypass' ? 'red' : 'yellow', false);
   const used = t.usage?.context?.used_percentage ?? t.context_window?.used_percentage;
   const pct = Math.min(100, Math.max(0, Math.round(Number(used) || 0)));

@@ -303,8 +303,10 @@ function spawnHarness(plan: LaunchPlan, tui: boolean): Promise<number> {
     });
 
     const terminalCwd = plan.binary === 'codex' ? codexWorkingDirectory(plan) : undefined;
+    const bypass = terminalCwd && plan.args.some((arg, i) =>
+      (arg === '--yolo' || arg === '--dangerously-bypass-approvals-and-sandbox') && !plan.args.slice(0, i).includes('--'));
     const unregister = plan.profileDir && child.pid
-      ? registerProfilePid(plan.profileDir, child.pid, terminalCwd) : () => {};
+      ? registerProfilePid(plan.profileDir, child.pid, terminalCwd, !!bypass) : () => {};
 
     child.on('error', (err) => {
       unregister();

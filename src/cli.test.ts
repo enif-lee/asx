@@ -294,6 +294,40 @@ echo '## test-branch'
     }
   });
 
+  it('uses the Codex launch mode only before permission details are available', () => {
+    const markers = path.join(home, '.asx-pids');
+    fs.mkdirSync(markers);
+    function mark(pid: number, bypass?: boolean) {
+      fs.writeFileSync(path.join(markers, pid + '.pid'), pid + '\n' + JSON.stringify({ cwd: home, columns: 100, bypass }));
+    }
+    function line(overrides = {}) {
+      const thread = { id: 'new', cwd: home, terminal_width: 100, approval: { policy: 'never' }, ...overrides };
+      const params = { uri: 'ui://asx-statusline/footer', _meta: { 'com.openai/codex-statusline-state': { thread } } };
+      const result = Bun.spawnSync([process.execPath, path.join(import.meta.dir, 'launcher/footer.js'), 'codex', home, 'demo'], {
+        env: { CODEX_HOME: home }, stdin: Buffer.from(JSON.stringify({ id: 1, method: 'resources/read', params }) + '\n'),
+      });
+      return JSON.parse(result.stdout.toString()).result.contents[0].text as string;
+    }
+    mark(process.pid, true);
+    mark(process.ppid);
+    expect(line()).toContain('[bypass]');
+    expect(line({ permissions: { type: 'managed' } })).toContain('[approval=never]');
+    expect(line({ approval: { policy: 'never', reviewer: 'auto-review' } })).toContain('[auto]');
+    expect(line({ approval: { policy: 'on-request' } })).not.toContain('[bypass]');
+    mark(process.ppid, false);
+    expect(line()).toContain('[approval=never]');
+    mark(process.ppid, true);
+    const db = new Database(path.join(home, 'state_5.sqlite'));
+    db.exec(`
+      CREATE TABLE threads(id TEXT, approval_mode TEXT, sandbox_policy TEXT);
+      INSERT INTO threads VALUES ('new','never','{"type":"managed"}'), ('saved','never','{"type":"disabled"}');
+    `);
+    db.close();
+    expect(line()).toContain('[approval=never]');
+    mark(process.pid, false);
+    expect(line({ id: 'saved' })).toContain('[bypass]');
+  });
+
   it('keeps main visible at 80 columns and uses the matching Codex launcher width without a TTY', () => {
     const cwd = path.join(home, 'example');
     const markers = path.join(home, '.asx-pids');
